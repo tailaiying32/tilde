@@ -139,6 +139,49 @@
     document.addEventListener("pointerout", onOut);
     window.addEventListener("blur", onExit);
 
+    // The dot characters (· : ░) are painted on whole screen pixels, as the
+    // mark's shades are (see HeroMark): typed, each font draws them its own
+    // way, and at 125% or 150% scaling they smear into near nothing.
+    let dotFills = new Map<string, CanvasPattern | null>();
+    let dotsAt = 0;
+    function quarterDots(color: string): CanvasPattern | null {
+      const unit = Math.max(1, Math.round(dpr * 0.75));
+      if (unit !== dotsAt) {
+        dotFills = new Map();
+        dotsAt = unit;
+      }
+      if (!dotFills.has(color)) {
+        const tile = document.createElement("canvas");
+        tile.width = tile.height = unit * 2;
+        const t = tile.getContext("2d")!;
+        t.fillStyle = color;
+        t.fillRect(0, 0, unit, unit);
+        dotFills.set(color, ctx!.createPattern(tile, "repeat"));
+      }
+      return dotFills.get(color) ?? null;
+    }
+
+    function paintDots(ch: string, x0: number, y0: number) {
+      const c = ctx!;
+      const dot = Math.max(1, Math.round(dpr * 1.2));
+      const X = Math.round(x0 * dpr);
+      const Y = Math.round(y0 * dpr);
+      if (ch === "·") {
+        c.fillRect(X - (dot >> 1), Y - (dot >> 1), dot, dot);
+      } else if (ch === ":") {
+        const off = Math.round(3 * dpr);
+        c.fillRect(X - (dot >> 1), Y - off - (dot >> 1), dot, dot);
+        c.fillRect(X - (dot >> 1), Y + off - (dot >> 1), dot, dot);
+      } else {
+        // ░: a glyph-sized block of a quarter of the dots, as the Mac draws it.
+        const bw = Math.round(7 * dpr);
+        const bh = Math.round(13 * dpr);
+        const fill = quarterDots(c.fillStyle as string);
+        if (fill) c.fillStyle = fill;
+        c.fillRect(X - (bw >> 1), Y - (bh >> 1), bw, bh);
+      }
+    }
+
     function draw(now: number) {
       raf = 0;
       if (!visible || !ctx) return;
@@ -240,7 +283,13 @@
 
           ctx.globalAlpha = alpha;
           ctx.fillStyle = color;
-          ctx.fillText(ch, x0, y0);
+          if (ch === "~") {
+            ctx.fillText(ch, x0, y0);
+          } else {
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            paintDots(ch, x0, y0);
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          }
         }
       }
 
