@@ -1328,11 +1328,66 @@ fn foreground(live: &Live) -> Option<i32> {
     {
         live.master.process_group_leader().filter(|g| *g > 0 && *g != live.pid)
     }
-    #[cfg(not(unix))]
+    // No process groups here: what runs in front is a program the shell
+    // started, so a child of the shell (other than a console host).
+    #[cfg(windows)]
+    {
+        processes()
+            .into_iter()
+            .find(|p| p.parent == live.pid as u32 && !is_console_host(&p.exe))
+            .map(|p| p.pid as i32)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = live;
         None
     }
+}
+
+/// A running process, as a snapshot of them all lists it.
+#[cfg(windows)]
+struct Process {
+    pid: u32,
+    parent: u32,
+    exe: String,
+}
+
+/// Every running process. Empty if the snapshot can't be taken.
+#[cfg(windows)]
+fn processes() -> Vec<Process> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let mut found = Vec::new();
+    // SAFETY: the snapshot handle is checked and closed; the entry is sized
+    // as the calls require.
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return found;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = Process32FirstW(snap, &mut entry) != 0;
+        while ok {
+            let len = entry.szExeFile.iter().position(|c| *c == 0).unwrap_or(entry.szExeFile.len());
+            found.push(Process {
+                pid: entry.th32ProcessID,
+                parent: entry.th32ParentProcessID,
+                exe: String::from_utf16_lossy(&entry.szExeFile[..len]),
+            });
+            ok = Process32NextW(snap, &mut entry) != 0;
+        }
+        CloseHandle(snap);
+    }
+    found
+}
+
+/// A console host, which can sit under the shell without being a job.
+#[cfg(windows)]
+fn is_console_host(exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("conhost.exe") || exe.eq_ignore_ascii_case("OpenConsole.exe")
 }
 
 /// A process's command line, as `ps` shows it.
@@ -1348,7 +1403,19 @@ fn command_line(pid: i32) -> Option<String> {
         let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
         (!line.is_empty()).then_some(line)
     }
-    #[cfg(not(unix))]
+    // Another process's full command line takes much more to read; its
+    // program's name (`node`, `python`) says what runs.
+    #[cfg(windows)]
+    {
+        processes().into_iter().find(|p| p.pid == pid as u32).map(|p| {
+            let exe = p.exe.as_str();
+            exe.get(..exe.len().saturating_sub(4))
+                .filter(|_| exe.to_ascii_lowercase().ends_with(".exe"))
+                .unwrap_or(exe)
+                .to_string()
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -1530,6 +1597,13 @@ mod tests {
     #[cfg(not(unix))]
     const SIZE: &str = "$s = $Host.UI.RawUI.WindowSize; \"$($s.Height) $($s.Width)\"";
 
+    /// A command that keeps running for a while as a program of its own
+    /// (PowerShell's `sleep` runs inside the shell, so it isn't one).
+    #[cfg(unix)]
+    const BUSY: &str = "sleep 30";
+    #[cfg(not(unix))]
+    const BUSY: &str = "ping -n 30 127.0.0.1";
+
     fn rig(idle: Duration) -> (Terminals, Arc<Mutex<Vec<Envelope>>>) {
         let seen: Arc<Mutex<Vec<Envelope>>> = Arc::default();
         let out: Out = {
@@ -1593,32 +1667,41 @@ mod tests {
         let tab = t.open(&folder(), None, None, 80, 24).unwrap();
         t.write(&tab.id, "echo hel''lo\r").unwrap();
         assert!(wait_for(&t, &tab.id, "hello"));
-        // What runs is only known on Unix (Windows has no foreground group).
-        #[cfg(unix)]
         what_runs(&t, &tab.id);
         t.close(&tab.id);
         assert!(t.tabs(&folder()).is_empty());
     }
 
-    #[cfg(unix)]
     fn what_runs(t: &Terminals, id: &str) {
-        t.write(id, "sleep 30\r").unwrap();
+        t.write(id, &format!("{BUSY}\r")).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut running = None;
         while Instant::now() < deadline && running.is_none() {
             std::thread::sleep(Duration::from_millis(100));
             running = t.running(id);
         }
-        assert_eq!(running.as_deref(), Some("sleep 30"));
-        assert_eq!(t.tabs(&folder())[0].title, "sleep");
+        // Unix shows the whole command; Windows only the program's name.
+        #[cfg(unix)]
+        {
+            assert_eq!(running.as_deref(), Some("sleep 30"));
+            assert_eq!(t.tabs(&folder())[0].title, "sleep");
+        }
+        #[cfg(windows)]
+        {
+            assert!(running.is_some_and(|r| r.eq_ignore_ascii_case("ping")));
+            // ConPTY doesn't turn a bare Ctrl+C into an interrupt here, with
+            // no window attached; the rest is checked on Unix only.
+            return;
+        }
 
         // Ctrl+C: back at the prompt.
+        #[allow(unreachable_code)]
         t.write(id, "\x03").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline && t.running(id).is_some() {
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert_eq!(t.running(id), None);
+        assert_eq!(t.running(id), None, "{}", t.text(id, 50).unwrap_or_default());
         // It ended off screen: marked until the tab is on screen.
         assert!(t.tabs(&folder())[0].done);
         t.place(Some(id.to_string()), true);
@@ -1776,7 +1859,7 @@ mod tests {
         let mine = t.open(&project, None, None, 80, 24).unwrap();
         let idle = t.run_for_agent(&project, "chat-1", None, "echo o''ne", &|_| {}).unwrap();
         let typed = t.run_for_agent(&project, "chat-1", None, "echo t''wo", &|_| {}).unwrap();
-        let busy = t.run_for_agent(&project, "chat-1", None, "sleep 30", &|_| {}).unwrap();
+        let busy = t.run_for_agent(&project, "chat-1", None, BUSY, &|_| {}).unwrap();
         let other = t.run_for_agent(&project, "chat-2", None, "echo th''ree", &|_| {}).unwrap();
         assert!(wait_for(&t, &idle.id, "one"));
         assert!(wait_for(&t, &typed.id, "two"));
