@@ -1548,14 +1548,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // Quitting: ask every chat's process to finish up, and wait briefly.
             if let RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.keep_awake.shutdown();
-                    state.terminals.shutdown();
-                    state.side.shutdown();
-                    state.sessions.shutdown(QUIT_WAIT);
-                }
+                finish_up(app);
             }
         });
+}
+
+/// Quitting: asks every chat's process to finish up, and waits briefly. Also
+/// run by an update on Windows, which ends the app without a normal quit.
+pub(crate) fn finish_up(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.keep_awake.shutdown();
+        state.terminals.shutdown();
+        state.side.shutdown();
+        state.sessions.shutdown(QUIT_WAIT);
+    }
 }
