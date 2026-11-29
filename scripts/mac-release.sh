@@ -93,8 +93,14 @@ DMG="$OUT/${NAME}_${VERSION}_aarch64.dmg"
 PACKAGE="$OUT/${NAME}_${VERSION}_aarch64.app.tar.gz"
 cp "$BUNDLE/dmg/${NAME}_${VERSION}_aarch64.dmg" "$DMG"
 cp "$BUNDLE/macos/${NAME}.app.tar.gz" "$PACKAGE"
+# The same disk image without the version, so the website can link to the
+# newest one (releases/latest/download/<name>).
+LATEST_DMG="$OUT/${NAME}_aarch64.dmg"
+cp "$DMG" "$LATEST_DMG"
 
-NOTES="Mac (Apple Silicon) and Windows (x64)."
+NOTES="Mac (Apple Silicon) and Windows (x64).
+
+On Windows the installer isn't code signed yet, so Windows may say \"Windows protected your PC\". Pick More info, then Run anyway."
 if [ -n "${RELEASE_NOTES:-}" ]; then
   NOTES="$(cat "$RELEASE_NOTES")"
 fi
@@ -105,7 +111,7 @@ URL="https://github.com/$REPO/releases/download/$TAG/$(basename "$PACKAGE")"
 gh release download "$TAG" -p latest.json -O "$OUT/latest.current.json" 2>/dev/null || true
 node scripts/latest-json.mjs "$OUT/latest.json" "$VERSION" "$NOTES" darwin-aarch64 "$BUNDLE/macos/${NAME}.app.tar.gz.sig" "$URL" "$OUT/latest.current.json"
 
-FILES=("$DMG" "$PACKAGE" "$OUT/latest.json")
+FILES=("$DMG" "$LATEST_DMG" "$PACKAGE" "$OUT/latest.json")
 if gh release view "$TAG" >/dev/null 2>&1; then
   gh release upload "$TAG" "${FILES[@]}" --clobber
 else

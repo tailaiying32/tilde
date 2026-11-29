@@ -4,7 +4,9 @@ A lightweight, native desktop workspace for your coding agents.
 
 Supports **Claude Code**, **Codex**, **Antigravity**, and **Cursor** using your existing CLI logins.
 
-[Download for macOS](https://github.com/tailaiying32/tilde/releases/latest) · Windows coming soon.
+Download for [macOS](https://github.com/tailaiying32/tilde/releases/latest/download/Tilde_aarch64.dmg) or [Windows](https://github.com/tailaiying32/tilde/releases/latest/download/Tilde_x64-setup.exe), or see [all releases](https://github.com/tailaiying32/tilde/releases).
+
+> **Windows:** the installer isn't code signed yet, so Windows may say "Windows protected your PC". Pick **More info**, then **Run anyway**.
 
 <!-- ![Tilde workspace with an active chat, plan, and inline comment dock](assets/screenshot.png) -->
 https://github.com/user-attachments/assets/8e6d8ed1-d77c-4a38-b2ff-60c78d38d41a
@@ -90,7 +92,7 @@ Each agent also keeps its own transcript of every chat in its own folder (`~/.cl
 
 ## Requirements
 
-- macOS (Apple Silicon)
+- macOS (Apple Silicon) or Windows 10/11 (x64)
 - At least one supported CLI installed and signed in (`claude`, `codex`, `agy`, or `cursor`)
 
 ## Feedback
