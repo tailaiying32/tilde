@@ -3,10 +3,10 @@
   // Samples the exact `~/` geometry from src/lib/appIcon.ts onto a 64x21
   // terminal shade-block grid (· ░ ▒ ▓ █). Assembles cleanly on load and
   // responds to hover with crisp stepped shade relief (no click, no glints).
-  // The shades are painted, not typed: each font draws ░▒▓ its own way (Windows'
-  // Cascadia as hatching, the Mac's as fine dots), and cells sized in CSS pixels
-  // land between screen pixels at 125% or 150% scaling. Painting the Mac's dot
-  // patterns on whole screen pixels looks the same everywhere.
+  // On a Mac the grid is text, drawn by the Mac's own fonts. Elsewhere it is
+  // painted: other fonts draw ░▒▓ their own way (Windows' Cascadia as
+  // hatching), and at 125% or 150% scaling text cells land between screen
+  // pixels and smear. The painting copies the Mac's glyphs on whole pixels.
   import { onMount } from "svelte";
 
   let {
@@ -168,9 +168,12 @@
   const INTRO_END = 1350;
 
   type Tone = "none" | "faint" | "dim" | "accent" | "bright";
+  type RenderRun = { tone: Tone; text: string };
 
+  const painted = typeof navigator !== "undefined" && !/Mac|iPhone|iPad/.test(navigator.userAgent);
+  let rows = $state<RenderRun[][]>([]);
   let gridEl: HTMLElement | undefined;
-  let canvasEl: HTMLCanvasElement | undefined;
+  let canvasEl: HTMLCanvasElement | undefined = $state();
 
   const reduced =
     typeof window !== "undefined"
@@ -186,6 +189,28 @@
 
   const trail = new Float32Array(N);
   let raf = 0;
+
+  function compress(chars: string[], tones: Tone[]): RenderRun[][] {
+    const out: RenderRun[][] = [];
+    for (let r = 0; r < ROWS; r++) {
+      const line: RenderRun[] = [];
+      let curTone: Tone = tones[r * COLS];
+      let buf = chars[r * COLS];
+      for (let c = 1; c < COLS; c++) {
+        const idx = r * COLS + c;
+        if (tones[idx] === curTone) {
+          buf += chars[idx];
+        } else {
+          line.push({ tone: curTone, text: buf });
+          curTone = tones[idx];
+          buf = chars[idx];
+        }
+      }
+      line.push({ tone: curTone, text: buf });
+      out.push(line);
+    }
+    return out;
+  }
 
   // How the grid is painted. A cell is as a monospace character at the size
   // the page gives the mark (the canvas's font size): 0.6em wide, 1.04em tall, rounded
@@ -218,8 +243,8 @@
     dpr = window.devicePixelRatio || 1;
     cellW = Math.max(2, Math.round(size * 0.6 * dpr));
     cellH = Math.max(2, Math.round(size * 1.04 * dpr));
-    // The dots are a screen pixel at 1x and 1.5x, two at 2x and up.
-    unit = Math.max(1, Math.round(dpr * 0.75));
+    // About three dots across a cell, as in the Mac's ░.
+    unit = Math.max(1, Math.round(cellW / 6));
     canvasEl.width = cellW * COLS;
     canvasEl.height = cellH * ROWS;
     canvasEl.style.width = `${canvasEl.width / dpr}px`;
@@ -380,7 +405,8 @@
       }
     }
 
-    paint(chars, tones);
+    if (painted) paint(chars, tones);
+    else rows = compress(chars, tones);
     return active;
   }
 
@@ -435,24 +461,25 @@
   }
 
   onMount(() => {
-    readColors();
-    measure();
     introStart = performance.now();
     kick();
-    // A new size or theme repaints the last frame (the page's own CSS can't
-    // reach into a canvas). Zooming the page or moving to another screen
-    // changes the pixel ratio, which a resize also reports.
-    const repaint = () => paint(lastChars, lastTones);
-    const onResize = () => {
+    // Painted: a new size or theme repaints the last frame (the page's own CSS
+    // can't reach into a canvas). Zooming the page or moving to another
+    // screen changes the pixel ratio, which a resize also reports.
+    const repaint = () => {
       measure();
-      repaint();
+      paint(lastChars, lastTones);
     };
-    window.addEventListener("resize", onResize);
     const mo = new MutationObserver(() => {
       readColors();
       repaint();
     });
-    mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+    if (painted) {
+      readColors();
+      repaint();
+      window.addEventListener("resize", repaint);
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+    }
     const TOUCH = ["touchstart", "touchmove", "touchend", "touchcancel"] as const;
     for (const name of TOUCH) window.addEventListener(name, onTouch, { passive: true });
     // Leaving the window does not always send a leave to the mark itself,
@@ -470,7 +497,7 @@
     window.addEventListener("blur", onExit);
     return () => {
       mo.disconnect();
-      window.removeEventListener("resize", onResize);
+      window.removeEventListener("resize", repaint);
       if (raf) cancelAnimationFrame(raf);
       for (const name of TOUCH) window.removeEventListener(name, onTouch);
       root.removeEventListener("mouseleave", onExit);
@@ -489,7 +516,11 @@
     onpointermove={onMove}
     onpointerleave={onLeave}
   >
-    <canvas class="grid" bind:this={canvasEl} aria-hidden="true"></canvas>
+    {#if painted}
+      <canvas class="paint" bind:this={canvasEl} aria-hidden="true"></canvas>
+    {:else}
+      <pre class="grid" aria-hidden="true">{#each rows as line, r (r)}<span class="row">{#each line as run, k (k)}{#if run.tone === "none"}{run.text}{:else}<span class={run.tone}>{run.text}</span>{/if}{/each}</span>{/each}</pre>
+    {/if}
   </div>
 </div>
 
@@ -508,10 +539,36 @@
     user-select: none;
     -webkit-user-select: none;
   }
-  .grid {
+  .paint {
     display: block;
-    /* Generous centerpiece scale while keeping room on laptops and phones:
-       the size of one character of the grid (see measure). */
+    /* The size of one character of the grid, as .grid below (see measure). */
     font-size: clamp(8.6px, min(1.52vw, 2.08vh), 18.5px);
+  }
+  .grid {
+    margin: 0;
+    font-family: var(--font-family);
+    /* Generous centerpiece scale while keeping room on laptops and phones. */
+    font-size: clamp(8.6px, min(1.52vw, 2.08vh), 18.5px);
+    line-height: 1.04;
+    letter-spacing: 0;
+    white-space: pre;
+    display: flex;
+    flex-direction: column;
+  }
+  .row {
+    display: block;
+    height: 1.04em;
+  }
+  .accent {
+    color: var(--accent);
+  }
+  .bright {
+    color: var(--bright);
+  }
+  .dim {
+    color: var(--dim);
+  }
+  .faint {
+    color: var(--faint);
   }
 </style>

@@ -139,13 +139,16 @@
     document.addEventListener("pointerout", onOut);
     window.addEventListener("blur", onExit);
 
-    // The dot characters (· : ░) are painted on whole screen pixels, as the
-    // mark's shades are (see HeroMark): typed, each font draws them its own
-    // way, and at 125% or 150% scaling they smear into near nothing.
+    // Away from a Mac the dot characters (· : ░) are painted on whole screen
+    // pixels, as the mark's shades are (see HeroMark): other fonts draw them
+    // their own way, and at 125% or 150% scaling they smear into near nothing.
+    // A Mac's fonts draw them as intended.
+    const painted = !/Mac|iPhone|iPad/.test(navigator.userAgent);
     let dotFills = new Map<string, CanvasPattern | null>();
     let dotsAt = 0;
     function quarterDots(color: string): CanvasPattern | null {
-      const unit = Math.max(1, Math.round(dpr * 0.75));
+      // About three dots across, as in the Mac's ░.
+      const unit = Math.max(1, Math.round((7 * dpr) / 6));
       if (unit !== dotsAt) {
         dotFills = new Map();
         dotsAt = unit;
@@ -283,7 +286,7 @@
 
           ctx.globalAlpha = alpha;
           ctx.fillStyle = color;
-          if (ch === "~") {
+          if (ch === "~" || !painted) {
             ctx.fillText(ch, x0, y0);
           } else {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
