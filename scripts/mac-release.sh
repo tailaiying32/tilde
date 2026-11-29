@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds, signs and notarizes the Mac app, then puts it on GitHub as a release:
 # the disk image for new installs, and the update package plus `latest.json`
-# that installed apps look for (see src-tauri/src/update.rs). Run it from the
+# that installed apps look for (see src-tauri/src/update.rs). The Windows half
+# comes from windows-release.sh on Windows, before or after this. Run it from the
 # main folder, on main, with nothing unpushed: the release's tag is put on the
 # commit that was built.
 #
@@ -93,19 +94,16 @@ PACKAGE="$OUT/${NAME}_${VERSION}_aarch64.app.tar.gz"
 cp "$BUNDLE/dmg/${NAME}_${VERSION}_aarch64.dmg" "$DMG"
 cp "$BUNDLE/macos/${NAME}.app.tar.gz" "$PACKAGE"
 
-NOTES="Mac (Apple Silicon). Windows coming soon."
+NOTES="Mac (Apple Silicon) and Windows (x64)."
 if [ -n "${RELEASE_NOTES:-}" ]; then
   NOTES="$(cat "$RELEASE_NOTES")"
 fi
 
-# What installed apps read to learn of this version (the updater's format).
-node -e '
-  const fs = require("fs");
-  const [file, version, notes, sig, url] = process.argv.slice(1);
-  const platforms = { "darwin-aarch64": { signature: fs.readFileSync(sig, "utf8").trim(), url } };
-  fs.writeFileSync(file, JSON.stringify({ version, notes, pub_date: new Date().toISOString(), platforms }, null, 2) + "\n");
-' "$OUT/latest.json" "$VERSION" "$NOTES" "$BUNDLE/macos/${NAME}.app.tar.gz.sig" \
-  "https://github.com/$REPO/releases/download/$TAG/$(basename "$PACKAGE")"
+# What installed apps read to learn of this version. A release the Windows
+# build already went to keeps its Windows entry (see windows-release.sh).
+URL="https://github.com/$REPO/releases/download/$TAG/$(basename "$PACKAGE")"
+gh release download "$TAG" -p latest.json -O "$OUT/latest.current.json" 2>/dev/null || true
+node scripts/latest-json.mjs "$OUT/latest.json" "$VERSION" "$NOTES" darwin-aarch64 "$BUNDLE/macos/${NAME}.app.tar.gz.sig" "$URL" "$OUT/latest.current.json"
 
 FILES=("$DMG" "$PACKAGE" "$OUT/latest.json")
 if gh release view "$TAG" >/dev/null 2>&1; then
