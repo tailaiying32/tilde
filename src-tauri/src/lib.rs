@@ -1174,6 +1174,17 @@ const EDIT_KEYS: [(&str, &str); 3] = [
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The window's saved settings stay in the folder made before the rename
+    // (the identifier, and with it the web view's folder, changed). WebView2
+    // reads this before the folder it is handed. One set by hand wins.
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        let old = std::env::var_os("LOCALAPPDATA").and_then(|local| home::old_webview_folder(Path::new(&local)));
+        if let Some(old) = old {
+            // SAFETY: first thing at start, before any other thread runs.
+            unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", old) };
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())

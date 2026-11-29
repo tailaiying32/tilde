@@ -66,11 +66,41 @@ pub fn move_old_home(user_home: &Path) -> PathBuf {
     #[cfg(unix)]
     let linked = std::os::unix::fs::symlink(&new, &old);
     #[cfg(windows)]
-    let linked = std::os::windows::fs::symlink_dir(&new, &old);
+    let linked = junction(&old, &new);
     if let Err(e) = linked {
         eprintln!("tilde: couldn't leave a link at {}: {e}", old.display());
     }
     new
+}
+
+/// Leaves a directory junction at `link` pointing to `target`. Windows makes a
+/// symbolic link only for an admin or in Developer Mode; a junction needs
+/// neither, and opens the same for every program. There is no call for one in
+/// the standard library, so `mklink` makes it.
+#[cfg(windows)]
+fn junction(link: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string()))
+    }
+}
+
+/// The folder the window's web view keeps its storage in (saved settings and
+/// model lists), on Windows: the one made when the app was called Harness, if
+/// it is there, as `data_folder` does for chats. Nothing when that folder is
+/// missing, so the new name's own folder is used.
+pub fn old_webview_folder(local_data: &Path) -> Option<PathBuf> {
+    let old = local_data.join("com.harness.app");
+    old.join("EBWebView").is_dir().then_some(old)
 }
 
 /// Writes a small command file, if it isn't there as it should be, and makes it runnable.
@@ -496,12 +526,10 @@ mod tests {
 
         assert_eq!(move_old_home(&user), new);
         assert_eq!(std::fs::read_to_string(new.join("preferences.md")).unwrap(), "be brief");
-        // The old path still opens the same files.
-        #[cfg(unix)]
-        {
-            assert!(std::fs::symlink_metadata(&old).unwrap().file_type().is_symlink());
-            assert_eq!(std::fs::read_to_string(old.join("preferences.md")).unwrap(), "be brief");
-        }
+        // The old path still opens the same files (on Windows through a
+        // junction, which needs no admin; Rust reports it as a link too).
+        assert!(std::fs::symlink_metadata(&old).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(old.join("preferences.md")).unwrap(), "be brief");
         // The next start changes nothing.
         assert_eq!(move_old_home(&user), new);
         assert!(new.join("projects").is_dir());
@@ -537,6 +565,18 @@ mod tests {
         std::fs::create_dir_all(base.join("com.harness.app")).unwrap();
         assert_eq!(data_folder(&base), base.join("com.harness.app"));
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn the_web_view_keeps_its_storage_where_an_older_build_made_it() {
+        let local = scratch();
+        assert_eq!(old_webview_folder(&local), None);
+        // A folder without the web view's own data isn't worth keeping to.
+        std::fs::create_dir_all(local.join("com.harness.app")).unwrap();
+        assert_eq!(old_webview_folder(&local), None);
+        std::fs::create_dir_all(local.join("com.harness.app").join("EBWebView")).unwrap();
+        assert_eq!(old_webview_folder(&local), Some(local.join("com.harness.app")));
+        let _ = std::fs::remove_dir_all(local);
     }
 
     #[test]
