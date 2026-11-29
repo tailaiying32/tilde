@@ -79,6 +79,13 @@ body,
   margin: 0;
 }
 
+/* Windows draws its own title bar, coloured like the theme (`title_bar` in
+   lib.rs); a line sets it off from the app below, as elsewhere. */
+:root.win #app {
+  box-sizing: border-box;
+  border-top: 1px solid var(--line);
+}
+
 body {
   background: var(--bg);
   color: var(--fg);
