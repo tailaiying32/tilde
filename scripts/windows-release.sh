@@ -11,7 +11,7 @@
 #   ./scripts/windows-release.sh --no-upload  build and sign, but put nothing on GitHub
 #
 # The installer isn't code signed yet, so Windows shows "Windows protected your
-# PC" until people pick "More info" then "Run anyway".
+# PC" until people pick "More info" then "Run anyway". The release notes say so.
 #
 # Updates are signed with the same key as the Mac's (see mac-release.sh): copy
 # the file from the Mac to UPDATE_KEY_FILE (default: ~/.tauri/tilde-update.key).
@@ -86,8 +86,14 @@ rm -rf "$OUT"
 mkdir -p "$OUT"
 cp "$SETUP" "$OUT/"
 INSTALLER="$OUT/$(basename "$SETUP")"
+# The same installer without the version, so the website can link to the
+# newest one (releases/latest/download/<name>).
+LATEST_SETUP="$OUT/${NAME}_x64-setup.exe"
+cp "$SETUP" "$LATEST_SETUP"
 
-NOTES="Mac (Apple Silicon) and Windows (x64)."
+NOTES="Mac (Apple Silicon) and Windows (x64).
+
+On Windows the installer isn't code signed yet, so Windows may say \"Windows protected your PC\". Pick More info, then Run anyway."
 if [ -n "${RELEASE_NOTES:-}" ]; then
   NOTES="$(cat "$RELEASE_NOTES")"
 fi
@@ -106,9 +112,9 @@ URL="https://github.com/$REPO/releases/download/$TAG/$(basename "$INSTALLER")"
 if gh release view "$TAG" >/dev/null 2>&1; then
   gh release download "$TAG" -p latest.json -O "$OUT/latest.current.json" 2>/dev/null || true
   node scripts/latest-json.mjs "$OUT/latest.json" "$VERSION" "$NOTES" windows-x86_64 "$SETUP.sig" "$URL" "$OUT/latest.current.json"
-  gh release upload "$TAG" "$INSTALLER" "$OUT/latest.json" --clobber
+  gh release upload "$TAG" "$INSTALLER" "$LATEST_SETUP" "$OUT/latest.json" --clobber
 else
   node scripts/latest-json.mjs "$OUT/latest.json" "$VERSION" "$NOTES" windows-x86_64 "$SETUP.sig" "$URL"
-  gh release create "$TAG" "$INSTALLER" "$OUT/latest.json" --target "$COMMIT" --title "$NAME $VERSION" --notes "$NOTES"
+  gh release create "$TAG" "$INSTALLER" "$LATEST_SETUP" "$OUT/latest.json" --target "$COMMIT" --title "$NAME $VERSION" --notes "$NOTES"
 fi
 echo "Released $NAME $VERSION for Windows: $(gh release view "$TAG" --json url -q .url)"
