@@ -39,6 +39,8 @@
   const onClick = contentClick({
     base: () => (!chat.activeTab || chat.activeTab === PLAN_TAB || chat.activeTab === NOTES_TAB ? chat.root : folderOf(chat.activeTab)),
     openDoc: (path) => void chat.openFile(path),
+    openImage: (path) => chat.openImage({ path }),
+    showError: (text) => chat.showError(text),
   });
 
   const active = $derived(chat.activeTab);

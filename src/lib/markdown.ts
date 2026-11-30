@@ -38,6 +38,17 @@ const md = new MarkdownIt({ html: false, linkify: true });
 const validateLink = md.validateLink.bind(md);
 md.validateLink = (url) => /^file:/i.test(url.trim()) || validateLink(url);
 
+// A Windows path in a link keeps every backslash as written. Markdown reads
+// `\.` or `\_` as an escaped character, so `C:\Users\me\.tilde\x.png` would
+// lose the backslash before `.tilde` and point at a file that isn't there.
+const parseLinkDestination = md.helpers.parseLinkDestination;
+md.helpers.parseLinkDestination = (str, start, max) => {
+  const found = parseLinkDestination(str, start, max);
+  if (!found.ok) return found;
+  const raw = str.slice(start, found.pos).replace(/^<([^]*)>$/, "$1");
+  return /^([a-z]:\\|\\\\)/i.test(raw) ? { ...found, str: raw } : found;
+};
+
 function codeBlock(code: string, lang: string): string {
   const source = code.replace(/\n$/, "");
   const body =

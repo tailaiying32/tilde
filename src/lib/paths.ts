@@ -63,8 +63,10 @@ export function localPath(href: string, base: string, home: string): string | nu
   let path = href.trim();
   if (!path || path.startsWith("#")) return null;
   const drive = /^[a-z]:[\\/]/i;
+  // A drive letter isn't a scheme, also with its backslash written as %5C, as markdown links have it.
+  const driveLink = /^[a-z]:([\\/]|%5c)/i;
   if (/^file:/i.test(path)) path = path.replace(/^file:(\/\/(localhost)?)?/i, "");
-  else if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !drive.test(path)) return null; // a web link or other scheme
+  else if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !driveLink.test(path)) return null; // a web link or other scheme
   path = path.replace(/[?#].*$/, "");
   try {
     path = decodeURIComponent(path);

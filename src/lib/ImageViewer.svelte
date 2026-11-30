@@ -1,20 +1,24 @@
 <script lang="ts">
-  // One of the chat's images, drawn over the top bar, chat and side panel
+  // One of the chat's images, or an image file a link points at, drawn over the top bar, chat and side panel
   // the way settings are, sized to fit. Clicking the picture switches between that and
   // its actual pixels (one image pixel per screen pixel), to make out detail. A pinch,
   // ⌘-scroll or + and - zoom freely, about the pointer; 0 fits it again.
   // ← and → step through the chat's images; Escape, close or a click beside the
   // picture closes it. The picture is read from the core only while shown.
+  // A linked file stands alone: ← and → don't step from it.
   import { flushSync } from "svelte";
   import BarIcon from "./BarIcon.svelte";
-  import { readImage } from "./ipc";
+  import { readImage, readShownImage } from "./ipc";
   import type { Chat } from "./state/chat.svelte";
 
   let { chat }: { chat: Chat } = $props();
 
   const image = $derived(chat.viewing!);
-  const list = $derived(chat.allImages);
-  const at = $derived(list.findIndex((i) => i.n === image.n));
+  /** The linked file shown, if it's one; else one of the chat's images. */
+  const file = $derived("path" in image ? image.path : null);
+  const list = $derived(file === null ? chat.allImages : []);
+  const at = $derived("n" in image ? list.findIndex((i) => i.n === image.n) : -1);
+  const name = $derived("n" in image ? `image ${image.n}` : image.path.replace(/^.*[\\/]/, ""));
 
   let url = $state<string | null>(null);
   let failed = $state(false);
@@ -30,7 +34,7 @@
   let img = $state<HTMLImageElement>();
 
   $effect(() => {
-    const { n, media_type } = image;
+    const shown = image;
     const sessionId = chat.sessionId;
     url = null;
     failed = false;
@@ -38,14 +42,21 @@
     zoom = null;
     let made: string | null = null;
     let gone = false;
-    readImage(sessionId, n).then(
+    const read = "n" in shown ? readImage(sessionId, shown.n) : readShownImage(shown.path);
+    read.then(
       (bytes) => {
         if (gone) return;
-        made = URL.createObjectURL(new Blob([bytes], { type: media_type }));
+        made = URL.createObjectURL(new Blob([bytes], { type: "n" in shown ? shown.media_type : fileType(shown.path) }));
         url = made;
       },
-      () => {
-        if (!gone) failed = true;
+      (e) => {
+        if (gone) return;
+        failed = true;
+        // A linked file that can't be read says why in the chat, like other links.
+        if ("path" in shown) {
+          chat.viewing = null;
+          chat.showError(`Couldn't open ${shown.path}: ${e}`);
+        }
       },
     );
     return () => {
@@ -59,6 +70,13 @@
     root.focus();
     return () => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
   });
+
+  /** The media type for an image file, by its extension. An svg is drawn as a
+      picture, so any script in it never runs. */
+  function fileType(path: string): string {
+    const ext = path.replace(/^.*\./, "").toLowerCase();
+    return ext === "svg" ? "image/svg+xml" : ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+  }
 
   /** The picture's width at one image pixel per screen pixel. */
   const actualWidth = () => (img ? img.naturalWidth / window.devicePixelRatio : 0);
@@ -166,7 +184,7 @@
   }
 
   const label = $derived(
-    [`image ${image.n}`, failed ? "couldn't load" : size ? `${size.w}×${size.h}` : "", zoom === 1 ? "actual pixels" : zoom ? `${Math.round(zoom * 100)}%` : ""]
+    [name, failed ? "couldn't load" : size ? `${size.w}×${size.h}` : "", zoom === 1 ? "actual pixels" : zoom ? `${Math.round(zoom * 100)}%` : ""]
       .filter(Boolean)
       .join(" · "),
   );
@@ -175,7 +193,7 @@
 <svelte:window onresize={measure} onkeydown={onKey} />
 
 <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
-<div class="viewer" bind:this={root} tabindex="-1" role="dialog" aria-label="image {image.n}">
+<div class="viewer" bind:this={root} tabindex="-1" role="dialog" aria-label={name}>
   <!-- It covers the title bar's strip, so its empty space moves the window. -->
   <div class="bar" data-tauri-drag-region>
     <span class="label">{label}</span>
@@ -195,7 +213,7 @@
       <img
         bind:this={img}
         src={url}
-        alt="image {image.n}"
+        alt={name}
         class:zoom-in={shrunk}
         class:zoom-out={actual}
         style:width={zoom ? `${actualWidth() * zoom}px` : null}
