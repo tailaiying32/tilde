@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Tilde</title>
+    <title>Tilde — Desktop App for AI Coding Agents: Claude Code, Codex, Cursor</title>
     <meta
       name="description"
       content="Tilde is a lightweight, native macOS and Windows workspace for Claude Code, Codex, Antigravity, and Cursor—using your existing CLI logins with local context, inline comments, git worktrees, terminal, and browser."
@@ -18,7 +18,7 @@
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Tilde" />
-    <meta property="og:title" content="Tilde" />
+    <meta property="og:title" content="Tilde — Desktop App for AI Coding Agents" />
     <meta
       property="og:description"
       content="A lightweight, thoughtfully designed macOS and Windows workspace for Claude Code, Codex, Antigravity, and Cursor using your existing CLI logins."
@@ -29,7 +29,7 @@
     <meta property="og:image:alt" content="Tilde — ~/ mark and description" />
 
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Tilde" />
+    <meta name="twitter:title" content="Tilde — Desktop App for AI Coding Agents" />
     <meta
       name="twitter:description"
       content="A lightweight, thoughtfully designed macOS and Windows workspace for Claude Code, Codex, Antigravity, and Cursor using your existing CLI logins."
@@ -39,18 +39,30 @@
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "SoftwareApplication",
-        "name": "Tilde",
-        "operatingSystem": "macOS, Windows",
-        "applicationCategory": "DeveloperApplication",
-        "description": "A lightweight, thoughtfully designed native desktop workspace for Claude Code, Codex, Antigravity, and Cursor using your existing CLI logins.",
-        "downloadUrl": "https://github.com/tailaiying32/tilde/releases/latest",
-        "codeRepository": "https://github.com/tailaiying32/tilde",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD"
-        }
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "name": "Tilde",
+            "alternateName": ["Tilde app", "Tilde AI", "usetilde"],
+            "url": "%SITE_ORIGIN%/"
+          },
+          {
+            "@type": "SoftwareApplication",
+            "name": "Tilde",
+            "alternateName": ["Tilde app", "Tilde AI", "Tilde coding agents"],
+            "url": "%SITE_ORIGIN%/",
+            "operatingSystem": "macOS, Windows",
+            "applicationCategory": "DeveloperApplication",
+            "description": "A lightweight, thoughtfully designed native desktop app for AI coding agents: Claude Code, Codex, Antigravity, and Cursor, using your existing CLI logins.",
+            "downloadUrl": "https://github.com/tailaiying32/tilde/releases/latest",
+            "codeRepository": "https://github.com/tailaiying32/tilde",
+            "offers": {
+              "@type": "Offer",
+              "price": "0",
+              "priceCurrency": "USD"
+            }
+          }
+        ]
       }
     </script>
 
