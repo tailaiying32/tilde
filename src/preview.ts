@@ -141,6 +141,7 @@ let projects: ProjectRow[] = [
       row("saved", `${home}/code/tilde`, "Add a sidebar with saved chats", 2, "tilde/add-a-sidebar-9f2c1e", "open"),
       row("working", `${home}/code/tilde`, "Why is the idle timer late when hidden?", 9, "tilde/idle-timer-late-4be0a1"),
       row("waiting", `${home}/code/tilde`, "Bump dependencies and run the tests", 30),
+      row("site", `${home}/code/tilde`, "Docs sidebar like Stripe's", 40),
       row("unseen", `${home}/code/tilde`, "Tidy the footer so it stays on one line", 55, "tilde/tidy-the-footer-77d3aa", "merged"),
       row("looks", `${home}/code/tilde`, "Move the idle timer to the core", 70, "tilde/idle-timer-core-c01d5e", "draft"),
       row("split", `${home}/code/tilde`, "Several pull requests per chat", 80, "tilde/split-task-part-3", split),
@@ -320,6 +321,19 @@ const askingChat: AgentEvent[] = [
   result("w1", "…"),
   tool("w2", "mcp__tilde_worktree__ask", { name: "bump dependencies" }),
   { kind: "worktree_ask", request_id: "wt-1", repo_root: `${home}/code/tilde`, tool_id: "w2", name: "bump dependencies" },
+];
+
+/** The sites the preview's project lets the agent use. */
+let previewSites = ["*.vercel.app"];
+
+/** A chat whose agent reached a site the project doesn't allow yet. */
+const siteChat: AgentEvent[] = [
+  { kind: "user_message", text: "Make our docs sidebar work like Stripe's." },
+  { kind: "session_started", agent_session_id: "agent-site", model: "claude-fable-5-2", mode: "auto" },
+  tool("s1", "mcp__tilde_browser__open", { url: "docs.stripe.com/payments" }),
+  result("s1", "docs.stripe.com isn't one of the sites this project allows. The user is being asked whether you may use it. End your turn now. Their answer comes as your next message."),
+  { kind: "site_ask", request_id: "site-1", site: "docs.stripe.com", url: "https://docs.stripe.com/payments" },
+  ended,
 ];
 
 /** A chat that moved to a worktree, then was put away and brought back. */
@@ -728,6 +742,21 @@ const commands: Record<string, (args: Args) => unknown> = {
   remove_skill: (args) => {
     skills = skills.filter((s) => s.name !== args.name);
   },
+  choose_site: (args) => {
+    emit(args.sessionId, { kind: "site_chosen", request_id: args.requestId, decision: args.decision });
+    if (args.decision === "always_allow" && !previewSites.includes("docs.stripe.com")) previewSites = [...previewSites, "docs.stripe.com"];
+  },
+  browser_sites: () => previewSites,
+  add_browser_site: (args) => {
+    const site = String(args.site).trim().toLowerCase();
+    if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(site)) throw `Not a site: ${site}. Type a host like docs.example.com or *.example.com.`;
+    if (!previewSites.includes(site)) previewSites = [...previewSites, site];
+    return previewSites;
+  },
+  remove_browser_site: (args) => {
+    previewSites = previewSites.filter((s) => s !== args.site);
+    return previewSites;
+  },
   choose_worktree: (args) => {
     emit(args.sessionId, { kind: "worktree_chosen", choice: args.choice });
     if (args.choice === "worktree") {
@@ -751,7 +780,7 @@ const commands: Record<string, (args: Args) => unknown> = {
   },
   load_session: (args) => ({
     session: [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === args.sessionId),
-    events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
+    events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "site" ? siteChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
     live: args.sessionId === "planning" || args.sessionId === "waiting" || args.sessionId === "agents",
     chat_folder: chatFolder(projectOf(args.sessionId), args.sessionId),
   }),
@@ -971,8 +1000,9 @@ const commands: Record<string, (args: Args) => unknown> = {
   browser_navigate: (args: Args) => {
     const chat = String(args.chatId);
     const url = String(args.url).trim();
-    if (!/^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])?(:\d+)?(\/|$)/.test(url)) throw `Only localhost pages can be opened here, not ${url}.`;
-    const full = url.includes("://") ? url : `http://${url.startsWith(":") ? "localhost" + url : url}`;
+    if (!url || /\s/.test(url) || (url.includes("://") && !/^https?:\/\//.test(url))) throw `Not a web address: ${url}`;
+    const local = /^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/.test(url);
+    const full = url.includes("://") ? url : url.startsWith(":") ? `http://localhost${url}` : `${local ? "http" : "https"}://${url}`;
     const pages = browserOf(chat);
     const id = (args.tab as string | null) ?? pages.shown ?? newBrowserTab(chat);
     const tab = pages.tabs.find((t) => t.id === id);

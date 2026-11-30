@@ -380,7 +380,7 @@ impl SessionManager {
 
     /// Sends the agent a note from the app that the chat doesn't show,
     /// starting its process if it isn't running.
-    async fn send_note(&self, session_id: &str, note: &str) -> Result<(), String> {
+    pub(super) async fn send_note(&self, session_id: &str, note: &str) -> Result<(), String> {
         let saved = self.0.store.session(session_id)?.ok_or("That chat no longer exists")?;
         let message_id = uuid::Uuid::new_v4().to_string();
         self.send_inner(

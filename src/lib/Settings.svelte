@@ -8,7 +8,24 @@
   import { refreshSkills } from "./commands.svelte";
   import { iconUrl } from "./appIcon";
   import { closeFind, domSearcher } from "./find";
-  import { AGENTS, ANTIGRAVITY, CLAUDE, CODEX, agentLabel, importSkill, listSkills, pickFile, pickFolder, removeSkill, type AgentId, type ModelInfo, type SkillInfo } from "./ipc";
+  import {
+    AGENTS,
+    ANTIGRAVITY,
+    CLAUDE,
+    CODEX,
+    addBrowserSite,
+    agentLabel,
+    browserSites,
+    importSkill,
+    listSkills,
+    pickFile,
+    pickFolder,
+    removeBrowserSite,
+    removeSkill,
+    type AgentId,
+    type ModelInfo,
+    type SkillInfo,
+  } from "./ipc";
   import type { AgentModels } from "./models";
   import type { AppState, Limit } from "./state/app.svelte";
   import {
@@ -273,6 +290,48 @@
     }
   }
 
+  // The sites the browser lets the agent use in the shown chat's project,
+  // besides localhost.
+  const project = $derived(app.current.projectPath.trim());
+  const projectName = $derived(project.split(/[\\/]/).filter(Boolean).pop() ?? project);
+  let sites = $state<string[]>([]);
+  let newSite = $state("");
+  let siteProblem = $state("");
+  /** The site whose "remove" was clicked, asking to be sure. */
+  let removingSite = $state<string | null>(null);
+
+  $effect(() => {
+    const folder = project;
+    sites = [];
+    if (!folder) return;
+    browserSites(folder)
+      .then((list) => {
+        if (folder === project) sites = list;
+      })
+      .catch((e) => (siteProblem = String(e)));
+  });
+
+  async function addSite() {
+    siteProblem = "";
+    if (!newSite.trim()) return;
+    try {
+      sites = await addBrowserSite(project, newSite);
+      newSite = "";
+    } catch (e) {
+      siteProblem = String(e);
+    }
+  }
+
+  async function removeSite(site: string) {
+    siteProblem = "";
+    removingSite = null;
+    try {
+      sites = await removeBrowserSite(project, site);
+    } catch (e) {
+      siteProblem = String(e);
+    }
+  }
+
   /** A page within Settings, in place of the list; null for the list. */
   let page = $state<"preferences" | null>(null);
   let shell = $state<HTMLElement>();
@@ -406,6 +465,41 @@
         {/each}
       </div>
     </section>
+
+    {#if project}
+      <section>
+        <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>
+        <div class="warn-line">Pages here can steer the agent.</div>
+        {#each sites as site (site)}
+          <div class="row">
+            <span class="name">{site}</span>
+            {#if removingSite === site}
+              <span class="warn">Remove {site}?</span>
+              <button class="danger" onclick={() => removeSite(site)}>yes</button>
+              <button class="act" onclick={() => (removingSite = null)}>no</button>
+            {:else}
+              <button class="act" onclick={() => (removingSite = site)}>remove</button>
+            {/if}
+          </div>
+        {/each}
+        <div class="empty">
+          <input
+            class="site-input"
+            bind:value={newSite}
+            placeholder="docs.example.com or *.example.com"
+            spellcheck="false"
+            autocapitalize="off"
+            onkeydown={(e) => {
+              if (e.key === "Enter") void addSite();
+            }}
+          />
+          <button class="act" onclick={addSite}>add</button>
+        </div>
+        {#if siteProblem}
+          <div class="sub">{siteProblem}</div>
+        {/if}
+      </section>
+    {/if}
 
     {#if modelAgents.length}
       <section>
@@ -718,6 +812,26 @@
   .skill {
     flex-shrink: 0;
     color: var(--fg);
+  }
+  .faint {
+    color: var(--faint);
+    font-weight: 400;
+  }
+  .warn-line {
+    color: var(--faint);
+  }
+  .site-input {
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    outline: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--bright);
+    caret-color: var(--accent);
+  }
+  .site-input::placeholder {
+    color: var(--faint);
   }
   .about {
     flex: 1;

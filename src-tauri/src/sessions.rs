@@ -2,10 +2,12 @@
 //! message, resume after an exit, shut a process down once its chat has been
 //! idle for a while, and save what happens. See PLAN.md, "Session lifecycle".
 //! Worktrees and the trash are in `sessions/worktrees.rs`; chats started
-//! from another chat in `sessions/new_chats.rs`.
+//! from another chat in `sessions/new_chats.rs`; the browser's questions
+//! about sites in `sessions/sites.rs`.
 
 mod git;
 mod new_chats;
+mod sites;
 mod worktrees;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -189,6 +191,15 @@ struct Session {
     chats_ask_checked: bool,
     /// The new-chats tool's latest call, until its question goes on screen.
     new_chats_tool_id: Option<String>,
+    /// The browser's question about a site, while it waits for the user.
+    site_ask: Option<sites::SiteAsk>,
+    /// The saved history was checked for a site question left open.
+    site_ask_checked: bool,
+    /// Sites the user let the agent use for a turn, each with the count of
+    /// ended turns it lasts until (see `turns_ended`).
+    once_sites: Vec<(String, u64)>,
+    /// Turns ended since the app started.
+    turns_ended: u64,
     /// Tool calls that run `gh pr create`, until their results arrive: what
     /// they print names the chat's new pull request.
     pr_calls: HashSet<String>,
@@ -810,6 +821,7 @@ impl SessionManager {
             .reply_closes_ask(session_id)
             .into_iter()
             .chain(self.reply_closes_chats_ask(session_id))
+            .chain(self.reply_closes_site_ask(session_id))
             .collect();
         for request_id in agent.open_requests() {
             if agent
@@ -989,7 +1001,10 @@ impl SessionManager {
                 }
                 AgentEvent::Status { state } => manager.on_state(&id, run, state),
                 AgentEvent::BackgroundWork { running, .. } => manager.on_background(&id, run, *running > 0),
-                AgentEvent::TurnEnded { .. } => manager.after_turn(&id),
+                AgentEvent::TurnEnded { .. } => {
+                    manager.site_turn_ended(&id);
+                    manager.after_turn(&id)
+                }
                 AgentEvent::AssistantBlock {
                     block: Block::ToolCall { tool_id, name, .. },
                     parent_tool_id: None,
@@ -3168,5 +3183,116 @@ are there now, so use the new paths.)\n\ncarry on",
         }
         rig.manager.choose_new_chats("s1", &card, "start").await.unwrap();
         assert_eq!(rig.started().await.len(), 2);
+    }
+
+    /// The latest site question's ID.
+    fn site_card(rig: &Rig) -> String {
+        rig.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AgentEvent::SiteAsk { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .expect("a site question")
+    }
+
+    fn web(url: &str) -> tauri::Url {
+        tauri::Url::parse(url).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_outside_site_asks_and_allow_once_lasts_one_turn() {
+        let rig = rig(LONG);
+        rig.send("look at the stripe docs").await;
+        let gate = rig.manager.site_gate("s1", "/work");
+        let docs = web("https://docs.stripe.com/api");
+
+        // Local pages never ask.
+        assert!(gate(&web("http://localhost:5173/")).is_none());
+        // An outside one asks once, and the agent is told to end its turn.
+        assert!(gate(&docs).unwrap().contains("End your turn"));
+        assert!(gate(&web("https://example.com/")).unwrap().contains("already being asked about docs.stripe.com"));
+        assert_eq!(rig.saw(|e| matches!(e, AgentEvent::SiteAsk { site, .. } if site == "docs.stripe.com")), 1);
+
+        // Answered after the asking turn ended: good for the next turn only.
+        rig.turn_ends();
+        assert!(rig.manager.choose_site("s1", "nope", Decision::Allow).await.is_err());
+        rig.manager.choose_site("s1", &site_card(&rig), Decision::Allow).await.unwrap();
+        assert!(rig.told().iter().any(|t| t == "say The user allowed docs.stripe.com in the browser for this turn. Carry on."));
+        assert!(gate(&docs).is_none());
+        assert!(gate(&web("https://docs.stripe.com/other")).is_none());
+        assert!(rig.store.browser_sites("/work").unwrap().is_empty());
+        rig.turn_ends();
+        assert!(gate(&docs).is_some(), "asked again in a later turn");
+    }
+
+    #[tokio::test]
+    async fn allow_once_before_the_asking_turn_ends_covers_the_turn_after() {
+        let rig = rig(LONG);
+        rig.send("look").await;
+        let gate = rig.manager.site_gate("s1", "/work");
+        let docs = web("https://docs.stripe.com/");
+        gate(&docs);
+        rig.manager.choose_site("s1", &site_card(&rig), Decision::Allow).await.unwrap();
+        // The asking turn's own end doesn't use it up.
+        rig.turn_ends();
+        assert!(gate(&docs).is_none());
+        rig.turn_ends();
+        assert!(gate(&docs).is_some());
+    }
+
+    #[tokio::test]
+    async fn always_allow_adds_the_site_to_the_project() {
+        let rig = rig(LONG);
+        rig.send("look").await;
+        let gate = rig.manager.site_gate("s1", "/work");
+        gate(&web("https://docs.stripe.com/"));
+        rig.manager.choose_site("s1", &site_card(&rig), Decision::AlwaysAllow).await.unwrap();
+        assert_eq!(rig.store.browser_sites("/work").unwrap(), ["docs.stripe.com"]);
+        assert!(rig.told().iter().any(|t| t.contains("added docs.stripe.com to this project's allowed sites")));
+        rig.turn_ends();
+        rig.turn_ends();
+        assert!(gate(&web("https://docs.stripe.com/x")).is_none());
+        // Only that site, and only in this project.
+        assert!(gate(&web("https://stripe.com/")).is_some());
+        assert!(rig.store.browser_sites("/other").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_or_deny_closes_the_site_question() {
+        let rig = rig(LONG);
+        rig.send("look").await;
+        let gate = rig.manager.site_gate("s1", "/work");
+        gate(&web("https://example.com/"));
+        let card = site_card(&rig);
+        rig.send("never mind").await;
+        let said = rig.told().into_iter().find(|t| t.contains("never mind")).unwrap();
+        assert!(said.starts_with("say (From the app, not the user: The user sent the message below instead of answering whether you may use"), "{said}");
+        assert_eq!(rig.saw(|e| matches!(e, AgentEvent::ApprovalAnswered { request_id, .. } if *request_id == card)), 1);
+        assert!(rig.manager.choose_site("s1", &card, Decision::Allow).await.is_err());
+
+        gate(&web("https://example.com/"));
+        rig.manager.choose_site("s1", &site_card(&rig), Decision::Deny).await.unwrap();
+        assert!(rig.told().iter().any(|t| t.contains("said no to using example.com")));
+        assert!(gate(&web("https://example.com/")).is_some(), "still not allowed");
+    }
+
+    #[tokio::test]
+    async fn an_open_site_question_survives_a_restart() {
+        let rig = rig(LONG);
+        rig.send("look").await;
+        rig.manager.site_gate("s1", "/work")(&web("https://example.com/"));
+        let card = site_card(&rig);
+        {
+            let mut sessions = rig.manager.0.sessions.lock().unwrap();
+            let session = sessions.get_mut("s1").unwrap();
+            session.site_ask = None;
+            session.site_ask_checked = false;
+        }
+        rig.manager.choose_site("s1", &card, Decision::AlwaysAllow).await.unwrap();
+        assert_eq!(rig.store.browser_sites("/work").unwrap(), ["example.com"]);
     }
 }

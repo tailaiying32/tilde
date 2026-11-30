@@ -11,6 +11,7 @@ import {
   browserCurrent,
   closeSession,
   chooseNewChats,
+  chooseSite,
   chooseWorktree,
   interrupt,
   readDoc,
@@ -69,6 +70,8 @@ export type PanelView = "docs" | "side" | "browser" | "terminal" | "info";
 
 /** The browser tool that opens a page (see browser.rs). */
 const BROWSER_OPEN = "mcp__tilde_browser__open";
+/** Questions from the app itself, answered with a message: they outlive the turn. */
+const APP_QUESTIONS: ApprovalItem["approval"][] = ["worktree", "new_chats", "site"];
 
 /** How a chat picked with @ is kept among a message's files: `chat:<id>`. */
 const CHAT_PATH = "chat:";
@@ -77,12 +80,6 @@ const CHAT_PATH = "chat:";
 function clipTitle(title: string): string {
   const plain = title.replace(/\[/g, "(").replace(/\]/g, ")").replace(/\s+/g, " ").trim();
   return plain.length > 40 ? plain.slice(0, 39).trimEnd() + "…" : plain;
-}
-
-/** A string field of a tool's input, or "". */
-function field(input: unknown, key: string): string {
-  const value = input && typeof input === "object" ? (input as Record<string, unknown>)[key] : undefined;
-  return typeof value === "string" ? value : "";
 }
 
 export type UserItem = {
@@ -105,9 +102,10 @@ export type ApprovalItem = {
   id: number;
   type: "approval";
   requestId: string;
-  /** "worktree": the agent asked for a worktree; "new_chats": to start chats.
-   *  The app shows each as its own card. */
-  approval: ApprovalKind | "worktree" | "new_chats";
+  /** "worktree": the agent asked for a worktree; "new_chats": to start chats;
+   *  "site": the browser asks whether the agent may use a site. The app shows
+   *  each as its own card. */
+  approval: ApprovalKind | "worktree" | "new_chats" | "site";
   toolName: string;
   title: string;
   input: unknown;
@@ -130,6 +128,9 @@ export type ApprovalItem = {
   from?: string;
   chatsChoice?: NewChatsChoice;
   started?: StartedChat[];
+  /** For the site question: the site, and the page the agent was on or asked for. */
+  site?: string;
+  url?: string;
 };
 export type ErrorItem = { id: number; type: "error"; text: string };
 /** A faint one-line remark from the app, e.g. "stopped". */
@@ -458,7 +459,7 @@ export class Chat {
     this.panelOpen = this.panelOpen && this.hasPanelWork;
   }
 
-  // ---- The browser (localhost pages in tabs beside the chat; Claude can drive it) ----
+  // ---- The browser (web pages in tabs beside the chat; the agent can drive it) ----
   /** The browser view is open, with or without a tab yet. */
   browserOn = $state(false);
   /** Its tabs, as the core last said. They live in the core, not saved. */
@@ -614,6 +615,7 @@ export class Chat {
         i.approval !== "plan" &&
         i.approval !== "worktree" &&
         i.approval !== "new_chats" &&
+        i.approval !== "site" &&
         !i.answered &&
         !i.cancelled,
     );
@@ -1498,9 +1500,9 @@ export class Chat {
     for (const item of this.items) {
       if (item.type === "text") item.streaming = false;
       if (item.type === "tool" && item.result === undefined) item.result = "";
-      // The worktree and new-chats questions outlive the turn: the agent
-      // ends its turn to wait for them, and the answer comes as a message.
-      if (item.type === "approval" && item.approval !== "worktree" && item.approval !== "new_chats" && !item.answered && !item.cancelled)
+      // The worktree, new-chats and site questions outlive the turn: the
+      // agent ends its turn to wait for them, and the answer comes as a message.
+      if (item.type === "approval" && !APP_QUESTIONS.includes(item.approval) && !item.answered && !item.cancelled)
         this.cancel(item);
     }
     this.drafts.clear();
@@ -1635,10 +1637,11 @@ export class Chat {
           const images = imagesIn(event.content);
           if (images.length) tool.images = images;
           if (!event.is_error) this.trackDocument(tool);
-          // A page Claude opened gets its own line, like a plan, with a way to look at it.
+          // A page the agent opened gets its own line, like a plan, with a way
+          // to look at it. One it may not use yet didn't open: the site question shows instead.
           if (!event.is_error && tool.name === BROWSER_OPEN) {
-            const url = field(tool.input, "url").trim();
-            this.push({ type: "page", url: /^https?:\/\//.test(url) ? url : `http://${url.replace(/^:/, "localhost:")}` });
+            const opened = resultText(event.content).match(/^Opened (\S+)/);
+            if (opened) this.push({ type: "page", url: opened[1] });
           }
         }
         break;
@@ -1728,6 +1731,36 @@ export class Chat {
           from: event.from,
         });
         if (this.autoNewChats) void this.chooseNewChats(item, this.autoNewChats);
+        break;
+      }
+
+      case "site_ask": {
+        // Asked while the browser call ran: that call did nothing, so its line says "not run".
+        const call = [...this.items]
+          .reverse()
+          .find((i): i is ToolItem => i.type === "tool" && i.name.startsWith("mcp__tilde_browser__"));
+        if (call) call.declined = true;
+        this.push<ApprovalItem>({
+          type: "approval",
+          requestId: event.request_id,
+          approval: "site",
+          toolName: "",
+          title: "",
+          input: null,
+          toolId: null,
+          alwaysLabel: null,
+          site: event.site,
+          url: event.url,
+        });
+        break;
+      }
+
+      // The core's record of the pick. Live, the card already shows it.
+      case "site_chosen": {
+        const item = this.items.find(
+          (i): i is ApprovalItem => i.type === "approval" && i.requestId === event.request_id,
+        );
+        if (item && !item.answered) item.answered = event.decision;
         break;
       }
 
@@ -2099,6 +2132,16 @@ export class Chat {
     try {
       await chooseWorktree(this.sessionId, item.requestId, choice);
       if (!item.answered) this.markChosen(item, choice);
+    } catch (e) {
+      this.push({ type: "error", text: String(e) });
+    }
+  }
+
+  /** The answer to the browser's question about a site. */
+  async chooseSite(item: ApprovalItem, decision: Decision): Promise<void> {
+    try {
+      await chooseSite(this.sessionId, item.requestId, decision);
+      if (!item.answered) item.answered = decision;
     } catch (e) {
       this.push({ type: "error", text: String(e) });
     }

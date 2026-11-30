@@ -2,8 +2,8 @@
   // The side panel: a space beside the chat, in one of five views picked in
   // the top bar, which also holds the view's own row: docs' tabs, the side
   // chat's name, the browser's address, the terminal's tabs (see PanelBar). Terminal:
-  // the project's shells (see TerminalView). Browser: a localhost
-  // page Claude can drive too (see BrowserView). Docs: one tab for the plan and one for each markdown file
+  // the project's shells (see TerminalView). Browser: a web
+  // page the agent can drive too (see BrowserView). Docs: one tab for the plan and one for each markdown file
   // the chat wrote or a link opened, edited in place and saved as the user
   // types, like the notes; the plan's answer buttons live at the foot
   // of its tab while Claude waits (mouse only, like every approval: no key
