@@ -297,6 +297,18 @@ pub enum AgentEvent {
         from: String,
         parts: Vec<NewChatPart>,
     },
+    /// The agent's browser tools tried a site it may not use yet; the
+    /// question waits for the user. `url`: the page it was on or asked for.
+    SiteAsk {
+        request_id: String,
+        site: String,
+        url: String,
+    },
+    /// The user's answer: once (`allow`), always, or no.
+    SiteChosen {
+        request_id: String,
+        decision: Decision,
+    },
     /// The user's answer: "start" or "no".
     NewChatsChosen {
         request_id: String,

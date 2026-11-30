@@ -436,6 +436,12 @@ impl Store {
                  output BLOB NOT NULL,
                  saved_at INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS browser_sites (
+                 project TEXT NOT NULL,
+                 site TEXT NOT NULL,
+                 added_at INTEGER NOT NULL,
+                 PRIMARY KEY (project, site)
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS chat_text USING fts5(
                  body, session_id UNINDEXED, event_id UNINDEXED, role UNINDEXED,
                  tokenize = 'porter unicode61'
@@ -772,6 +778,15 @@ impl Store {
             )
             .map_err(err)?;
         }
+
+        // Its browser's allowed sites, joined with any the new place has.
+        tx.execute(
+            "INSERT OR IGNORE INTO browser_sites (project, site, added_at)
+             SELECT ?2, site, added_at FROM browser_sites WHERE project = ?1",
+            params![from, to],
+        )
+        .map_err(err)?;
+        tx.execute("DELETE FROM browser_sites WHERE project = ?1", [from]).map_err(err)?;
 
         // Each chat: its worktree's repo, and a word for its agent.
         let note = format!(
@@ -1305,6 +1320,43 @@ impl Store {
             index_title(&conn, session_id, title).map_err(err)?;
         }
         Ok(())
+    }
+
+    /// The sites a project's browser lets the agent use, besides localhost,
+    /// oldest first. `project`: its main folder.
+    pub fn browser_sites(&self, project: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT site FROM browser_sites WHERE project = ?1 ORDER BY added_at, site")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([project], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err);
+        rows
+    }
+
+    /// Adds a site to a project's list; one already there stays as it was.
+    pub fn add_browser_site(&self, project: &str, site: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO browser_sites (project, site, added_at) VALUES (?1, ?2, ?3)",
+                params![project, site, now_ms()],
+            )
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    pub fn remove_browser_site(&self, project: &str, site: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM browser_sites WHERE project = ?1 AND site = ?2", params![project, site])
+            .map(|_| ())
+            .map_err(err)
     }
 
     pub fn setting(&self, key: &str) -> Option<String> {

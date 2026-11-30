@@ -103,6 +103,8 @@ export type AgentEvent =
   | { kind: "worktree_chosen"; choice: WorktreeChoice }
   | { kind: "new_chats_ask"; request_id: string; tool_id: string | null; from: string; parts: NewChatPart[] }
   | { kind: "new_chats_chosen"; request_id: string; choice: NewChatsChoice }
+  | { kind: "site_ask"; request_id: string; site: string; url: string }
+  | { kind: "site_chosen"; request_id: string; decision: Decision }
   | { kind: "new_chats_started"; request_id: string; chats: StartedChat[] }
   | { kind: "worktree_changed"; status: WorktreeStatus; branch: string | null }
   | { kind: "prs_changed"; prs: PrInfo[] }
@@ -268,6 +270,10 @@ export const chooseWorktree = (sessionId: string, requestId: string, choice: Wor
 /** The answer to an agent's request to start chats. */
 export const chooseNewChats = (sessionId: string, requestId: string, choice: NewChatsChoice) =>
   invoke<void>("choose_new_chats", { sessionId, requestId, choice });
+
+/** The answer to the browser's question about a site: once ("allow"), always, or no. */
+export const chooseSite = (sessionId: string, requestId: string, decision: Decision) =>
+  invoke<void>("choose_site", { sessionId, requestId, decision });
 
 /** Saves the chat on its first message. `mode` and `model` are saved with it, and
  *  are passed to the agent when this message has to start the chat's process. */
@@ -519,7 +525,14 @@ export const moveDocToChat = (chatId: string, project: string, path: string) =>
 export const deleteDoc = (chatId: string, project: string, path: string) =>
   invoke<void>("delete_doc", { chatId, project, path });
 
-// ---- The side panel's browser (tabs per chat, localhost pages only) ----
+// ---- The side panel's browser (tabs per chat) ----
+
+/** The sites a project's browser lets the agent use, besides localhost. */
+export const browserSites = (project: string) => invoke<string[]>("browser_sites", { project });
+/** Adds a site (a host, or `*.` and a domain); the list after. Fails with why when it isn't one. */
+export const addBrowserSite = (project: string, site: string) => invoke<string[]>("add_browser_site", { project, site });
+export const removeBrowserSite = (project: string, site: string) =>
+  invoke<string[]>("remove_browser_site", { project, site });
 
 /** One tab of a chat's browser. `url` is "" for a new tab with no page yet. */
 export type BrowserTab = { id: string; url: string; title: string; loading: boolean };

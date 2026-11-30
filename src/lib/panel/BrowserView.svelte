@@ -1,7 +1,7 @@
 <script lang="ts">
   // The panel's browser view: the address row, then the space the page itself
   // sits over. Its tabs are in the top bar (see PanelBar). The tab on show is a
-  // separate web view the core holds (localhost only), placed over `slot` (or at its
+  // separate web view the core holds, placed over `slot` (or at its
   // top, shrunk, when Claude gave it a window size) whenever
   // this view is on screen and nothing is drawn over it; otherwise the core
   // parks it out of sight at the same size, so Claude still sees it as shown.

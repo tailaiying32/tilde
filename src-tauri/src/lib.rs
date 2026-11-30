@@ -13,6 +13,7 @@ mod notes;
 mod panel;
 mod sessions;
 mod side_chat;
+mod sites;
 mod skills;
 mod store;
 mod terminal;
@@ -185,6 +186,41 @@ async fn choose_worktree(
 ) -> Result<(), String> {
     let sessions = state.sessions.clone();
     sessions.choose_worktree(&session_id, &request_id, &choice).await
+}
+
+/// The answer to the browser's question about a site: allow (once),
+/// always_allow or deny.
+#[tauri::command]
+async fn choose_site(
+    state: State<'_, AppState>,
+    session_id: String,
+    request_id: String,
+    decision: Decision,
+) -> Result<(), String> {
+    let sessions = state.sessions.clone();
+    sessions.choose_site(&session_id, &request_id, decision).await
+}
+
+/// The sites a project's browser lets the agent use, besides localhost.
+#[tauri::command]
+fn browser_sites(state: State<'_, AppState>, project: String) -> Result<Vec<String>, String> {
+    state.store.browser_sites(&project)
+}
+
+/// Adds a site the user typed (a host, or `*.` and a domain) to a project's
+/// list, or says why it isn't one. Returns the list.
+#[tauri::command]
+fn add_browser_site(state: State<'_, AppState>, project: String, site: String) -> Result<Vec<String>, String> {
+    let site = sites::clean_entry(&site)?;
+    state.store.add_browser_site(&project, &site)?;
+    state.store.browser_sites(&project)
+}
+
+/// Returns the list left.
+#[tauri::command]
+fn remove_browser_site(state: State<'_, AppState>, project: String, site: String) -> Result<Vec<String>, String> {
+    state.store.remove_browser_site(&project, &site)?;
+    state.store.browser_sites(&project)
 }
 
 /// The chat's git state for the git buttons in its info panel; None when it has none.
@@ -1350,10 +1386,13 @@ pub fn run() {
                 let keep_awake = keep_awake.clone();
                 let panel_out = panel_out.clone();
                 let tab_command = tab_command.clone();
+                let site_sessions = sessions.clone();
                 sessions.set_app_tools(Arc::new(move |chat_id: &str, project: &str| {
                     let browser_tools = {
                         let browsers = browsers.clone();
                         let chat_id = chat_id.to_string();
+                        // Which sites the agent may use, asking the user about others.
+                        let gate = site_sessions.site_gate(&chat_id, project);
                         AppTools {
                             server: browser::SERVER,
                             instruction: browser::INSTRUCTION.into(),
@@ -1361,7 +1400,8 @@ pub fn run() {
                             call: Arc::new(move |tool, args| {
                                 let browsers = browsers.clone();
                                 let chat_id = chat_id.clone();
-                                Box::pin(async move { browsers.call(&chat_id, &tool, &args).await })
+                                let gate = gate.clone();
+                                Box::pin(async move { browsers.call(&chat_id, &tool, &args, &gate).await })
                             }),
                         }
                     };
@@ -1518,6 +1558,10 @@ pub fn run() {
             restore_chat,
             empty_trash,
             choose_worktree,
+            choose_site,
+            browser_sites,
+            add_browser_site,
+            remove_browser_site,
             git_state,
             git_action,
             choose_new_chats,

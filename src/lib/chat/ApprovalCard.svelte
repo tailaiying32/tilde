@@ -155,6 +155,30 @@
       </div>
     </div>
   {/if}
+{:else if item.approval === "site"}
+  {#if closed}
+    {#if item.cancelled}
+      <div class="done">cancelled · {item.site}</div>
+    {:else if item.answered === "always_allow"}
+      <div class="done">added to allowed sites · {item.site}</div>
+    {:else if item.answered === "allow"}
+      <div class="done">allowed once · {item.site}</div>
+    {:else}
+      <div class="done"><span class="denied">denied</span> · {item.site}</div>
+    {/if}
+  {:else}
+    <!-- The agent's browser tools reached a site this project doesn't allow; the answer comes as its next message. -->
+    <div class="approval">
+      <div class="head"><span class="accent">Browser</span> · {agentLabel(chat.agent)} wants to use a site</div>
+      <div class="bright command">{item.site}</div>
+      {#if item.url}<div class="faint command">{item.url}</div>{/if}
+      <div class="actions">
+        <button class="primary" onclick={() => chat.chooseSite(item, "allow")}>Allow once</button>
+        <button class="always" onclick={() => chat.chooseSite(item, "always_allow")}>Always allow</button>
+        <button onclick={() => chat.chooseSite(item, "deny")}>Deny</button>
+      </div>
+    </div>
+  {/if}
 {:else if closed && item.approval === "tool"}
   <!-- Once answered, a tool approval shrinks to one line; the folded run shows the work. -->
   <div class="done">
