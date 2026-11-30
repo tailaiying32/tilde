@@ -5,14 +5,27 @@ import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { imageLoaded } from "./markdown";
 import { localPath } from "./paths";
 
-/** Where a click's links go: the folder relative links start from, and how to show a markdown file. */
-export type LinkTarget = { base: () => string; openDoc: (path: string) => void };
+/**
+ * Where a click's links go: the folder relative links start from, how to
+ * show a markdown file and an image file, and where to say a link failed.
+ */
+export type LinkTarget = {
+  base: () => string;
+  openDoc: (path: string) => void;
+  openImage: (path: string) => void;
+  showError: (text: string) => void;
+};
+
+/** Image files a link opens in the app's image view. Keep in step with
+    `SHOWN_IMAGE_EXTENSIONS` in src-tauri/src/lib.rs. */
+const SHOWN_IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
 /**
  * Handles "copy" on a code block, and links. Web links open in the default
  * browser, never in this window. A link to a markdown file on disk opens in
- * the side panel; a link to any other local file shows it in Finder or
- * Explorer, rather than running it.
+ * the side panel, and one to an image in the image view; a link to any other
+ * local file shows it in Finder or Explorer, rather than running it. When
+ * that fails, the chat says so.
  */
 export function contentClick(target: LinkTarget): (e: MouseEvent) => Promise<void> {
   return async (e) => {
@@ -56,6 +69,7 @@ export function contentClick(target: LinkTarget): (e: MouseEvent) => Promise<voi
     const path = localPath(href, target.base(), href.startsWith("~") ? await homeDir() : "");
     if (!path) return;
     if (/\.(md|markdown)$/i.test(path)) target.openDoc(path);
-    else void revealItemInDir(path).catch(() => {});
+    else if (SHOWN_IMAGE.test(path)) target.openImage(path);
+    else revealItemInDir(path).catch((err) => target.showError(`Couldn't show ${path}: ${err}`));
   };
 }

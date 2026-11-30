@@ -40,6 +40,7 @@ import {
   type ApprovalKind,
   type BrowserTab,
   type Decision,
+  type ImageFile,
   type ImageRef,
   type Mode,
   type NewChatPart,
@@ -1315,10 +1316,10 @@ export class Chat {
   }
 
   // ---- Looking at images ----
-  /** The image drawn over the chat and panel, if any. */
-  viewing = $state<ImageRef | null>(null);
+  /** The image drawn over the chat and panel, if any: one of the chat's, or a linked file. */
+  viewing = $state<ImageRef | ImageFile | null>(null);
 
-  openImage(image: ImageRef): void {
+  openImage(image: ImageRef | ImageFile): void {
     this.viewing = image;
   }
 
