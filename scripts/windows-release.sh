@@ -17,8 +17,8 @@
 # the file from the Mac to UPDATE_KEY_FILE (default: ~/.tauri/tilde-update.key).
 # Its password is read from TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else from the
 # Windows Credential Manager entry named in UPDATE_CREDENTIAL (default:
-# TildeUpdateKey), else asked for. One typed in is saved there once a build has
-# signed with it, so it's asked for only once. On the Mac it's the Keychain
+# TildeUpdateKey), else asked for. Each is checked against the key before the
+# build starts; one typed in that works is saved there, so it's asked for once. On the Mac it's the Keychain
 # entry of the same name: security find-generic-password -s TildeUpdateKey -w
 #
 # RELEASE_NOTES=<file> uses that file as the release's notes, when this run
@@ -69,18 +69,61 @@ credential() {
 }
 
 TAURI_SIGNING_PRIVATE_KEY="$(cat "$UPDATE_KEY_FILE")"
-PASSWORD_FROM=env
-if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+set}" ]; then
-  if TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(credential get "$UPDATE_CREDENTIAL")"; then
-    PASSWORD_FROM=saved
-    echo "windows-release: using the update key password saved as $UPDATE_CREDENTIAL in Credential Manager."
-  else
-    read -rsp "Update key password (pasting works; nothing shows): " TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+export TAURI_SIGNING_PRIVATE_KEY
+
+# Whether the password opens the key: signs a scrap file with it, which takes
+# a second, rather than finding out at the end of the build.
+password_works() {
+  local scrap
+  scrap="$(mktemp)"
+  echo tilde > "$scrap"
+  TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$1" npx --no-install tauri signer sign "$(cygpath -w "$scrap")" >/dev/null 2>&1
+  local works=$?
+  rm -f "$scrap" "$scrap.sig"
+  return $works
+}
+
+# What was pasted, without what a paste can add: the terminal's paste markers
+# (ESC[200~ and ESC[201~), line breaks and spaces around it.
+cleaned() {
+  local text="$1"
+  text="${text//$'\e[200~'/}"
+  text="${text//$'\e[201~'/}"
+  text="${text//$'\r'/}"
+  text="${text//$'\n'/}"
+  text="${text#"${text%%[![:space:]]*}"}"
+  text="${text%"${text##*[![:space:]]}"}"
+  printf '%s' "$text"
+}
+
+if [ -n "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+set}" ]; then
+  password_works "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
+    || fail "TAURI_SIGNING_PRIVATE_KEY_PASSWORD doesn't open the update key."
+elif TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(credential get "$UPDATE_CREDENTIAL")"; then
+  password_works "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
+    || fail "the password saved as $UPDATE_CREDENTIAL doesn't open the update key. Forget it and run this again to type it: powershell -File scripts/windows-credential.ps1 delete $UPDATE_CREDENTIAL"
+  echo "windows-release: using the update key password saved as $UPDATE_CREDENTIAL in Credential Manager."
+else
+  # On the Mac: security find-generic-password -s TildeUpdateKey -w | pbcopy
+  for try in 1 2 3; do
+    read -rsp "Update key password (pasting works; nothing shows): " typed
     echo
-    PASSWORD_FROM=typed
+    typed="$(cleaned "$typed")"
+    if password_works "$typed"; then
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$typed"
+      break
+    fi
+    echo "windows-release: that doesn't open the update key (${#typed} characters read; on the Mac, this counts the real one: security find-generic-password -s $UPDATE_CREDENTIAL -w | tr -d '\n' | wc -c)." >&2
+    [ "$try" = 3 ] && fail "no working password after 3 tries."
+  done
+  unset typed
+  if printf '%s' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" | credential set "$UPDATE_CREDENTIAL"; then
+    echo "windows-release: saved the update key password as $UPDATE_CREDENTIAL in Credential Manager for next time."
+  else
+    echo "windows-release: couldn't save the password in Credential Manager; it will be asked for next time." >&2
   fi
 fi
-export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+export TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
 VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
 NAME="$(node -p "require('./src-tauri/tauri.conf.json').productName")"
@@ -92,20 +135,7 @@ BUNDLE="$ROOT/src-tauri/target/release/bundle"
 EXTRA="$(mktemp --suffix=.json)"
 trap 'rm -f "$EXTRA"' EXIT
 echo '{"bundle":{"createUpdaterArtifacts":true}}' > "$EXTRA"
-if ! npm run tauri build -- --bundles nsis --config "$(cygpath -w "$EXTRA")"; then
-  if [ "$PASSWORD_FROM" = saved ]; then
-    fail "the build failed. If it says the password is wrong, forget the saved one and run this again to type it: powershell -File scripts/windows-credential.ps1 delete $UPDATE_CREDENTIAL"
-  fi
-  fail "the build failed (see above)."
-fi
-# Signed with it, so the password is right: kept for next time.
-if [ "$PASSWORD_FROM" = typed ]; then
-  if printf '%s' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" | credential set "$UPDATE_CREDENTIAL"; then
-    echo "windows-release: saved the update key password as $UPDATE_CREDENTIAL in Credential Manager."
-  else
-    echo "windows-release: couldn't save the password in Credential Manager; it will be asked for next time." >&2
-  fi
-fi
+npm run tauri build -- --bundles nsis --config "$(cygpath -w "$EXTRA")"
 
 SETUP="$BUNDLE/nsis/${NAME}_${VERSION}_x64-setup.exe"
 [ -f "$SETUP" ] && [ -f "$SETUP.sig" ] || fail "the build didn't make $SETUP and its .sig."
