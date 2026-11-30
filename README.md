@@ -1,6 +1,6 @@
 # Tilde
 
-A lightweight, native desktop workspace for your coding agents.
+A lightweight, native desktop workspace for your coding agents. **[usetilde.dev](https://www.usetilde.dev)**
 
 Supports **Claude Code**, **Codex**, **Antigravity**, and **Cursor** using your existing CLI logins.
 

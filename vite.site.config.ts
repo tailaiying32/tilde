@@ -29,6 +29,11 @@ function siteMetaPlugin(): Plugin {
         .replace("<!-- %CANONICAL_TAGS% -->", canonical);
     },
     generateBundle() {
+      this.emitFile({
+        type: "asset",
+        fileName: "robots.txt",
+        source: `User-agent: *\nAllow: /\n` + (origin ? `\nSitemap: ${origin}/sitemap.xml\n` : ""),
+      });
       if (!origin) return;
       this.emitFile({
         type: "asset",
