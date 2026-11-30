@@ -563,7 +563,7 @@ impl SessionManager {
     }
 
     /// Saves one pull request to the chat's list and reports a change.
-    fn save_pr(&self, session_id: &str, pr: &PrInfo) {
+    pub(super) fn save_pr(&self, session_id: &str, pr: &PrInfo) {
         if let Ok((prs, true)) = self.0.store.upsert_pr(session_id, pr) {
             self.record(session_id, AgentEvent::PrsChanged { prs });
         }
@@ -603,7 +603,7 @@ impl SessionManager {
 
     /// Looks the chat's pull requests up again (see `refresh_prs_of`).
     /// Returns the list afterwards.
-    async fn refresh_prs(&self, session_id: &str) -> Vec<PrInfo> {
+    pub(super) async fn refresh_prs(&self, session_id: &str) -> Vec<PrInfo> {
         self.refresh_prs_of(&[session_id.to_string()]).await;
         self.0.store.chat_git(session_id).ok().flatten().map(|g| g.prs).unwrap_or_default()
     }
