@@ -15,7 +15,11 @@
 #
 # Updates are signed with the same key as the Mac's (see mac-release.sh): copy
 # the file from the Mac to UPDATE_KEY_FILE (default: ~/.tauri/tilde-update.key).
-# Its password is read from TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else asked for.
+# Its password is read from TAURI_SIGNING_PRIVATE_KEY_PASSWORD, else from the
+# Windows Credential Manager entry named in UPDATE_CREDENTIAL (default:
+# TildeUpdateKey), else asked for. One typed in is saved there once a build has
+# signed with it, so it's asked for only once. On the Mac it's the Keychain
+# entry of the same name: security find-generic-password -s TildeUpdateKey -w
 #
 # RELEASE_NOTES=<file> uses that file as the release's notes, when this run
 # makes the release.
@@ -59,10 +63,22 @@ if [ "$MODE" = --check ]; then
   exit 0
 fi
 
+UPDATE_CREDENTIAL="${UPDATE_CREDENTIAL:-TildeUpdateKey}"
+credential() {
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -w "$ROOT/scripts/windows-credential.ps1")" "$@"
+}
+
 TAURI_SIGNING_PRIVATE_KEY="$(cat "$UPDATE_KEY_FILE")"
+PASSWORD_FROM=env
 if [ -z "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD+set}" ]; then
-  read -rsp "Update key password: " TAURI_SIGNING_PRIVATE_KEY_PASSWORD
-  echo
+  if TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(credential get "$UPDATE_CREDENTIAL")"; then
+    PASSWORD_FROM=saved
+    echo "windows-release: using the update key password saved as $UPDATE_CREDENTIAL in Credential Manager."
+  else
+    read -rsp "Update key password (pasting works; nothing shows): " TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+    echo
+    PASSWORD_FROM=typed
+  fi
 fi
 export TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD
 
@@ -76,7 +92,20 @@ BUNDLE="$ROOT/src-tauri/target/release/bundle"
 EXTRA="$(mktemp --suffix=.json)"
 trap 'rm -f "$EXTRA"' EXIT
 echo '{"bundle":{"createUpdaterArtifacts":true}}' > "$EXTRA"
-npm run tauri build -- --bundles nsis --config "$(cygpath -w "$EXTRA")"
+if ! npm run tauri build -- --bundles nsis --config "$(cygpath -w "$EXTRA")"; then
+  if [ "$PASSWORD_FROM" = saved ]; then
+    fail "the build failed. If it says the password is wrong, forget the saved one and run this again to type it: powershell -File scripts/windows-credential.ps1 delete $UPDATE_CREDENTIAL"
+  fi
+  fail "the build failed (see above)."
+fi
+# Signed with it, so the password is right: kept for next time.
+if [ "$PASSWORD_FROM" = typed ]; then
+  if printf '%s' "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" | credential set "$UPDATE_CREDENTIAL"; then
+    echo "windows-release: saved the update key password as $UPDATE_CREDENTIAL in Credential Manager."
+  else
+    echo "windows-release: couldn't save the password in Credential Manager; it will be asked for next time." >&2
+  fi
+fi
 
 SETUP="$BUNDLE/nsis/${NAME}_${VERSION}_x64-setup.exe"
 [ -f "$SETUP" ] && [ -f "$SETUP.sig" ] || fail "the build didn't make $SETUP and its .sig."
