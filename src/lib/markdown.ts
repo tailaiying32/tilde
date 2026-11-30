@@ -84,8 +84,11 @@ export function imageLoaded(src: string) {
 
 md.renderer.rules.image = (tokens, idx, options, env, self) => {
   const token = tokens[idx];
-  const src = String(token.attrGet("src") ?? "");
-  const alt = self.renderInlineAsText(token.children ?? [], options, env);
+  return imageHtml(String(token.attrGet("src") ?? ""), self.renderInlineAsText(token.children ?? [], options, env));
+};
+
+/** An image as drawn by the rule above. Also used by the doc editor (liveMarkdown.ts). */
+export function imageHtml(src: string, alt: string): string {
   const esc = md.utils.escapeHtml;
   if (/^data:/i.test(src) || (/^https?:/i.test(src) && loadedImages.has(src))) {
     return `<img src="${esc(src)}" alt="${esc(alt)}">`;
@@ -105,7 +108,7 @@ md.renderer.rules.image = (tokens, idx, options, env, self) => {
     );
   }
   return `<a href="${esc(src)}">${esc(alt || src)}</a>`;
-};
+}
 
 export function renderMarkdown(text: string): string {
   return md.render(text);

@@ -26,6 +26,7 @@
     autofocus = false,
     comments,
     oncomments,
+    base,
   }: {
     text: string;
     /** Every edit's text. */
@@ -39,6 +40,8 @@
     comments?: DocComment[];
     /** The editor's list after each add, edit, removal or move. */
     oncomments?: (list: DocComment[]) => void;
+    /** The folder relative image paths start from; leave out to draw none of them. */
+    base?: () => string;
   } = $props();
 
   let marks: typeof import("./commentMarks") | undefined;
@@ -61,6 +64,7 @@
       onblur: () => ondone?.(),
       comments: comments ? $state.snapshot(comments) : undefined,
       oncomments,
+      base,
     });
     if (autofocus) view.focus();
   }

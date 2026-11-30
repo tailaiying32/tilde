@@ -113,3 +113,14 @@ export function shortBranch(branch: string): string {
   if (!prefix) return branch;
   return branch.slice(prefix.length).replace(/-[0-9a-f]{6}$/, "");
 }
+
+/** Image files the app shows: in the image view from a link, and drawn in the
+    doc editor. Keep in step with `SHOWN_IMAGE_EXTENSIONS` in src-tauri/src/lib.rs. */
+export const SHOWN_IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
+
+/** The media type for an image file, by its extension. An svg is drawn as a
+    picture, so any script in it never runs. */
+export function imageType(path: string): string {
+  const ext = path.replace(/^.*\./, "").toLowerCase();
+  return ext === "svg" ? "image/svg+xml" : ext === "jpg" ? "image/jpeg" : `image/${ext}`;
+}

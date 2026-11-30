@@ -36,8 +36,10 @@
 
   // A relative link in a document starts from that document's folder, as in
   // any markdown viewer; in the plan, from the folder Claude works in.
+  /** Where the tab's relative links and image paths start: the doc's folder, or the agent's for the plan and notes. */
+  const linkBase = () => (!chat.activeTab || chat.activeTab === PLAN_TAB || chat.activeTab === NOTES_TAB ? chat.root : folderOf(chat.activeTab));
   const onClick = contentClick({
-    base: () => (!chat.activeTab || chat.activeTab === PLAN_TAB || chat.activeTab === NOTES_TAB ? chat.root : folderOf(chat.activeTab)),
+    base: linkBase,
     openDoc: (path) => void chat.openFile(path),
     openImage: (path) => chat.openImage({ path }),
     showError: (text) => chat.showError(text),
@@ -344,7 +346,7 @@
         <!-- Every tab closed: nothing here; the docs menu opens one. -->
       {:else if active === NOTES_TAB}
         {#if chat.notes !== null}
-          <LiveMarkdown bind:this={editor} text={chat.notes} onchange={(t) => typeIn(NOTES_TAB, t)} ondone={flush} placeholder="notes" autofocus={chat.notes === ""} />
+          <LiveMarkdown bind:this={editor} text={chat.notes} onchange={(t) => typeIn(NOTES_TAB, t)} ondone={flush} placeholder="notes" autofocus={chat.notes === ""} base={linkBase} />
         {/if}
       {:else if active === PLAN_TAB && plan && chat.planPending}
         <!-- A waiting plan can be edited; Approve sends the edit. -->
@@ -354,6 +356,7 @@
           onchange={(t) => (chat.planDraft = t)}
           comments={chat.commentsFor(PLAN_TAB)}
           oncomments={(list) => chat.setComments(PLAN_TAB, list)}
+          base={linkBase}
         />
       {:else if active === PLAN_TAB}
         <Markdown {text} />
@@ -367,6 +370,7 @@
           ondone={flush}
           comments={chat.commentsFor(tab)}
           oncomments={(list) => chat.setComments(tab, list)}
+          base={linkBase}
         />
       {/if}
     </div>

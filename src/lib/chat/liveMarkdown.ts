@@ -2,19 +2,24 @@
 // Obsidian's live preview: headings, bold, code and links look as they do when
 // read, and their marks (`**`, `[`…`](…)`) show only on the bit the cursor
 // is in or touching (a heading's `##`: anywhere on its line). A table shows
-// as a table until the cursor is in it, then as its source. The text itself
-// is never rewritten, so the file holds exactly what was typed. Loaded on demand (see LiveMarkdown.svelte): CodeMirror is
-// the biggest library in the window, and only notes and plans use it.
+// as a table until the cursor is in it, then as its source; an image shows as
+// a picture until the cursor is on its line. The text itself is never
+// rewritten, so the file holds exactly what was typed. Loaded on demand (see
+// LiveMarkdown.svelte): CodeMirror is the biggest library in the window, and
+// only notes and plans use it.
 
 import { defaultKeymap, history, historyKeymap, insertNewline, redo, undo } from "@codemirror/commands";
 import { defineLanguageFacet, forceParsing, Language, LanguageSupport, syntaxTree } from "@codemirror/language";
 import { GFM, parser as markdownParser } from "@lezer/markdown";
 import { emphasis, indent, link, newLine, outdent, pasteLink, renumbered, todo, type Edit } from "./editing";
 import { registerEditorHistory } from "../history";
-import { renderMarkdown } from "../markdown";
+import { homeDir } from "@tauri-apps/api/path";
+import { readShownImage } from "../ipc";
+import { imageHtml, renderMarkdown } from "../markdown";
+import { imageType, localPath, SHOWN_IMAGE } from "../paths";
 import { commentsExtension } from "./commentMarks";
 import type { DocComment } from "./comments";
-import { EditorState, MapMode, type Range, StateEffect, StateField } from "@codemirror/state";
+import { EditorState, Facet, MapMode, type Range, StateEffect, StateField } from "@codemirror/state";
 import { findExtension } from "./findMarks";
 import {
   Decoration,
@@ -35,6 +40,8 @@ export type LiveOptions = {
   /** Comments on the text, for a doc or a waiting plan (see commentMarks.ts); none for the notes. */
   comments?: DocComment[];
   oncomments?: (list: DocComment[]) => void;
+  /** The folder relative image paths start from (the doc's); leave out to draw none of them. */
+  base?: () => string;
 };
 
 /** Markdown with GitHub's additions (tables, strikethrough, task lists). Made
@@ -339,30 +346,221 @@ const tables = StateField.define<DecorationSet>({
   provide: (field) => EditorView.decorations.from(field),
 });
 
+// ---- Images ----
+// An image is drawn as a picture until the cursor is on its line; then its
+// source shows, with a `data:` image's data folded into a short chip, so a
+// screenshot isn't a screenful of text (the text itself is kept). Which
+// pictures load is markdown.ts's rule: written-in (`data:`) ones at once, web
+// ones on a click. Image files on disk (png, jpeg, gif, webp, svg) are read
+// through the core and drawn too: that sends nothing out. A relative path
+// starts from the doc's folder. An image alone on its line takes the line,
+// as wide as the panel at most; one inside text sits in it.
+
+/** The folder relative image paths start from; none (an empty string) leaves them as source. */
+const imageBase = Facet.define<() => string, () => string>({ combine: (all) => all[0] ?? (() => "") });
+
+/** What an image's address is, as drawn: null for anything else, which stays as source. */
+function imageKind(src: string): "inline" | "file" | null {
+  if (/^(data|https?):/i.test(src)) return "inline";
+  if (/^[a-z][a-z0-9+.-]*:/i.test(src) && !/^(file:|[a-z]:[\\/])/i.test(src)) return null;
+  return SHOWN_IMAGE.test(src.replace(/[?#].*$/, "")) ? "file" : null;
+}
+
+/** An image's address as written in the source, read the way markdown.ts reads it. */
+function imageSource(written: string): string {
+  const src = written.replace(/^<([^]*)>$/, "$1");
+  // A Windows path keeps its backslashes (see markdown.ts); elsewhere `\(` is `(`.
+  return /^([a-z]:\\|\\\\)/i.test(src) ? src : src.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+}
+
+/** Object URLs of image files drawn, to let go of with their picture; and pictures gone before their file was read. */
+const fileUrls = new WeakMap<HTMLElement, string>();
+const removed = new WeakSet<HTMLElement>();
+
 /**
- * Up or Down from next to a drawn table would jump the whole table, so it
+ * A drawn picture's likely height before it loads, so the editor lays out the
+ * doc right the first time: a `data:` png gives its size in its first bytes.
+ * Wider than the panel, it shows shorter; anything else is guessed.
+ */
+function pictureHeight(src: string): number {
+  const head = /^data:image\/png;base64,([A-Za-z0-9+/]{32})/i.exec(src);
+  if (!head) return 200;
+  const bytes = atob(head[1]);
+  const height = ((bytes.charCodeAt(20) << 24) | (bytes.charCodeAt(21) << 16) | (bytes.charCodeAt(22) << 8) | bytes.charCodeAt(23)) >>> 0;
+  return height > 0 && height < 10000 ? height : 200;
+}
+
+class ImageWidget extends WidgetType {
+  constructor(
+    readonly src: string,
+    readonly alt: string,
+    readonly block: boolean,
+  ) {
+    super();
+  }
+  eq(other: ImageWidget) {
+    return other.src === this.src && other.alt === this.alt && other.block === this.block;
+  }
+  get estimatedHeight() {
+    return this.block ? pictureHeight(this.src) : -1;
+  }
+  toDOM(view: EditorView) {
+    const box = document.createElement(this.block ? "div" : "span");
+    box.className = this.block ? "md cm-md-image" : "md cm-md-image cm-md-image-inline";
+    if (imageKind(this.src) === "file") {
+      const img = document.createElement("img");
+      img.alt = this.alt;
+      box.append(img);
+      void this.readFile(view, box, img);
+    } else {
+      // Safe: see the note at the top of markdown.ts.
+      box.innerHTML = imageHtml(this.src, this.alt);
+    }
+    // A picture's height is known once it loads (a web one after its click).
+    box.addEventListener("load", () => view.requestMeasure(), true);
+    box.addEventListener("mousedown", (event) => {
+      // A web image waiting to load, or a file that couldn't be read (a link),
+      // is left to the panel's click handling.
+      if ((event.target as HTMLElement).closest("a, [data-image]")) return;
+      event.preventDefault();
+      view.dispatch({ selection: { anchor: view.posAtDOM(box) } });
+      view.focus();
+    });
+    return box;
+  }
+  /** Draws an image file; one that can't be read shows as a link, which says why when clicked. */
+  private async readFile(view: EditorView, box: HTMLElement, img: HTMLImageElement) {
+    try {
+      const home = this.src.startsWith("~") ? await homeDir() : "";
+      const path = localPath(this.src, view.state.facet(imageBase)(), home);
+      if (!path) throw new Error("no folder");
+      const bytes = await readShownImage(path);
+      if (removed.has(box)) return;
+      const url = URL.createObjectURL(new Blob([bytes], { type: imageType(path) }));
+      fileUrls.set(box, url);
+      img.src = url;
+    } catch {
+      box.innerHTML = imageHtml(this.src, this.alt);
+      view.requestMeasure();
+    }
+  }
+  destroy(dom: HTMLElement) {
+    removed.add(dom);
+    const url = fileUrls.get(dom);
+    if (url) URL.revokeObjectURL(url);
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+/** A `data:` image's data while its source shows: its type and size, in place of the text. */
+class DataChip extends WidgetType {
+  constructor(readonly label: string) {
+    super();
+  }
+  eq(other: DataChip) {
+    return other.label === this.label;
+  }
+  toDOM() {
+    const chip = document.createElement("span");
+    chip.className = "cm-md-chip";
+    chip.textContent = this.label;
+    return chip;
+  }
+}
+
+/** "data:image/png… 48 KB" for a data address. */
+function dataLabel(src: string): string {
+  const comma = src.indexOf(",");
+  const head = comma < 0 ? src : src.slice(0, comma);
+  const body = comma < 0 ? 0 : src.length - comma - 1;
+  const bytes = /;base64$/i.test(head) ? Math.floor((body * 3) / 4) : body;
+  const kb = bytes / 1024;
+  const size = kb < 1024 ? `${Math.max(1, Math.round(kb))} KB` : `${(kb / 1024).toFixed(1)} MB`;
+  return `${head.replace(/;.*$/, "")}… ${size}`;
+}
+
+function imageDecorations(state: EditorState): DecorationSet {
+  const out: Range<Decoration>[] = [];
+  const focused = state.field(hasFocus);
+  const doc = state.doc;
+  syntaxTree(state).iterate({
+    enter: (node) => {
+      // A table draws its own images (see TableWidget); code has none.
+      if (/^(Table|FencedCode|CodeBlock|HTMLBlock)$/.test(node.name)) return false;
+      if (node.name !== "Image") return;
+      const marks = node.node.getChildren("LinkMark");
+      const url = node.node.getChild("URL");
+      const line = doc.lineAt(node.from);
+      // One written over several lines stays as source.
+      if (marks.length < 2 || !url || node.to > line.to) return false;
+      const written = doc.sliceString(url.from, url.to);
+      const src = imageSource(written);
+      const editing = focused && state.selection.ranges.some((r) => r.from <= line.to && r.to >= line.from);
+      if (editing) {
+        if (/^data:/i.test(src)) out.push(Decoration.replace({ widget: new DataChip(dataLabel(src)) }).range(url.from, url.to));
+      } else if (imageKind(src)) {
+        const alt = doc.sliceString(marks[0].to, marks[1].from);
+        const alone = line.text.trim() === doc.sliceString(node.from, node.to);
+        const widget = new ImageWidget(src, alt, alone);
+        out.push(
+          alone
+            ? Decoration.replace({ widget, block: true }).range(line.from, line.to)
+            : Decoration.replace({ widget }).range(node.from, node.to),
+        );
+      }
+      return false;
+    },
+  });
+  return Decoration.set(out, true);
+}
+
+const images = StateField.define<DecorationSet>({
+  create: imageDecorations,
+  update(value, tr) {
+    const redo =
+      tr.docChanged ||
+      tr.selection ||
+      tr.effects.some((e) => e.is(setFocus)) ||
+      syntaxTree(tr.state) !== syntaxTree(tr.startState);
+    return redo ? imageDecorations(tr.state) : value;
+  },
+  provide: (field) => [
+    EditorView.decorations.from(field),
+    // A chip is one piece: the cursor steps over it, and Backspace takes it whole.
+    EditorView.atomicRanges.of((view) => view.state.field(field)),
+  ],
+});
+
+/**
+ * Up or Down from next to a drawn table or picture would jump it whole, so it
  * could only be reached with the mouse. Land in it instead: on its first line
  * going down, its last going up, where its source then shows.
  */
-function intoTable(forward: boolean) {
+function intoBlock(forward: boolean) {
   return (view: EditorView): boolean => {
     const sel = view.state.selection.main;
     if (!sel.empty) return false;
     const next = view.moveVertically(sel, forward).head;
     let land = -1;
-    view.state.field(tables).between(Math.min(sel.head, next), Math.max(sel.head, next), (from, to) => {
-      if (forward && from > sel.head && from <= next) land = from;
-      else if (!forward && to < sel.head && to >= next) land = view.state.doc.lineAt(to).from;
-      else return;
-      return false;
-    });
+    for (const field of [tables, images]) {
+      view.state.field(field).between(Math.min(sel.head, next), Math.max(sel.head, next), (from, to, deco) => {
+        if (!deco.spec.block) return;
+        if (forward && from > sel.head && from <= next) land = from;
+        else if (!forward && to < sel.head && to >= next) land = view.state.doc.lineAt(to).from;
+        else return;
+        return false;
+      });
+      if (land >= 0) break;
+    }
     if (land < 0) return false;
     view.dispatch({ selection: { anchor: land }, scrollIntoView: true, userEvent: "select" });
     return true;
   };
 }
 
-const tablePreview = [hasFocus, tables, EditorView.focusChangeEffect.of((_state, focusing) => setFocus.of(focusing))];
+const blockPreview = [hasFocus, tables, images, EditorView.focusChangeEffect.of((_state, focusing) => setFocus.of(focusing))];
 
 /** Colours and spacing from the app's theme, matching formatted markdown (`.md` in app.css). */
 const look = EditorView.theme({
@@ -392,6 +590,11 @@ const look = EditorView.theme({
   // Words stay whole (the editor's wrapping would split them); a table too
   // wide for the panel scrolls on its own instead.
   ".cm-md-table": { whiteSpace: "normal", wordBreak: "normal", overflowWrap: "normal", overflowX: "auto", cursor: "text" },
+  ".cm-md-image": { display: "block", cursor: "text" },
+  ".cm-md-image img": { display: "block" },
+  ".cm-md-image-inline, .cm-md-image-inline img": { display: "inline" },
+  ".cm-md-image-inline img": { verticalAlign: "middle" },
+  ".cm-md-chip": { color: "var(--faint)", backgroundColor: "var(--panel)" },
 });
 
 /**
@@ -559,8 +762,8 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
           },
           { key: "Enter", run: (view) => listCommand(newLine)(view) || insertNewline(view) },
           { key: "Tab", run: listCommand(indent) },
-          { key: "ArrowDown", run: intoTable(true) },
-          { key: "ArrowUp", run: intoTable(false) },
+          { key: "ArrowDown", run: intoBlock(true) },
+          { key: "ArrowUp", run: intoBlock(false) },
           { key: "Shift-Tab", run: (view) => listCommand(outdent)(view) || true },
           // Cmd+L: to-do boxes on the lines touched, or off if they all have them.
           { key: "Mod-l", run: listCommand(todo), preventDefault: true },
@@ -592,7 +795,8 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
         EditorView.lineWrapping,
         placeholderText(options.placeholder ?? ""),
         livePreview,
-        tablePreview,
+        blockPreview,
+        imageBase.of(options.base ?? (() => "")),
         closers,
         starAt,
         pairTyping,
