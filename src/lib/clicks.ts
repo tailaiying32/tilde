@@ -3,7 +3,7 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { imageLoaded } from "./markdown";
-import { localPath } from "./paths";
+import { localPath, SHOWN_IMAGE } from "./paths";
 
 /**
  * Where a click's links go: the folder relative links start from, how to
@@ -15,10 +15,6 @@ export type LinkTarget = {
   openImage: (path: string) => void;
   showError: (text: string) => void;
 };
-
-/** Image files a link opens in the app's image view. Keep in step with
-    `SHOWN_IMAGE_EXTENSIONS` in src-tauri/src/lib.rs. */
-const SHOWN_IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
 /**
  * Handles "copy" on a code block, and links. Web links open in the default

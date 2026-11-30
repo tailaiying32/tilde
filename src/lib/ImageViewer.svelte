@@ -9,6 +9,7 @@
   import { flushSync } from "svelte";
   import BarIcon from "./BarIcon.svelte";
   import { readImage, readShownImage } from "./ipc";
+  import { imageType } from "./paths";
   import type { Chat } from "./state/chat.svelte";
 
   let { chat }: { chat: Chat } = $props();
@@ -46,7 +47,7 @@
     read.then(
       (bytes) => {
         if (gone) return;
-        made = URL.createObjectURL(new Blob([bytes], { type: "n" in shown ? shown.media_type : fileType(shown.path) }));
+        made = URL.createObjectURL(new Blob([bytes], { type: "n" in shown ? shown.media_type : imageType(shown.path) }));
         url = made;
       },
       (e) => {
@@ -70,13 +71,6 @@
     root.focus();
     return () => document.querySelector<HTMLTextAreaElement>(".composer textarea")?.focus();
   });
-
-  /** The media type for an image file, by its extension. An svg is drawn as a
-      picture, so any script in it never runs. */
-  function fileType(path: string): string {
-    const ext = path.replace(/^.*\./, "").toLowerCase();
-    return ext === "svg" ? "image/svg+xml" : ext === "jpg" ? "image/jpeg" : `image/${ext}`;
-  }
 
   /** The picture's width at one image pixel per screen pixel. */
   const actualWidth = () => (img ? img.naturalWidth / window.devicePixelRatio : 0);
