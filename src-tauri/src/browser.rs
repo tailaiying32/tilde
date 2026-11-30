@@ -69,6 +69,8 @@ const PARK_X: f64 = -20_000.0;
 /// How long a page may sit off screen and unused before it is put away
 /// (`TILDE_BROWSER_IDLE_SECONDS` overrides it, for tests).
 const PUT_AWAY_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How often a sign-in popup's window is checked for having asked to close.
+const POPUP_POLL: Duration = Duration::from_millis(500);
 /// How often put-away is checked.
 const SWEEP_EVERY: Duration = Duration::from_secs(30);
 /// Smallest and largest window side `resize` takes, in CSS pixels.
@@ -381,6 +383,8 @@ struct Inner {
     /// Window sizes the agent asked for, by tab.
     sizes: Mutex<HashMap<Key, Size>>,
     away: Mutex<HashMap<Key, Away>>,
+    /// Sign-in popups' own windows, by the chat whose page opened them.
+    popups: Mutex<Vec<(String, tauri::WebviewWindow)>>,
     /// Numbers web view labels, which can't hold every character a chat ID may.
     next: Mutex<u64>,
     /// Numbers actions run in pages.
@@ -404,6 +408,7 @@ impl Browsers {
             out,
             tabs: Mutex::default(),
             pages: Mutex::default(),
+            popups: Mutex::default(),
             places: Mutex::default(),
             sizes: Mutex::default(),
             away: Mutex::default(),
@@ -499,6 +504,52 @@ impl Browsers {
             let key = Key::new(&chat, &self.add_tab(&chat));
             let _ = self.load(&key, url, false).await;
         })
+    }
+
+    /// A sign-in popup's own small window, sharing the opener's logins. Closed
+    /// once its page asks to close (watched: WebKit's request isn't passed on),
+    /// or with the chat's browser.
+    fn sign_in_window(&self, chat: &str, features: tauri::webview::NewWindowFeatures) -> Option<tauri::WebviewWindow> {
+        let label = {
+            let mut next = self.0.next.lock().unwrap();
+            *next += 1;
+            format!("browser-popup-{}", *next)
+        };
+        let blank = tauri::Url::parse("about:blank").expect("valid");
+        let window = tauri::WebviewWindowBuilder::new(&self.0.app, &label, WebviewUrl::External(blank))
+            .window_features(features)
+            .title("Sign in")
+            .on_document_title_changed(|window, title| {
+                let _ = window.set_title(&title);
+            })
+            .build()
+            .ok()?;
+        self.0.popups.lock().unwrap().push((chat.to_string(), window.clone()));
+        let browsers = self.clone();
+        let watched = window.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(POPUP_POLL).await;
+                let (tx, rx) = oneshot::channel::<bool>();
+                let tx = Mutex::new(Some(tx));
+                let asked = watched.eval_with_callback("window.closed", move |closed| {
+                    if let Some(tx) = tx.lock().unwrap().take() {
+                        let _ = tx.send(closed.trim() == "true");
+                    }
+                });
+                // Gone (closed by the user, or with the chat): stop watching.
+                let open = asked.is_ok() && browsers.0.popups.lock().unwrap().iter().any(|(_, w)| w.label() == watched.label());
+                if !open {
+                    break;
+                }
+                if let Ok(Ok(true)) = tokio::time::timeout(POPUP_POLL, rx).await {
+                    let _ = watched.close();
+                    break;
+                }
+            }
+            browsers.0.popups.lock().unwrap().retain(|(_, w)| w.label() != watched.label());
+        });
+        Some(window)
     }
 
     /// The address a tab's page is on, put away or not. None before it has one.
@@ -812,6 +863,15 @@ impl Browsers {
         for page in &pages {
             let _ = page.webview.close();
         }
+        let popups: Vec<tauri::WebviewWindow> = {
+            let mut popups = self.0.popups.lock().unwrap();
+            let (theirs, rest): (Vec<_>, Vec<_>) = popups.drain(..).partition(|(c, _)| c == chat);
+            *popups = rest;
+            theirs.into_iter().map(|(_, w)| w).collect()
+        };
+        for window in popups {
+            let _ = window.close();
+        }
         if had {
             self.tabs_event(chat);
         }
@@ -905,15 +965,26 @@ impl Browsers {
                 let _ = app.opener().open_url(url.as_str(), None::<&str>);
                 false
             })
-            // A page's new window (a sign-in popup, a link that opens a new
-            // tab) becomes a new tab in the same chat's panel instead.
-            .on_new_window(move |url, _features| {
-                if sites::is_web(&url) && url.as_str() != "about:blank" {
-                    if let Some(inner) = popup_weak.upgrade() {
-                        tauri::async_runtime::spawn(Browsers(inner).open_popup(popup_chat.clone(), url));
-                    }
+            // A page's new window. A sign-in popup asks for a size and needs
+            // its link back to the page that opened it, so it gets a small
+            // window of its own, as in any browser. A link that opens a new
+            // tab becomes a new tab in the same chat's panel.
+            .on_new_window(move |url, features| {
+                use tauri::webview::NewWindowResponse;
+                let Some(inner) = popup_weak.upgrade().filter(|_| sites::is_web(&url)) else {
+                    return NewWindowResponse::Deny;
+                };
+                let browsers = Browsers(inner);
+                if features.size().is_some() {
+                    return match browsers.sign_in_window(&popup_chat, features) {
+                        Some(window) => NewWindowResponse::Create { window },
+                        None => NewWindowResponse::Deny,
+                    };
                 }
-                tauri::webview::NewWindowResponse::Deny
+                if url.as_str() != "about:blank" {
+                    tauri::async_runtime::spawn(browsers.open_popup(popup_chat.clone(), url));
+                }
+                NewWindowResponse::Deny
             })
             .on_page_load(move |webview, payload| {
                 let Some(inner) = weak.upgrade() else { return };
