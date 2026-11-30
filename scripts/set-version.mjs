@@ -24,9 +24,17 @@ if (!next) {
   process.exit(2);
 }
 
-/** Replaces the one place `from` is written in a file; stops if it isn't there exactly once. */
+/**
+ * Replaces the one place `from` is written in a file; stops if it isn't there
+ * exactly once. A file checked out with Windows line breaks (git on Windows
+ * does that) is matched with them.
+ */
 function swap(file, from, to) {
   const text = read(file);
+  if (text.includes("\r\n")) {
+    from = from.replaceAll("\n", "\r\n");
+    to = to.replaceAll("\n", "\r\n");
+  }
   if (text.split(from).length !== 2) throw new Error(`${file}: expected one ${JSON.stringify(from)}`);
   write(file, text.replace(from, to));
 }

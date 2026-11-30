@@ -3,6 +3,10 @@
   // Samples the exact `~/` geometry from src/lib/appIcon.ts onto a 64x21
   // terminal shade-block grid (· ░ ▒ ▓ █). Assembles cleanly on load and
   // responds to hover with crisp stepped shade relief (no click, no glints).
+  // On a Mac the grid is text, drawn by the Mac's own fonts. Elsewhere it is
+  // painted: other fonts draw ░▒▓ their own way (Windows' Cascadia as
+  // hatching), and at 125% or 150% scaling text cells land between screen
+  // pixels and smear. The painting copies the Mac's glyphs on whole pixels.
   import { onMount } from "svelte";
 
   let {
@@ -166,8 +170,10 @@
   type Tone = "none" | "faint" | "dim" | "accent" | "bright";
   type RenderRun = { tone: Tone; text: string };
 
+  const painted = typeof navigator !== "undefined" && !/Mac|iPhone|iPad/.test(navigator.userAgent);
   let rows = $state<RenderRun[][]>([]);
   let gridEl: HTMLElement | undefined;
+  let canvasEl: HTMLCanvasElement | undefined = $state();
 
   const reduced =
     typeof window !== "undefined"
@@ -204,6 +210,99 @@
       out.push(line);
     }
     return out;
+  }
+
+  // How the grid is painted. A cell is as a monospace character at the size
+  // the page gives the mark (the canvas's font size): 0.6em wide, 1.04em tall, rounded
+  // to whole screen pixels so every cell and dot lands on the same grid.
+  let dpr = 1;
+  let cellW = 1;
+  let cellH = 1;
+  let unit = 1;
+  let lastChars: string[] = [];
+  let lastTones: Tone[] = [];
+  let colors: Record<Exclude<Tone, "none">, string> = { faint: "#666", dim: "#888", accent: "#d8a657", bright: "#fff" };
+  // One fill per shade and tone, made once per size and theme.
+  let fills = new Map<string, CanvasPattern | string>();
+
+  function readColors() {
+    const cs = getComputedStyle(document.documentElement);
+    const get = (name: string, fallback: string) => cs.getPropertyValue(name).trim() || fallback;
+    colors = {
+      faint: get("--faint", "#666"),
+      dim: get("--dim", "#888"),
+      accent: get("--accent", "#d8a657"),
+      bright: get("--bright", "#fff"),
+    };
+    fills = new Map();
+  }
+
+  function measure() {
+    if (!canvasEl || !gridEl) return;
+    const size = parseFloat(getComputedStyle(canvasEl).fontSize) || 14;
+    dpr = window.devicePixelRatio || 1;
+    cellW = Math.max(2, Math.round(size * 0.6 * dpr));
+    cellH = Math.max(2, Math.round(size * 1.04 * dpr));
+    // About three dots across a cell, as in the Mac's ░.
+    unit = Math.max(1, Math.round(cellW / 6));
+    canvasEl.width = cellW * COLS;
+    canvasEl.height = cellH * ROWS;
+    canvasEl.style.width = `${canvasEl.width / dpr}px`;
+    canvasEl.style.height = `${canvasEl.height / dpr}px`;
+    fills = new Map();
+  }
+
+  // The Mac's shade glyphs: dots on a two-unit grid, a quarter (░), half (▒)
+  // or three quarters (▓) of them lit. The pattern is fixed to the canvas, so
+  // neighbouring cells join without seams.
+  const COVER: Record<string, (i: number, j: number) => boolean> = {
+    "░": (i, j) => i % 2 === 0 && j % 2 === 0,
+    "▒": (i, j) => (i + j) % 2 === 0,
+    "▓": (i, j) => !(i % 2 === 1 && j % 2 === 1),
+  };
+
+  function fillFor(ctx: CanvasRenderingContext2D, ch: string, tone: Exclude<Tone, "none">): CanvasPattern | string {
+    const key = ch + tone;
+    let fill = fills.get(key);
+    if (fill) return fill;
+    const cover = COVER[ch];
+    if (!cover) {
+      fill = colors[tone];
+    } else {
+      const tile = document.createElement("canvas");
+      tile.width = tile.height = unit * 2;
+      const t = tile.getContext("2d")!;
+      t.fillStyle = colors[tone];
+      for (let i = 0; i < 2; i++) for (let j = 0; j < 2; j++) if (cover(i, j)) t.fillRect(i * unit, j * unit, unit, unit);
+      fill = ctx.createPattern(tile, "repeat") ?? colors[tone];
+    }
+    fills.set(key, fill);
+    return fill;
+  }
+
+  function paint(chars: string[], tones: Tone[]) {
+    lastChars = chars;
+    lastTones = tones;
+    const ctx = canvasEl?.getContext("2d");
+    if (!ctx || !canvasEl) return;
+    ctx.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    // A line between rows, as a font's full block leaves one.
+    const gap = Math.max(1, Math.round(dpr * 0.5));
+    for (let i = 0; i < N; i++) {
+      const tone = tones[i];
+      const ch = chars[i];
+      if (tone === "none" || ch === " ") continue;
+      const x = (i % COLS) * cellW;
+      const y = Math.floor(i / COLS) * cellH;
+      if (ch === "·") {
+        const d = Math.max(unit, Math.round(cellW * 0.2));
+        ctx.fillStyle = colors[tone];
+        ctx.fillRect(x + Math.floor((cellW - d) / 2), y + Math.floor((cellH - d) / 2), d, d);
+        continue;
+      }
+      ctx.fillStyle = fillFor(ctx, ch, tone);
+      ctx.fillRect(x, y, cellW, cellH - gap);
+    }
   }
 
   function renderFrame(now: number): boolean {
@@ -306,7 +405,8 @@
       }
     }
 
-    rows = compress(chars, tones);
+    if (painted) paint(chars, tones);
+    else rows = compress(chars, tones);
     return active;
   }
 
@@ -363,6 +463,23 @@
   onMount(() => {
     introStart = performance.now();
     kick();
+    // Painted: a new size or theme repaints the last frame (the page's own CSS
+    // can't reach into a canvas). Zooming the page or moving to another
+    // screen changes the pixel ratio, which a resize also reports.
+    const repaint = () => {
+      measure();
+      paint(lastChars, lastTones);
+    };
+    const mo = new MutationObserver(() => {
+      readColors();
+      repaint();
+    });
+    if (painted) {
+      readColors();
+      repaint();
+      window.addEventListener("resize", repaint);
+      mo.observe(document.documentElement, { attributes: true, attributeFilter: ["style", "class"] });
+    }
     const TOUCH = ["touchstart", "touchmove", "touchend", "touchcancel"] as const;
     for (const name of TOUCH) window.addEventListener(name, onTouch, { passive: true });
     // Leaving the window does not always send a leave to the mark itself,
@@ -379,6 +496,8 @@
     document.addEventListener("pointerout", onOut);
     window.addEventListener("blur", onExit);
     return () => {
+      mo.disconnect();
+      window.removeEventListener("resize", repaint);
       if (raf) cancelAnimationFrame(raf);
       for (const name of TOUCH) window.removeEventListener(name, onTouch);
       root.removeEventListener("mouseleave", onExit);
@@ -397,7 +516,11 @@
     onpointermove={onMove}
     onpointerleave={onLeave}
   >
-    <pre class="grid" aria-hidden="true">{#each rows as line, r (r)}<span class="row">{#each line as run, k (k)}{#if run.tone === "none"}{run.text}{:else}<span class={run.tone}>{run.text}</span>{/if}{/each}</span>{/each}</pre>
+    {#if painted}
+      <canvas class="paint" bind:this={canvasEl} aria-hidden="true"></canvas>
+    {:else}
+      <pre class="grid" aria-hidden="true">{#each rows as line, r (r)}<span class="row">{#each line as run, k (k)}{#if run.tone === "none"}{run.text}{:else}<span class={run.tone}>{run.text}</span>{/if}{/each}</span>{/each}</pre>
+    {/if}
   </div>
 </div>
 
@@ -415,6 +538,11 @@
     text-align: left;
     user-select: none;
     -webkit-user-select: none;
+  }
+  .paint {
+    display: block;
+    /* The size of one character of the grid, as .grid below (see measure). */
+    font-size: clamp(8.6px, min(1.52vw, 2.08vh), 18.5px);
   }
   .grid {
     margin: 0;

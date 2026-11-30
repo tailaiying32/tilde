@@ -942,6 +942,9 @@ const commands: Record<string, (args: Args) => unknown> = {
   read_image_file: () => {
     throw "The preview can't read files.";
   },
+  read_shown_image: () => {
+    throw "The preview can't read files.";
+  },
   save_image: (args: Args) => {
     const id = String(args.sessionId);
     const list = pasted.get(id) ?? [];

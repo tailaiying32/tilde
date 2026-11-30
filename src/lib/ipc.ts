@@ -119,6 +119,8 @@ export type BackgroundTask = { id: string; kind: string; description: string };
 
 /** One saved image of a chat: what its `[image n]` word points at. */
 export type ImageRef = { n: number; media_type: string };
+/** An image file on disk, from a link, as the image view shows it. */
+export type ImageFile = { path: string };
 
 /** The answer to Claude's request for a worktree. */
 export type WorktreeChoice = "worktree" | "here";
@@ -476,6 +478,8 @@ export function onFileDrop(handler: (paths: string[]) => void): () => void {
 
 /** An image file's bytes, for a dropped image that becomes `[image n]`. */
 export const readImageFile = (path: string) => invoke<ArrayBuffer>("read_image_file", { path });
+/** A linked image file's bytes, for the image view (png, jpeg, gif, webp or svg). */
+export const readShownImage = (path: string) => invoke<ArrayBuffer>("read_shown_image", { path });
 /** Whether a path is a file or a folder. */
 export const fileKind = (path: string) => invoke<"file" | "folder">("file_kind", { path });
 /** Opens a dropped file in its own app. Folders, apps and runnable files are shown in their folder instead. */

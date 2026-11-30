@@ -514,10 +514,22 @@ fn extension(path: &Path) -> String {
     path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase()
 }
 
+/// Image files a link in the chat opens in the app's image view: the kinds
+/// the window can draw. Keep in step with `SHOWN_IMAGE` in src/lib/clicks.ts.
+const SHOWN_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
 /// A dropped image file's bytes. Only image files, and only up to a size.
 fn read_image_file_at(path: &Path) -> Result<Vec<u8>, String> {
-    if !IMAGE_EXTENSIONS.contains(&extension(path).as_str()) {
+    read_image_at(path, &IMAGE_EXTENSIONS)
+}
+
+/// An image file's bytes, if its extension is one of `kinds` and it isn't too large.
+fn read_image_at(path: &Path, kinds: &[&str]) -> Result<Vec<u8>, String> {
+    if !kinds.contains(&extension(path).as_str()) {
         return Err("That isn't an image file".to_string());
+    }
+    if !path.is_file() {
+        return Err("It isn't there".to_string());
     }
     let size = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
     if size > MAX_IMAGE_FILE {
@@ -530,6 +542,15 @@ fn read_image_file_at(path: &Path) -> Result<Vec<u8>, String> {
 #[tauri::command]
 async fn read_image_file(path: String) -> Result<tauri::ipc::Response, String> {
     let bytes = tauri::async_runtime::spawn_blocking(move || read_image_file_at(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// A linked image file's bytes, for the image view.
+#[tauri::command]
+async fn read_shown_image(path: String) -> Result<tauri::ipc::Response, String> {
+    let bytes = tauri::async_runtime::spawn_blocking(move || read_image_at(Path::new(&path), &SHOWN_IMAGE_EXTENSIONS))
         .await
         .map_err(|e| e.to_string())??;
     Ok(tauri::ipc::Response::new(bytes))
@@ -1196,6 +1217,17 @@ const EDIT_KEYS: [(&str, &str); 3] = [
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // The window's saved settings stay in the folder made before the rename
+    // (the identifier, and with it the web view's folder, changed). WebView2
+    // reads this before the folder it is handed. One set by hand wins.
+    #[cfg(windows)]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        let old = std::env::var_os("LOCALAPPDATA").and_then(|local| home::old_webview_folder(Path::new(&local)));
+        if let Some(old) = old {
+            // SAFETY: first thing at start, before any other thread runs.
+            unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", old) };
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1549,6 +1581,7 @@ pub fn run() {
             save_image,
             read_image,
             read_image_file,
+            read_shown_image,
             file_kind,
             open_file,
             clipboard_files,
@@ -1561,14 +1594,19 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // Quitting: ask every chat's process to finish up, and wait briefly.
             if let RunEvent::Exit = event {
-                if let Some(state) = app.try_state::<AppState>() {
-                    state.keep_awake.shutdown();
-                    state.terminals.shutdown();
-                    state.side.shutdown();
-                    state.sessions.shutdown(QUIT_WAIT);
-                }
+                finish_up(app);
             }
         });
+}
+
+/// Quitting: asks every chat's process to finish up, and waits briefly. Also
+/// run by an update on Windows, which ends the app without a normal quit.
+pub(crate) fn finish_up(app: &tauri::AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        state.keep_awake.shutdown();
+        state.terminals.shutdown();
+        state.side.shutdown();
+        state.sessions.shutdown(QUIT_WAIT);
+    }
 }

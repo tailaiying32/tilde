@@ -192,7 +192,12 @@
   const docPaths = $derived(chat.docs.map((doc) => doc.path));
 
   // Relative links in the chat start from the folder Claude works in (its worktree, if any).
-  const onClick = contentClick({ base: () => chat.root, openDoc: (path) => void chat.openFile(path) });
+  const onClick = contentClick({
+    base: () => chat.root,
+    openDoc: (path) => void chat.openFile(path),
+    openImage: (path) => chat.openImage({ path }),
+    showError: (text) => chat.showError(text),
+  });
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
