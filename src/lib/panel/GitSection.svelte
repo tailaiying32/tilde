@@ -2,7 +2,7 @@
   // Chat info's git section: the chat folder's branch and state, and buttons
   // for the usual flow (commit, push, open a pull request, merge it, pull
   // main). The app runs git and gh itself; the user types every message.
-  // One button shows the next step; ▾ lists them all. Off while the agent
+  // One button shows the next step; the ▾ joined to it lists them all. Off while the agent
   // works. See PLAN.md, "Git buttons".
   import { onMount } from "svelte";
   import { gitAction, gitState, type GitAction, type GitState } from "../ipc";
@@ -255,17 +255,31 @@
       {/if}
       <div class="actions picker" bind:this={menuBox}>
         {#if action}
-          <button class="primary" disabled={off || !ready || !can[action]} onclick={() => run()}>
-            {running ? "…" : label(action)}
-          </button>
+          {@const blocked = off || !ready || !can[action]}
+          <!-- The next step with its ▾ joined on, so the list opens under both. -->
+          <span class="split">
+            <button class="primary" disabled={blocked} onclick={() => run()}>
+              {running ? "…" : label(action)}
+            </button>
+            <button
+              class="primary arrow"
+              class:quiet={blocked}
+              aria-label="all git steps"
+              aria-haspopup="menu"
+              aria-expanded={menuOpen}
+              disabled={off}
+              onclick={() => (menuOpen = !menuOpen)}>▾</button
+            >
+          </span>
+        {:else}
+          <button
+            class:open={menuOpen}
+            aria-haspopup="menu"
+            aria-expanded={menuOpen}
+            disabled={off}
+            onclick={() => (menuOpen = !menuOpen)}>more ▾</button
+          >
         {/if}
-        <button
-          class:open={menuOpen}
-          aria-haspopup="menu"
-          aria-expanded={menuOpen}
-          disabled={off}
-          onclick={() => (menuOpen = !menuOpen)}>more ▾</button
-        >
         {#if menuOpen}
           <div class="menu" role="menu">
             {#each MENU as a (a)}
@@ -395,6 +409,21 @@
   }
   .picker {
     position: relative;
+  }
+  .split {
+    display: inline-flex;
+  }
+  /* A thin cut in the block marks where the ▾ starts. */
+  .arrow {
+    border-left: 1px solid var(--bg);
+  }
+  /* With the step greyed out, the ▾ looks the same but still opens. */
+  .arrow.quiet:not(:disabled) {
+    background: var(--line);
+    color: var(--faint);
+  }
+  .arrow.quiet:not(:disabled):hover {
+    color: var(--fg);
   }
   .menu {
     position: absolute;
