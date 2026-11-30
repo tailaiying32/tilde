@@ -266,6 +266,78 @@ fn run(args: &[&str], folder: Option<&Path>) -> Result<Option<(bool, String)>, S
     Ok(Some((status.is_ok_and(|s| s.success()), text)))
 }
 
+/// Whether `gh` may be asked about this repo: it is installed, and hasn't
+/// already failed to answer for it.
+pub fn can_ask(repo_root: &Path) -> bool {
+    locate::gh().is_some() && !NO_GITHUB.lock().unwrap().as_ref().is_some_and(|s| s.contains(repo_root))
+}
+
+/// How long a pull request may take to open or merge.
+const ACT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Opens a pull request from `branch` into `base` with the user's title and
+/// body. Returns its link.
+pub fn open_pr(folder: &Path, base: &str, branch: &str, title: &str, body: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err("Type a title first".into());
+    }
+    let out = act(&["pr", "create", "--base", base, "--head", branch, "--title", title, "--body", body.trim()], folder)?;
+    pr_links(&out).into_iter().next().ok_or_else(|| format!("gh didn't say where the pull request is: {out}"))
+}
+
+/// Merges a pull request with a merge commit. Its branch is kept: the app
+/// removes it with the worktree once it sees the merge.
+pub fn merge_pr(folder: &Path, number: i64) -> Result<(), String> {
+    act(&["pr", "merge", &number.to_string(), "--merge", "--delete-branch=false"], folder).map(|_| ())
+}
+
+/// Runs `gh` to change something: what it printed, or what it said went
+/// wrong in its own words.
+fn act(args: &[&str], folder: &Path) -> Result<String, String> {
+    let gh = locate::gh().ok_or("gh, GitHub's command line tool, isn't installed")?;
+    let mut cmd = Command::new(gh);
+    cmd.args(args)
+        .current_dir(folder)
+        .env("GH_PROMPT_DISABLED", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let child = cmd.spawn().map_err(|e| format!("Could not run gh: {e}"))?;
+    let pid = child.id();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let out = match rx.recv_timeout(ACT_TIMEOUT) {
+        Ok(out) => out.map_err(|e| format!("Could not run gh: {e}"))?,
+        Err(_) => {
+            kill(pid);
+            return Err("gh took too long".into());
+        }
+    };
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if out.status.success() {
+        Ok(text)
+    } else {
+        let said = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(format!("gh: {}", if said.is_empty() { text } else { said }))
+    }
+}
+
+/// Stops a `gh` that took too long.
+fn kill(pid: u32) {
+    #[cfg(unix)]
+    let _ = Command::new("kill").arg(pid.to_string()).status();
+    #[cfg(windows)]
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+}
+
 /// Reads one pull request from `gh`'s JSON (the `FIELDS` above).
 fn parse(pr: &Value) -> Option<PrInfo> {
     let state = match (pr["state"].as_str()?, pr["isDraft"].as_bool().unwrap_or(false)) {

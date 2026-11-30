@@ -1,10 +1,11 @@
 <script lang="ts">
-  // Chat info's page: how full the context is, Claude's task list,
+  // Chat info's page: git buttons (see GitSection), how full the context is, Claude's task list,
   // the chat's subagents (running and finished) and what runs in the
   // background. Sections with nothing in them are left out. Clicking a
   // subagent shows it full size (see AgentView); so does picking it in the
   // top bar's ▾ menu (see PanelBar), and "chat info" there comes back here.
   import FindBar from "../FindBar.svelte";
+  import GitSection from "./GitSection.svelte";
   import { domSearcher } from "../find";
   import type { Chat } from "../state/chat.svelte";
   import { ago, batchLabel, QUIET_MS, runTime, span, tokens, type Agent } from "../state/chatInfo.svelte";
@@ -57,6 +58,7 @@
   const quiet = (agent: Agent) =>
     agent.state === "running" && agent.lastAt !== undefined && now - agent.lastAt > QUIET_MS;
 
+  let gitShown = $state(false);
   let view = $state<HTMLElement>();
   let pageEl = $state<HTMLElement>();
 </script>
@@ -64,6 +66,7 @@
 <div class="info-view" bind:this={view}>
 <FindBar root={view} searcher={() => (pageEl ? domSearcher(pageEl) : null)} />
 <div class="page" bind:this={pageEl}>
+  <GitSection {chat} bind:shown={gitShown} />
   {#if context}
     <section>
       <div class="head">context</div>
@@ -151,7 +154,7 @@
     </section>
   {/if}
 
-  {#if !context && !info.tasks.length && !info.agents.length && !info.background.length}
+  {#if !gitShown && !context && !info.tasks.length && !info.agents.length && !info.background.length}
     <div class="faint">nothing yet</div>
   {/if}
 </div>

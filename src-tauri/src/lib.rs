@@ -4,6 +4,7 @@ mod chats;
 mod docs;
 mod events;
 mod github;
+mod gitops;
 mod home;
 mod images;
 mod keep_awake;
@@ -184,6 +185,27 @@ async fn choose_worktree(
 ) -> Result<(), String> {
     let sessions = state.sessions.clone();
     sessions.choose_worktree(&session_id, &request_id, &choice).await
+}
+
+/// The chat's git state for the git buttons in its info panel; None when it has none.
+#[tauri::command]
+async fn git_state(state: State<'_, AppState>, session_id: String) -> Result<Option<gitops::GitState>, String> {
+    let sessions = state.sessions.clone();
+    sessions.git_state(&session_id).await
+}
+
+/// One git button: commit, push, open a pull request, merge it, cancel a
+/// clashing merge, or pull main.
+#[tauri::command]
+async fn git_action(
+    state: State<'_, AppState>,
+    session_id: String,
+    action: sessions::GitAction,
+    text: Option<String>,
+    body: Option<String>,
+) -> Result<sessions::GitOutcome, String> {
+    let sessions = state.sessions.clone();
+    sessions.git_action(&session_id, action, text, body).await
 }
 
 /// The answer to an agent's request to start chats: "start" or "no".
@@ -1464,6 +1486,8 @@ pub fn run() {
             restore_chat,
             empty_trash,
             choose_worktree,
+            git_state,
+            git_action,
             choose_new_chats,
             rename_session,
             check_prs,

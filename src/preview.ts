@@ -99,6 +99,37 @@ let trash: SessionRow[] = [
   { ...row("trashed2", `${home}/code/tilde`, "Old spike: Electron comparison", 9000, "tilde/old-spike-1a2b3c"), trashed_at: now - 29.5 * 86_400_000 },
 ];
 
+/** The git section's stand-in state: a branch with edits, never pushed. */
+const previewGit = {
+  branch: "tilde/bump-dependencies-5e6f7a",
+  base: "main",
+  changed: 3,
+  has_remote: true,
+  upstream: false,
+  ahead: 1,
+  behind: 2,
+  merging: false,
+  clashes: [] as string[],
+  unmerged: 1,
+  head: "a1b2c3d",
+  last_subject: "Bump dependencies",
+  github: true,
+};
+
+
+/** The git section's state for one sample chat. */
+function previewGitOf(sessionId: string) {
+  // A chat with a pull request is past committing and pushing: the next step is merge.
+  const s = projects.flatMap((p) => p.sessions).find((s) => s.id === sessionId);
+  if (s?.prs.length) {
+    // A merged one has landed: same head, nothing left to merge.
+    const merged = s.prs.find((pr) => pr.state === "merged" && !s.prs.some((p) => p.state === "open" || p.state === "draft"));
+    const head = merged ? merged.head : previewGit.head;
+    return { ...previewGit, branch: s.branch, changed: 0, ahead: 0, upstream: true, head, unmerged: merged ? 0 : 1, behind: merged ? 3 : 2 };
+  }
+  return { ...previewGit };
+}
+
 let projects: ProjectRow[] = [
   {
     id: "p1",
@@ -708,6 +739,16 @@ const commands: Record<string, (args: Args) => unknown> = {
     finish(args.sessionId);
   },
   check_prs: () => undefined,
+  git_state: (args) => previewGitOf(args.sessionId),
+  git_action: (args) => {
+    if (args.action === "commit") Object.assign(previewGit, { changed: 0, ahead: previewGit.ahead + 1, last_subject: args.text });
+    else if (args.action === "push") Object.assign(previewGit, { ahead: 0, upstream: true });
+    else if (args.action === "merge") {
+      Object.assign(previewGit, { merging: true, clashes: ["src/app.ts", "src/lib/ipc.ts"] });
+      return { kind: "clash", files: previewGit.clashes };
+    } else if (args.action === "abort_merge") Object.assign(previewGit, { merging: false, clashes: [] });
+    return { kind: "done", state: previewGitOf(args.sessionId) };
+  },
   load_session: (args) => ({
     session: [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === args.sessionId),
     events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],

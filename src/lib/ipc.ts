@@ -214,6 +214,36 @@ export const sidebar = () => invoke<ProjectRow[]>("sidebar");
 export const loadSession = (sessionId: string) =>
   invoke<{ session: SessionRow; events: AgentEvent[]; live: boolean; chat_folder?: string }>("load_session", { sessionId });
 
+/** A chat folder's git state, for the git buttons. Mirrors `GitState` in src-tauri/src/gitops.rs. */
+export type GitState = {
+  /** null when on no branch. */
+  branch: string | null;
+  /** The branch work merges into (usually main). */
+  base: string | null;
+  changed: number;
+  has_remote: boolean;
+  upstream: boolean;
+  ahead: number;
+  behind: number;
+  merging: boolean;
+  clashes: string[];
+  /** Commits not yet on the base branch. */
+  unmerged: number;
+  /** The current commit. */
+  head: string;
+  last_subject: string;
+  /** `gh` can open and merge pull requests here. */
+  github: boolean;
+};
+export type GitAction = "commit" | "push" | "open_pr" | "merge" | "abort_merge" | "pull_main";
+export type GitOutcome = { kind: "done"; state: GitState | null } | { kind: "clash"; files: string[] };
+
+/** The chat's git state; null when it has none (no repo, or its worktree is put away). */
+export const gitState = (sessionId: string) => invoke<GitState | null>("git_state", { sessionId });
+/** Runs one git button. `text`: commit message or PR title; `body`: PR body. */
+export const gitAction = (sessionId: string, action: GitAction, text?: string, body?: string) =>
+  invoke<GitOutcome>("git_action", { sessionId, action, text: text ?? null, body: body ?? null });
+
 /** Looks a chat's pull requests up again; a change comes back as a `prs_changed` event. */
 export const checkPrs = (sessionId: string) => invoke<void>("check_prs", { sessionId });
 
