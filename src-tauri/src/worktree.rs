@@ -106,7 +106,7 @@ fn run(mut cmd: Command) -> Result<String, String> {
     }
 }
 
-fn git<I, S>(dir: &Path, args: I) -> Result<String, String>
+pub(crate) fn git<I, S>(dir: &Path, args: I) -> Result<String, String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,

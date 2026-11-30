@@ -4,6 +4,7 @@
 //! Worktrees and the trash are in `sessions/worktrees.rs`; chats started
 //! from another chat in `sessions/new_chats.rs`.
 
+mod git;
 mod new_chats;
 mod worktrees;
 
@@ -21,6 +22,7 @@ use crate::skills::Skills;
 use crate::store::Store;
 use crate::worktree;
 
+pub use git::{GitAction, GitOutcome};
 pub use worktrees::{PrLookup, SWEEP_EVERY};
 
 /// Where every chat's events go once saved: the window.
@@ -1301,6 +1303,16 @@ impl SessionManager {
         }
     }
 
+    /// Whether the chat's agent is mid-turn (or about to be).
+    pub fn is_busy(&self, session_id: &str) -> bool {
+        self.0
+            .sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|s| s.busy)
+    }
+
     /// Whether the chat has a process right now.
     pub fn is_live(&self, session_id: &str) -> bool {
         self.0
@@ -1639,6 +1651,15 @@ mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    #[tokio::test]
+    async fn git_buttons_are_refused_while_the_agent_works() {
+        let rig = rig(LONG);
+        rig.send("Hello there").await;
+        rig.manager.0.sessions.lock().unwrap().get_mut("s1").unwrap().busy = true;
+        let refused = rig.manager.git_action("s1", GitAction::Commit, Some("x".into()), None).await;
+        assert!(refused.unwrap_err().contains("working"));
+    }
 
     #[tokio::test]
     async fn first_message_starts_the_agent_and_saves_the_chat() {
@@ -2203,6 +2224,141 @@ are there now, so use the new paths.)\n\ncarry on",
                 .unwrap();
             self.worktree().expect("a worktree")
         }
+    }
+
+    #[tokio::test]
+    async fn git_buttons_commit_push_stop_on_clashes_and_pull_main() {
+        let rig = rig(LONG);
+        let repo = scratch_repo();
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        // A bare origin, and a name for the commits the buttons make.
+        let origin = repo.with_extension("git");
+        git_in(&repo, &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]);
+        git_in(&repo, &["remote", "add", "origin", origin.to_str().unwrap()]);
+        git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+        git_in(&repo, &["config", "user.name", "t"]);
+        git_in(&repo, &["config", "user.email", "t@t"]);
+        let wt = rig.into_worktree(&repo).await;
+        rig.turn_ends();
+
+        let state = rig.manager.git_state("s1").await.unwrap().expect("a git state");
+        assert_eq!(state.branch.as_deref(), Some(wt.branch.as_str()));
+        assert_eq!(state.base.as_deref(), Some("main"));
+        assert_eq!(state.changed, 0);
+
+        // Commit: the user's message, and a note for the agent.
+        std::fs::write(wt.work_path().join("app.py"), "mine\n").unwrap();
+        assert_eq!(rig.manager.git_state("s1").await.unwrap().unwrap().changed, 1);
+        let done = rig.manager.git_action("s1", GitAction::Commit, Some("Change app".into()), None).await.unwrap();
+        let GitOutcome::Done { state: Some(state) } = done else { panic!("not done: {done:?}") };
+        assert_eq!((state.changed, state.ahead), (0, 1));
+        let note = rig.store.take_pending_note("s1").unwrap().unwrap_or_default();
+        assert!(note.contains("committed \"Change app\""), "{note}");
+
+        // Push: sets the upstream.
+        let done = rig.manager.git_action("s1", GitAction::Push, None, None).await.unwrap();
+        let GitOutcome::Done { state: Some(state) } = done else { panic!("not done: {done:?}") };
+        assert!(state.upstream);
+        assert_eq!(state.ahead, 0);
+        assert!(rig.store.take_pending_note("s1").unwrap().unwrap_or_default().contains("pushed"));
+
+        // Main moves on with a clashing change. Merge stops before GitHub.
+        let other = repo.with_extension("other");
+        git_in(&repo, &["clone", "-q", origin.to_str().unwrap(), other.to_str().unwrap()]);
+        std::fs::write(other.join("app.py"), "theirs\n").unwrap();
+        git_in(&other, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "theirs"]);
+        git_in(&other, &["push", "-q", "origin", "main"]);
+        let pr = crate::worktree::PrInfo {
+            number: 7,
+            state: "open".into(),
+            url: "https://github.com/o/r/pull/7".into(),
+            head: String::new(),
+            branch: wt.branch.clone(),
+        };
+        rig.store.upsert_pr("s1", &pr).unwrap();
+        let clash = rig.manager.git_action("s1", GitAction::Merge, None, None).await.unwrap();
+        assert_eq!(clash, GitOutcome::Clash { files: vec!["app.py".into()] });
+        let state = rig.manager.git_state("s1").await.unwrap().unwrap();
+        assert!(state.merging);
+        assert!(rig.store.take_pending_note("s1").unwrap().is_none(), "no note for a merge that stopped");
+
+        // Cancel undoes it.
+        rig.manager.git_action("s1", GitAction::AbortMerge, None, None).await.unwrap();
+        assert!(!rig.manager.git_state("s1").await.unwrap().unwrap().merging);
+        assert!(rig.store.take_pending_note("s1").unwrap().unwrap_or_default().contains("cancelled"));
+
+        // Pull main: refused while a chat in the main folder is mid-turn.
+        rig.manager.0.sessions.lock().unwrap().insert(
+            "s2".into(),
+            Session { busy: true, repo_root: Some(repo.clone()), ..Default::default() },
+        );
+        let refused = rig.manager.git_action("s1", GitAction::PullMain, None, None).await;
+        assert!(refused.unwrap_err().contains("mid-turn"));
+        rig.manager.0.sessions.lock().unwrap().remove("s2");
+        rig.manager.git_action("s1", GitAction::PullMain, None, None).await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("app.py")).unwrap(), "theirs\n");
+        assert!(rig.store.take_pending_note("s1").unwrap().unwrap_or_default().contains("pulled main"));
+
+        for dir in [&repo, &origin, &other] {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The GitHub half of the git buttons, against a real, empty, throwaway
+    /// repo: `TILDE_GH_TEST_REPO=https://github.com/<owner>/<name>.git cargo
+    /// test --lib git_buttons_on_github -- --ignored`. Opens and merges a PR.
+    #[tokio::test]
+    #[ignore]
+    async fn git_buttons_on_github() {
+        let url = std::env::var("TILDE_GH_TEST_REPO").expect("TILDE_GH_TEST_REPO");
+        let rig = rig_with(LONG, LONG, LONG, PrLookup::github());
+        let dir = std::env::temp_dir().join(format!("tilde-gh-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let repo = crate::worktree::canonical(&dir).unwrap().join("app");
+        let git_in = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git_in(&dir, &["clone", "-q", &url, repo.to_str().unwrap()]);
+        git_in(&repo, &["config", "user.name", "t"]);
+        git_in(&repo, &["config", "user.email", "t@t"]);
+        // An empty repo gets its first commit on main.
+        if Command::new("git").arg("-C").arg(&repo).args(["rev-parse", "-q", "--verify", "HEAD"]).output().unwrap().stdout.is_empty() {
+            git_in(&repo, &["checkout", "-q", "-b", "main"]);
+            std::fs::write(repo.join("README.md"), "scratch\n").unwrap();
+            git_in(&repo, &["add", "-A"]);
+            git_in(&repo, &["commit", "-qm", "init"]);
+            git_in(&repo, &["push", "-q", "-u", "origin", "main"]);
+            git_in(&repo, &["remote", "set-head", "origin", "main"]);
+        }
+        let wt = rig.into_worktree(&repo).await;
+        rig.turn_ends();
+        let stamp = uuid::Uuid::new_v4().simple().to_string();
+        std::fs::write(wt.work_path().join(format!("{stamp}.txt")), "from the git buttons\n").unwrap();
+        rig.manager.git_action("s1", GitAction::Commit, Some("Add a file".into()), None).await.unwrap();
+        rig.manager.git_action("s1", GitAction::Push, None, None).await.unwrap();
+
+        rig.manager
+            .git_action("s1", GitAction::OpenPr, Some("Git buttons test".into()), Some("Opened by the app's test.".into()))
+            .await
+            .unwrap();
+        let prs = rig.store.chat_git("s1").unwrap().unwrap().prs;
+        let pr = prs.iter().find(|p| p.branch == wt.branch).expect("the PR is saved with the chat").clone();
+        assert_eq!(pr.state, "open");
+        assert!(rig.store.take_pending_note("s1").unwrap().unwrap_or_default().contains(&format!("#{}", pr.number)));
+
+        rig.manager.git_action("s1", GitAction::Merge, None, None).await.unwrap();
+        let prs = rig.store.chat_git("s1").unwrap().unwrap().prs;
+        assert_eq!(prs.iter().find(|p| p.number == pr.number).unwrap().state, "merged");
+
+        git_in(&repo, &["fetch", "-q", "origin"]);
+        rig.manager.git_action("s1", GitAction::PullMain, None, None).await.unwrap();
+        assert!(repo.join(format!("{stamp}.txt")).exists(), "main has the merged file");
+        eprintln!("merged {}", pr.url);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
