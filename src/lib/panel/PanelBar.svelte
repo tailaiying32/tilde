@@ -107,15 +107,75 @@
     agentMenu = false;
     chat.info.show(id);
   }
+  // ---- Changes: turn picker menu ----
+  let turnMenu = $state(false);
+  let turnPicker = $state<HTMLElement>();
+  const turnsNewest = $derived([...chat.turnChanges].reverse());
+  const pickedTurn = $derived(
+    chat.turnChanges.find((t) => t.turn === chat.diffTurn) ?? turnsNewest[0] ?? null,
+  );
+  /** The message that started each turn: what the menu names a turn by. */
+  const turnPrompts = $derived.by(() => {
+    const map = new Map<number, string>();
+    let last = "";
+    for (const item of chat.items) {
+      if (item.type === "user") last = item.text.trim().split("\n")[0];
+      else if (item.type === "turn_changes") map.set(item.turn, last);
+    }
+    return map;
+  });
+  // ---- Changes: the standing comparisons' menu ----
+  let scopeMenu = $state(false);
+  let scopePicker = $state<HTMLElement>();
+  /** The standing comparison last picked, named even while a prompt is on show. */
+  let standing = $state<"uncommitted" | "branch">("uncommitted");
+  $effect(() => {
+    if (chat.diffScope !== "turn") standing = chat.diffScope;
+  });
+  // A menu hangs just under its own button, from its left edge, and is no
+  // wider than the room from there to the panel's right edge.
+  let menuRoom = $state(0);
+  function toggleChangesMenu(which: "scope" | "turn") {
+    const open = which === "scope" ? scopeMenu : turnMenu;
+    const picker = which === "scope" ? scopePicker : turnPicker;
+    scopeMenu = false;
+    turnMenu = false;
+    if (open || !picker) return;
+    const row = picker.closest<HTMLElement>(".row") ?? picker;
+    menuRoom = Math.max(160, row.getBoundingClientRect().right - picker.getBoundingClientRect().left - 16);
+    if (which === "scope") scopeMenu = true;
+    else turnMenu = true;
+  }
+  function pickTurn(turn: number) {
+    turnMenu = false;
+    scopeMenu = false;
+    chat.diffTurn = turn;
+    chat.diffScope = "turn";
+    chat.diffScopePicked = true;
+  }
+  function pickScope(scope: "uncommitted" | "branch") {
+    turnMenu = false;
+    scopeMenu = false;
+    chat.diffScope = scope;
+    chat.diffScopePicked = true;
+  }
   // A click outside the menu, or Escape, closes it.
   $effect(() => {
-    const box = agentMenu ? agentPicker : null;
+    const box = agentMenu ? agentPicker : turnMenu ? turnPicker : scopeMenu ? scopePicker : null;
     if (!box) return;
     const away = (e: PointerEvent) => {
-      if (!box.contains(e.target as Node)) agentMenu = false;
+      if (!box.contains(e.target as Node)) {
+        agentMenu = false;
+        turnMenu = false;
+        scopeMenu = false;
+      }
     };
     const escape = (e: KeyboardEvent) => {
-      if (e.key === "Escape") agentMenu = false;
+      if (e.key === "Escape") {
+        agentMenu = false;
+        turnMenu = false;
+        scopeMenu = false;
+      }
     };
     window.addEventListener("pointerdown", away, true);
     window.addEventListener("keydown", escape);
@@ -288,6 +348,74 @@
                     <span class="who">{agent.name}</span>
                   </button>
                 {/each}
+              {/each}
+            </div>
+          {/if}
+        </span>
+      {/if}
+    </div>
+    <span class="spacer" data-tauri-drag-region></span>
+    {@render corner()}
+  {:else if chat.panelView === "changes"}
+    <div class="info changes-bar" data-tabs="changes">
+      <!-- What is compared, as two menus side by side: the two standing
+           comparisons, and each message that changed files (a long chat has
+           many, so they get a list of their own, which scrolls). -->
+      <span class="picker turns" bind:this={scopePicker}>
+        <button
+          class="picked"
+          class:on={chat.diffScope !== "turn"}
+          class:open={scopeMenu}
+          aria-haspopup="menu"
+          aria-expanded={scopeMenu}
+          onclick={() => toggleChangesMenu("scope")}
+        >
+          <span>{standing}</span>
+          <span>{scopeMenu ? "▾" : "▸"}</span>
+        </button>
+        {#if scopeMenu}
+          <div class="menu turn-menu" role="menu" style:max-width="{menuRoom}px">
+            <button role="menuitem" class:on={chat.diffScope === "uncommitted"} onclick={() => pickScope("uncommitted")}>
+              uncommitted
+            </button>
+            <button role="menuitem" class:on={chat.diffScope === "branch"} onclick={() => pickScope("branch")}>
+              branch
+            </button>
+          </div>
+        {/if}
+      </span>
+      {#if turnsNewest.length}
+        <span class="picker turns" bind:this={turnPicker}>
+          <button
+            class="picked"
+            class:on={chat.diffScope === "turn"}
+            class:open={turnMenu}
+            aria-haspopup="menu"
+            aria-expanded={turnMenu}
+            title="What each of your messages changed"
+            onclick={() => toggleChangesMenu("turn")}
+          >
+            <span class="who">
+              {#if chat.diffScope === "turn" && pickedTurn}
+                “{turnPrompts.get(pickedTurn.turn) || `turn ${pickedTurn.turn}`}”
+              {:else}
+                by prompt
+              {/if}
+            </span>
+            <span>{turnMenu ? "▾" : "▸"}</span>
+          </button>
+          {#if turnMenu}
+            <div class="menu turn-menu" role="menu" style:max-width="{menuRoom}px">
+              {#each turnsNewest as tc (tc.turn)}
+                <button role="menuitem" class:on={chat.diffScope === "turn" && tc.turn === pickedTurn?.turn} onclick={() => pickTurn(tc.turn)}>
+                  <span class="turn-mark">&gt;</span>
+                  <span class="turn-prompt">{turnPrompts.get(tc.turn) || `turn ${tc.turn}`}</span>
+                  <span class="turn-meta">{tc.files} {tc.files === 1 ? "file" : "files"}</span>
+                  <span class="turn-stats">
+                    {#if tc.added}<span class="add">+{tc.added}</span>{/if}
+                    {#if tc.removed}<span class="del">−{tc.removed}</span>{/if}
+                  </span>
+                </button>
               {/each}
             </div>
           {/if}
@@ -554,5 +682,56 @@
   }
   .keep {
     color: var(--dim);
+  }
+  .changes-bar {
+    flex-shrink: 1;
+    align-self: stretch;
+  }
+  /* The picked prompt gives way before the other scopes do. Each is as tall
+     as the bar, so its menu hangs just below the bar's line, from its own
+     left edge: where the docs menu hangs. A menu never crosses that line. */
+  .picker.turns {
+    flex-shrink: 1;
+    min-width: 0;
+  }
+  .picker.turns .who {
+    white-space: nowrap;
+    max-width: 40ch;
+  }
+  .menu.turn-menu {
+    width: max-content;
+    max-height: 60vh;
+    overflow-y: auto;
+  }
+  .turn-menu button {
+    display: flex;
+    gap: 1.5ch;
+    min-width: 0;
+    white-space: nowrap;
+  }
+  .turn-menu button.on {
+    color: var(--bright);
+  }
+  .turn-mark {
+    color: var(--accent);
+  }
+  .turn-prompt {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .turn-meta {
+    color: var(--faint);
+  }
+  .turn-stats {
+    display: flex;
+    gap: 0.7ch;
+  }
+  .turn-stats .add {
+    color: var(--ok);
+  }
+  .turn-stats .del {
+    color: var(--bad);
   }
 </style>

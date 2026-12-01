@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{SessionManager, blocking};
+use crate::diff::{self, DiffResult, DiffScope, RepoFile};
+use crate::events::AgentEvent;
 use crate::gitops::{self, CatchUp, GitState};
 use crate::worktree::{self, PrInfo};
 
@@ -197,5 +199,200 @@ impl SessionManager {
             .unwrap()
             .values()
             .any(|s| s.busy && s.repo_root.as_deref() == Some(repo_root))
+    }
+
+    /// Snapshots the chat's working folder right before a turn starts, if it's
+    /// in a git repo and no snapshot is already active for this turn.
+    pub(super) async fn capture_turn_start(&self, session_id: &str) {
+        {
+            let mut sessions = self.0.sessions.lock().unwrap();
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.edited_paths.clear();
+                if session.turn_before_tree.is_some() {
+                    return;
+                }
+            }
+        }
+        let Ok(Some(place)) = self.git_place(session_id).await else {
+            return;
+        };
+        let folder = place.folder;
+        let Ok(tree) = blocking(move || diff::snapshot_tree(&folder)).await else {
+            return;
+        };
+        if let Some(session) = self.0.sessions.lock().unwrap().get_mut(session_id) {
+            if session.turn_before_tree.is_none() {
+                session.turn_before_tree = Some(tree);
+            }
+        }
+    }
+
+    /// Compares the working folder after a turn against its before-turn
+    /// snapshot, anchoring both trees and recording `TurnChanges` when files changed.
+    pub(super) async fn finish_turn_diff(&self, session_id: &str) {
+        let before = {
+            let mut sessions = self.0.sessions.lock().unwrap();
+            sessions.get_mut(session_id).and_then(|s| s.turn_before_tree.take())
+        };
+        let Ok(Some(place)) = self.git_place(session_id).await else {
+            return;
+        };
+        let git_info = self.0.store.chat_git(session_id).ok().flatten();
+        let before_tree = match before {
+            Some(tree) => tree,
+            None => {
+                // If a worktree was created mid-turn before a snapshot existed,
+                // compare against the worktree's base commit tree.
+                let Some(base_commit) = git_info.and_then(|g| g.worktree).map(|wt| wt.base_commit) else {
+                    return;
+                };
+                let folder = place.folder.clone();
+                match blocking(move || worktree::resolve(&folder, &format!("{base_commit}^{{tree}}"))).await {
+                    Some(tree) => tree,
+                    None => return,
+                }
+            }
+        };
+        let folder = place.folder.clone();
+        let after_tree = match blocking(move || diff::snapshot_tree(&folder)).await {
+            Ok(tree) => tree,
+            Err(_) => return,
+        };
+        if before_tree == after_tree {
+            return;
+        }
+        let (folder, b, a) = (place.folder.clone(), before_tree.clone(), after_tree.clone());
+        let Ok(stats) = blocking(move || diff::turn_summary(&folder, &b, &a)).await else {
+            return;
+        };
+        if stats.files == 0 {
+            return;
+        }
+        let (folder, chat, b, a) = (place.folder, session_id.to_string(), before_tree.clone(), after_tree.clone());
+        if blocking(move || diff::anchor_turn(&folder, &chat, &b, &a)).await.is_err() {
+            return;
+        }
+        let turn = self.next_turn_number(session_id);
+        self.record(
+            session_id,
+            AgentEvent::TurnChanges {
+                turn,
+                before_tree,
+                after_tree,
+                files: stats.files,
+                added: stats.added,
+                removed: stats.removed,
+            },
+        );
+    }
+
+    fn next_turn_number(&self, session_id: &str) -> u32 {
+        let mut sessions = self.0.sessions.lock().unwrap();
+        let session = sessions.entry(session_id.to_string()).or_default();
+        let count = *session.turn_changes_count.get_or_insert_with(|| {
+            self.0
+                .store
+                .events(session_id)
+                .ok()
+                .map(|events| {
+                    events
+                        .iter()
+                        .filter_map(|e| match e {
+                            AgentEvent::TurnChanges { turn, .. } => Some(*turn),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        });
+        let next = count + 1;
+        session.turn_changes_count = Some(next);
+        next
+    }
+
+    /// Computes the chat's git diff for `scope`. None outside a git repo or
+    /// when its worktree is put away.
+    pub async fn git_diff(
+        &self,
+        session_id: &str,
+        scope: DiffScope,
+        single_file: Option<String>,
+        whole_file: bool,
+    ) -> Result<Option<DiffResult>, String> {
+        let Some(place) = self.git_place(session_id).await? else {
+            return Ok(None);
+        };
+        let (folder, hint) = (place.folder, place.base_hint);
+        blocking(move || diff::compute_diff(&folder, hint.as_deref(), &scope, single_file.as_deref(), whole_file))
+            .await
+            .map(Some)
+    }
+
+    /// Reads one file from the chat's repo folder for full-file editing.
+    pub async fn diff_read_file(
+        &self,
+        session_id: &str,
+        path: String,
+        scope: DiffScope,
+    ) -> Result<RepoFile, String> {
+        let place = self.git_place(session_id).await?.ok_or("This chat has no git folder right now")?;
+        let (folder, hint) = (place.folder, place.base_hint);
+        blocking(move || diff::read_repo_file(&folder, hint.as_deref(), &path, &scope)).await
+    }
+
+    /// Writes a full file from the Changes view. Refused while the agent is busy.
+    pub async fn diff_write_file(
+        &self,
+        session_id: &str,
+        path: String,
+        text: String,
+        expected_mtime_ms: Option<u64>,
+    ) -> Result<u64, String> {
+        if self.is_busy(session_id) {
+            return Err("The agent is working; wait for it to finish before editing".into());
+        }
+        let place = self.git_place(session_id).await?.ok_or("This chat has no git folder right now")?;
+        let (folder, p) = (place.folder, path.clone());
+        let mtime = blocking(move || diff::write_repo_file(&folder, &p, &text, expected_mtime_ms)).await?;
+        self.note_user_edit(session_id, &path);
+        Ok(mtime)
+    }
+
+    /// Patches one hunk in a live file from the Changes view. Refused while the agent is busy.
+    pub async fn diff_patch_hunk(
+        &self,
+        session_id: &str,
+        path: String,
+        new_start: u32,
+        old_line_count: u32,
+        replacement_lines: Vec<String>,
+        expected_mtime_ms: Option<u64>,
+    ) -> Result<u64, String> {
+        if self.is_busy(session_id) {
+            return Err("The agent is working; wait for it to finish before editing".into());
+        }
+        let place = self.git_place(session_id).await?.ok_or("This chat has no git folder right now")?;
+        let (folder, p) = (place.folder, path.clone());
+        let mtime = blocking(move || {
+            diff::patch_repo_hunk(&folder, &p, new_start, old_line_count, &replacement_lines, expected_mtime_ms)
+        })
+        .await?;
+        self.note_user_edit(session_id, &path);
+        Ok(mtime)
+    }
+
+    fn note_user_edit(&self, session_id: &str, path: &str) {
+        let first = {
+            let mut sessions = self.0.sessions.lock().unwrap();
+            let session = sessions.entry(session_id.to_string()).or_default();
+            session.edited_paths.insert(path.to_string())
+        };
+        if first {
+            let _ = self
+                .0
+                .store
+                .add_pending_note(session_id, &format!("The user edited {path} from the app."));
+        }
     }
 }

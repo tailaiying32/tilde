@@ -114,7 +114,16 @@ export type AgentEvent =
   | { kind: "tab_key"; action: TabAction }
   | { kind: "edit_key"; action: EditAction }
   | { kind: "keep_awake"; mode: KeepAwakeMode | null; ends_at: number | null }
-  | { kind: "show_panel"; path: string | null; view: "notes" | "plan" | "browser" | "terminal" | "info" | null; tab?: string | null };
+  | {
+      kind: "turn_changes";
+      turn: number;
+      before_tree: string;
+      after_tree: string;
+      files: number;
+      added: number;
+      removed: number;
+    }
+  | { kind: "show_panel"; path: string | null; view: "notes" | "plan" | "browser" | "terminal" | "info" | "changes" | null; tab?: string | null };
 
 /** One command or agent running in the background. `kind` is the agent's own word, e.g. "local_bash". */
 export type BackgroundTask = { id: string; kind: string; description: string };
@@ -633,3 +642,83 @@ export const setAppIcon = (png: string) => invoke<void>("set_app_icon", { png })
 export const updateCheck = () => invoke<string | null>("update_check");
 /** Puts the downloaded update in place and restarts into it. */
 export const updateInstall = () => invoke<void>("update_install");
+
+// ---- Changes diff viewer ----
+
+export type DiffScope =
+  | { kind: "uncommitted" }
+  | { kind: "branch" }
+  | { kind: "turn"; before_tree: string; after_tree: string };
+
+export type DiffLine = {
+  kind: "context" | "add" | "del";
+  old_line: number | null;
+  new_line: number | null;
+  text: string;
+};
+
+export type DiffHunk = {
+  header: string;
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  lines: DiffLine[];
+};
+
+export type DiffFile = {
+  path: string;
+  old_path: string | null;
+  status: "modified" | "added" | "deleted" | "renamed";
+  binary: boolean;
+  large: boolean;
+  added: number;
+  removed: number;
+  hunks: DiffHunk[];
+  file_mtime_ms: number | null;
+};
+
+export type DiffResult = {
+  scope: "uncommitted" | "branch" | "turn";
+  base_label: string | null;
+  editable: boolean;
+  files: DiffFile[];
+  total_added: number;
+  total_removed: number;
+};
+
+export type LineMark = { line: number; kind: "add" | "mod" };
+
+export type RepoFile = {
+  path: string;
+  text: string;
+  mtime_ms: number | null;
+  changed_lines: LineMark[];
+};
+
+/** `wholeFile` (with `singleFile`): every line of the file, not just those around its changes. */
+export const gitDiff = (sessionId: string, scope: DiffScope, singleFile: string | null = null, wholeFile = false) =>
+  invoke<DiffResult | null>("git_diff", { sessionId, scope, singleFile, wholeFile });
+
+export const diffReadFile = (sessionId: string, path: string, scope: DiffScope) =>
+  invoke<RepoFile>("diff_read_file", { sessionId, path, scope });
+
+export const diffWriteFile = (sessionId: string, path: string, text: string, expectedMtimeMs: number | null = null) =>
+  invoke<number>("diff_write_file", { sessionId, path, text, expectedMtimeMs });
+
+export const diffPatchHunk = (
+  sessionId: string,
+  path: string,
+  newStart: number,
+  oldLineCount: number,
+  replacementLines: string[],
+  expectedMtimeMs: number | null = null,
+) =>
+  invoke<number>("diff_patch_hunk", {
+    sessionId,
+    path,
+    newStart,
+    oldLineCount,
+    replacementLines,
+    expectedMtimeMs,
+  });

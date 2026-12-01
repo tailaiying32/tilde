@@ -1,6 +1,18 @@
 // One chat's state: what's on screen, and how agent events change it.
 
-import { BUILD_GUIDANCE, CHAT_GUIDANCE, commentList, formatComments, GUIDANCE, withChatComments, type ChatComment, type DocComment } from "../chat/comments";
+import {
+  BUILD_GUIDANCE,
+  CHAT_GUIDANCE,
+  DIFF_GUIDANCE,
+  commentList,
+  formatComments,
+  formatDiffComments,
+  GUIDANCE,
+  withChatComments,
+  type ChatComment,
+  type DiffComment,
+  type DocComment,
+} from "../chat/comments";
 import {
   answerApproval,
   browserCloseTab,
@@ -66,7 +78,7 @@ import { ChatInfo } from "./chatInfo.svelte";
 import { terminals } from "./terminals.svelte";
 
 /** What the side panel shows. */
-export type PanelView = "docs" | "side" | "browser" | "terminal" | "info";
+export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
 
 /** The browser tool that opens a page (see browser.rs). */
 const BROWSER_OPEN = "mcp__tilde_browser__open";
@@ -137,6 +149,17 @@ export type ErrorItem = { id: number; type: "error"; text: string };
 export type NoteItem = { id: number; type: "note"; text: string };
 /** Claude opened a page in the browser; the chat's line for it, with a way to look. */
 export type PageItem = { id: number; type: "page"; url: string };
+/** Files changed during one turn, with a link to inspect that turn's diff. */
+export type TurnChangesItem = {
+  id: number;
+  type: "turn_changes";
+  turn: number;
+  beforeTree: string;
+  afterTree: string;
+  files: number;
+  added: number;
+  removed: number;
+};
 /** Claude Code isn't signed in. "done" once signed in, or once a later turn went through. */
 export type SignInItem = {
   id: number;
@@ -214,7 +237,17 @@ function imagesIn(content: unknown): ImageRef[] {
     .map((part) => ({ n: part.n, media_type: String(part.media_type) }));
 }
 
-export type Item = UserItem | TextItem | ThinkingItem | ToolItem | ApprovalItem | ErrorItem | NoteItem | SignInItem | PageItem;
+export type Item =
+  | UserItem
+  | TextItem
+  | ThinkingItem
+  | ToolItem
+  | ApprovalItem
+  | ErrorItem
+  | NoteItem
+  | SignInItem
+  | PageItem
+  | TurnChangesItem;
 
 type NewItem =
   | Omit<UserItem, "id">
@@ -224,6 +257,7 @@ type NewItem =
   | Omit<ApprovalItem, "id">
   | Omit<ErrorItem, "id">
   | Omit<PageItem, "id">
+  | Omit<TurnChangesItem, "id">
   | Omit<NoteItem, "id">
   | Omit<SignInItem, "id">;
 
@@ -1043,6 +1077,91 @@ export class Chat {
     if (left.length !== this.chatComments.length) this.chatComments = left;
   }
 
+  // ---- Changes diff viewer ----
+  /** Comparison scope shown in the Changes view. */
+  diffScope = $state<"uncommitted" | "branch" | "turn">("uncommitted");
+  /** Whether the user picked a scope explicitly in this chat (else auto-pick). */
+  diffScopePicked = false;
+  /** Selected turn number when `diffScope === "turn"`. */
+  diffTurn = $state<number | null>(null);
+  /** Layout used when the Changes panel is expanded full-screen. */
+  diffLayout = $state<"unified" | "split">("unified");
+  /** Repo-relative path currently focused/visible in Changes, kept across expand/collapse. */
+  diffActiveFile = $state<string | null>(null);
+  /** Files folded to their header in the stacked Changes view, by path. */
+  diffFolded = $state<ReadonlySet<string>>(new Set());
+  /** Incremented whenever git state changes so ChangesView refreshes. */
+  diffRevision = $state(0);
+  /** Comments on code in the Changes view; cleared once sent. */
+  diffComments = $state<DiffComment[]>([]);
+  /** Scrolls to and opens a diff comment (set by ChangesView while mounted). */
+  jumpToDiffComment: ((id: string) => void) | null = null;
+  /** Queued comment ID to jump to once ChangesView finishes mounting. */
+  pendingDiffJump = $state<string | null>(null);
+
+  /** All turns in this chat that modified files, oldest first. */
+  get turnChanges(): TurnChangesItem[] {
+    return this.items.filter((i): i is TurnChangesItem => i.type === "turn_changes");
+  }
+
+  bumpDiff(): void {
+    this.diffRevision++;
+  }
+
+  openChanges(opts?: { scope?: "uncommitted" | "branch" | "turn"; turn?: number; file?: string; commentId?: string }): void {
+    if (this.owner) return this.owner.openChanges(opts);
+    if (opts?.scope) {
+      this.diffScope = opts.scope;
+      this.diffScopePicked = true;
+    }
+    if (opts?.turn !== undefined) {
+      this.diffTurn = opts.turn;
+      this.diffScope = "turn";
+      this.diffScopePicked = true;
+    }
+    if (opts?.file) this.diffActiveFile = opts.file;
+    if (opts?.commentId) this.pendingDiffJump = opts.commentId;
+    this.panelView = "changes";
+    this.panelOpen = true;
+    if (opts?.commentId && this.jumpToDiffComment) {
+      const id = opts.commentId;
+      this.pendingDiffJump = null;
+      this.jumpToDiffComment(id);
+    }
+  }
+
+  toggleDiffFold(path: string): void {
+    const next = new Set(this.diffFolded);
+    if (!next.delete(path)) next.add(path);
+    this.diffFolded = next;
+  }
+
+  addDiffComment(comment: Omit<DiffComment, "id">): DiffComment {
+    const created: DiffComment = { ...comment, id: crypto.randomUUID() };
+    this.diffComments = [...this.diffComments, created];
+    return created;
+  }
+
+  editDiffComment(id: string, text: string): void {
+    this.diffComments = this.diffComments.map((c) => (c.id === id ? { ...c, text } : c));
+  }
+
+  removeDiffComment(id: string): void {
+    this.diffComments = this.diffComments.filter((c) => c.id !== id);
+  }
+
+  /** Sends waiting comments (and any composer draft) from full-screen Changes, then auto-collapses. */
+  async sendDiffCommentsFromWide(): Promise<void> {
+    if (this.owner) return this.owner.sendDiffCommentsFromWide();
+    if (!this.diffComments.length && !this.hasWaitingFeedback) return;
+    const typed = this.draft;
+    const messageId = await this.sendWithComments(typed);
+    if (messageId) {
+      if (this.draft === typed) this.draft = "";
+      this.panelWide = false;
+    }
+  }
+
   /**
    * Docs with something waiting to go (comments not sent yet, or a typed
    * note), in tab order. Main chats only.
@@ -1059,29 +1178,35 @@ export class Chat {
 
   /** Something waits to go with the next message from the main box: comments anywhere, or a note under a doc or the plan. */
   get hasWaitingFeedback(): boolean {
-    return !this.owner && (this.chatComments.length > 0 || this.waitingDocs.length > 0 || this.planWaiting);
+    return (
+      !this.owner &&
+      (this.chatComments.length > 0 || this.diffComments.length > 0 || this.waitingDocs.length > 0 || this.planWaiting)
+    );
   }
 
   /**
    * Sends what was typed with everything waiting: comments on the latest
-   * answer, each doc's comments and note, and the waiting plan's comments,
-   * note and edit. One message, so the user never sends twice. A message
-   * while the plan waits is already the answer to it (the core turns the
-   * plan down and points the agent here), so the plan's parts go as Keep
+   * answer, code diff comments, each doc's comments and note, and the waiting
+   * plan's comments, note and edit. One message, so the user never sends twice.
+   * A message while the plan waits is already the answer to it (the core turns
+   * the plan down and points the agent here), so the plan's parts go as Keep
    * planning would send them. Nothing waiting: a plain send. The agent is
    * also told to answer each and ask rather than guess (app notes, unseen).
    */
   async sendWithComments(typed: string): Promise<string | undefined> {
     if (!this.hasWaitingFeedback) return this.send(typed);
     const chatComments = this.chatComments;
+    const diffComments = this.diffComments;
     const docs = this.waitingDocs.map((path) => ({ path, comments: this.pendingComments(path), note: this.docNote(path) }));
     const plan = this.planWaiting ? { comments: this.pendingComments(PLAN_TAB), message: this.planFeedback() } : null;
     const parts: string[] = [];
     if (typed.trim()) parts.push(typed.trim());
     if (chatComments.length) parts.push(withChatComments("", chatComments));
+    if (diffComments.length) parts.push(formatDiffComments(diffComments));
     for (const d of docs) parts.push(this.docMessage(d.path, d.comments, d.note.trim()));
     if (plan) parts.push(`About the plan:\n\n${plan.message}`);
     if (chatComments.length) this.appNotes.push(CHAT_GUIDANCE);
+    if (diffComments.length) this.appNotes.push(DIFF_GUIDANCE);
     if (docs.length || plan) this.appNotes.push(GUIDANCE);
     // Notes cleared before the wait, so a second Send doesn't send them again.
     for (const d of docs) this.setDocNote(d.path, "");
@@ -1093,8 +1218,10 @@ export class Chat {
       if (plan && !this.planNote) this.planNote = planNote;
       return messageId;
     }
-    const sent = new Set(chatComments.map((c) => c.id));
-    this.chatComments = this.chatComments.filter((c) => !sent.has(c.id));
+    const sentChat = new Set(chatComments.map((c) => c.id));
+    this.chatComments = this.chatComments.filter((c) => !sentChat.has(c.id));
+    const sentDiff = new Set(diffComments.map((c) => c.id));
+    this.diffComments = this.diffComments.filter((c) => !sentDiff.has(c.id));
     for (const d of docs) this.markSent(d.path, d.comments, messageId);
     if (plan) {
       const gone = new Set(plan.comments.map((c) => c.id));
@@ -1863,7 +1990,24 @@ export class Chat {
         void this.refreshNotes();
         for (const doc of this.docs) if (!doc.closed || this.isChatDoc(doc.path)) void this.refreshDoc(doc.path);
         this.dropSentComments();
+        if (!this.replaying) this.diffRevision++;
         this.onTurnEnd?.();
+        break;
+
+      case "turn_changes":
+        this.push<TurnChangesItem>({
+          type: "turn_changes",
+          turn: event.turn,
+          beforeTree: event.before_tree,
+          afterTree: event.after_tree,
+          files: event.files,
+          added: event.added,
+          removed: event.removed,
+        });
+        if (!this.replaying) {
+          this.diffTurn = event.turn;
+          this.diffRevision++;
+        }
         break;
 
       case "error":
@@ -2282,6 +2426,7 @@ export class Chat {
     else if (view === "browser") this.openBrowser();
     else if (view === "terminal") this.openTerminal();
     else if (view === "info") this.openInfo();
+    else if (view === "changes") this.openChanges();
     else this.openPanel();
   }
 

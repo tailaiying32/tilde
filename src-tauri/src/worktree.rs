@@ -86,7 +86,7 @@ pub enum Merged {
     ByPr,
 }
 
-fn git_cmd(dir: &Path) -> Command {
+pub(crate) fn git_cmd(dir: &Path) -> Command {
     let mut cmd = Command::new(locate::git());
     cmd.arg("-C").arg(dir).env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
@@ -130,7 +130,7 @@ pub fn repair(repo_root: &Path) -> Result<(), String> {
 }
 
 /// Whether `rev` names an existing object; its full ID if so.
-fn resolve(dir: &Path, rev: &str) -> Option<String> {
+pub(crate) fn resolve(dir: &Path, rev: &str) -> Option<String> {
     git(dir, ["rev-parse", "--verify", "-q", rev]).ok().filter(|s| !s.is_empty())
 }
 
@@ -599,6 +599,7 @@ pub fn is_merged(wt: &Worktree, prs: &[PrInfo], chat_id: &str) -> Result<Merged,
 pub fn drop_branch(repo_root: &Path, branch: &str, chat_id: &str) {
     let _ = git(repo_root, ["branch", "-D", branch]);
     drop_saved_refs(repo_root, chat_id);
+    crate::diff::drop_turn_refs(repo_root, chat_id);
     let _ = git(repo_root, ["worktree", "prune"]);
 }
 

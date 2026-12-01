@@ -380,6 +380,16 @@ pub enum AgentEvent {
         mode: Option<crate::keep_awake::Mode>,
         ends_at: Option<u64>,
     },
+    /// What changed in the repo during one turn, comparing the working folder
+    /// before and after. Saved, so per-turn links survive restarts.
+    TurnChanges {
+        turn: u32,
+        before_tree: String,
+        after_tree: String,
+        files: u32,
+        added: u32,
+        removed: u32,
+    },
     /// The agent asked the side panel to show something: a markdown file as
     /// a tab (`path`), or a view (`view`: notes, plan, browser, terminal or
     /// info), as asked with `tilde_panel` or by opening a terminal tab with

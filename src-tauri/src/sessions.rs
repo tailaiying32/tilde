@@ -203,6 +203,13 @@ struct Session {
     /// Tool calls that run `gh pr create`, until their results arrive: what
     /// they print names the chat's new pull request.
     pr_calls: HashSet<String>,
+    /// Working-tree hash captured right before the current turn started.
+    turn_before_tree: Option<String>,
+    /// Number of `TurnChanges` events emitted so far in this chat (lazy-loaded from store).
+    turn_changes_count: Option<u32>,
+    /// Paths the user hand-edited in the Changes view since the last turn, so
+    /// each path is noted once on the next message.
+    edited_paths: HashSet<String>,
     /// The live process's `tilde-tab` route; gone with the process.
     tab: Option<crate::agent::mcp_http::TabEndpoint>,
 }
@@ -706,6 +713,7 @@ impl SessionManager {
                 text.push_str(&format!("\n\n(From the app, not the user: {reminder})"));
             }
         }
+        self.capture_turn_start(session_id).await;
         agent.send_user_message(&text, &payloads, message_id)
     }
 

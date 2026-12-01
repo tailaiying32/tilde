@@ -292,6 +292,8 @@
             {/if}
           </div>
         </div>
+      {:else if group.item.type === "turn_changes"}
+        <!-- What a turn changed is kept for the Changes view's "by prompt"; the chat itself says nothing. -->
       {:else if group.item.type === "approval"}
         <div class="row block">
           <span class="marker"></span>
