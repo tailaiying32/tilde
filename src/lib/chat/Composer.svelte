@@ -649,10 +649,21 @@
   <div class="inner">
     <!-- Comments on the latest answer, waiting to go with the next message. -->
     {#if !chat.owner && chat.chatComments.length}
+      {@const pending = [
+        ...chatInOrder(chat.chatComments).map((c) => ({
+          id: `chat:${c.id}`,
+          quote: c.quote,
+          text: c.text,
+        })),
+      ]}
       <CommentDock
-        items={chatInOrder(chat.chatComments)}
-        onjump={(id) => chat.jumpToChatComment?.(id)}
-        ondrop={(id) => chat.removeChatComment(id)}
+        items={pending}
+        onjump={(id) => {
+          if (id.startsWith("chat:")) chat.jumpToChatComment?.(id.slice(5));
+        }}
+        ondrop={(id) => {
+          if (id.startsWith("chat:")) chat.removeChatComment(id.slice(5));
+        }}
       />
     {/if}
     <div class="prompt">

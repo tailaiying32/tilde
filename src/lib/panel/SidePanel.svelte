@@ -18,6 +18,7 @@
   import TerminalView from "./TerminalView.svelte";
   import InfoView from "./InfoView.svelte";
   import AgentView from "./AgentView.svelte";
+  import ChangesView from "../diff/ChangesView.svelte";
   import Markdown from "../chat/Markdown.svelte";
   import { focusEnd } from "../chat/editing";
   import { onDestroy, tick, untrack } from "svelte";
@@ -308,6 +309,10 @@
       {:else}
         <InfoView {chat} />
       {/if}
+    </div>
+  {:else if chat.panelView === "changes"}
+    <div class="tabbed" data-tabs="changes">
+      <ChangesView {chat} />
     </div>
   {:else if side}
     <!-- Marked so the tab keys know a side chat has the keys (see tabKeys.ts).

@@ -103,3 +103,43 @@ export function withChatComments(typed: string, comments: ChatComment[]): string
   const block = `Comments on your last answer:\n\n${list}`;
   return typed.trim() ? `${typed.trim()}\n\n${block}` : block;
 }
+
+/**
+ * A comment on a code diff or full-file view in the Changes panel. Lives in
+ * memory on the chat until sent, then clears.
+ */
+export type DiffComment = {
+  id: string;
+  /** Repo-relative file path. */
+  path: string;
+  /** "new" for added/context/full-file lines, "old" for deleted lines. */
+  side: "new" | "old";
+  /** 1-based line numbers. */
+  startLine: number;
+  endLine: number;
+  quote: string;
+  text: string;
+};
+
+/** Said as an unseen app note whenever diff comments are sent. */
+export const DIFF_GUIDANCE =
+  "Each comment is about the quoted code. Make the change where a comment asks for one; answer questions in the chat. If a comment is unclear, ask instead of guessing.";
+
+/** Diff comments in file-path then line order. */
+export function diffInOrder(comments: DiffComment[]): DiffComment[] {
+  return [...comments].sort(
+    (a, b) => a.path.localeCompare(b.path) || a.startLine - b.startLine || (a.side === b.side ? 0 : a.side === "old" ? -1 : 1),
+  );
+}
+
+/** Formats diff comments as a numbered block for the agent. */
+export function formatDiffComments(comments: DiffComment[]): string {
+  const list = diffInOrder(comments)
+    .map((c, i) => {
+      const range = c.startLine === c.endLine ? `line ${c.startLine}` : `lines ${c.startLine}–${c.endLine}`;
+      const where = c.side === "old" ? `removed ${range}` : range;
+      return `${i + 1}. ${c.path} (${where}, on "${quoted(c.quote)}"): ${c.text.trim()}`;
+    })
+    .join("\n");
+  return `Comments on code changes:\n\n${list}`;
+}

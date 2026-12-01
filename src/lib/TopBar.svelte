@@ -34,6 +34,7 @@
       [
         // This chat's own things first, then the project's tools.
         { view: "info", name: "chat info" },
+        { view: "changes", name: "changes" },
         { view: "docs", name: "docs" },
         { view: "side", name: "side chat" },
         { view: "terminal", name: "terminal" },

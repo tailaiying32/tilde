@@ -1,6 +1,7 @@
 mod agent;
 mod browser;
 mod chats;
+mod diff;
 mod docs;
 mod events;
 mod github;
@@ -242,6 +243,61 @@ async fn git_action(
 ) -> Result<sessions::GitOutcome, String> {
     let sessions = state.sessions.clone();
     sessions.git_action(&session_id, action, text, body).await
+}
+
+/// The chat's diff for the Changes view (uncommitted, branch, or one turn).
+#[tauri::command]
+async fn git_diff(
+    state: State<'_, AppState>,
+    session_id: String,
+    scope: diff::DiffScope,
+    single_file: Option<String>,
+    whole_file: Option<bool>,
+) -> Result<Option<diff::DiffResult>, String> {
+    let sessions = state.sessions.clone();
+    sessions.git_diff(&session_id, scope, single_file, whole_file.unwrap_or(false)).await
+}
+
+/// Reads a live file in the chat's repo folder for full-file editing.
+#[tauri::command]
+async fn diff_read_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    scope: diff::DiffScope,
+) -> Result<diff::RepoFile, String> {
+    let sessions = state.sessions.clone();
+    sessions.diff_read_file(&session_id, path, scope).await
+}
+
+/// Writes a full file from the Changes view while the agent is idle.
+#[tauri::command]
+async fn diff_write_file(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    text: String,
+    expected_mtime_ms: Option<u64>,
+) -> Result<u64, String> {
+    let sessions = state.sessions.clone();
+    sessions.diff_write_file(&session_id, path, text, expected_mtime_ms).await
+}
+
+/// Patches one hunk in a live file from the Changes view while the agent is idle.
+#[tauri::command]
+async fn diff_patch_hunk(
+    state: State<'_, AppState>,
+    session_id: String,
+    path: String,
+    new_start: u32,
+    old_line_count: u32,
+    replacement_lines: Vec<String>,
+    expected_mtime_ms: Option<u64>,
+) -> Result<u64, String> {
+    let sessions = state.sessions.clone();
+    sessions
+        .diff_patch_hunk(&session_id, path, new_start, old_line_count, replacement_lines, expected_mtime_ms)
+        .await
 }
 
 /// The answer to an agent's request to start chats: "start" or "no".
@@ -1564,6 +1620,10 @@ pub fn run() {
             remove_browser_site,
             git_state,
             git_action,
+            git_diff,
+            diff_read_file,
+            diff_write_file,
+            diff_patch_hunk,
             choose_new_chats,
             rename_session,
             check_prs,

@@ -6,6 +6,7 @@
   import FindBar from "./FindBar.svelte";
   import Preferences from "./Preferences.svelte";
   import { refreshSkills } from "./commands.svelte";
+  import { diffView } from "./diff/viewPrefs.svelte";
   import { iconUrl } from "./appIcon";
   import { closeFind, domSearcher } from "./find";
   import {
@@ -464,6 +465,21 @@
           </button>
         {/each}
       </div>
+    </section>
+
+    <section>
+      <div class="label">Changes view</div>
+      {#each [{ wide: false, name: "Beside the chat" }, { wide: true, name: "Full screen" }] as size (size.wide)}
+        {@const picked = size.wide ? diffView.wide : diffView.narrow}
+        <div class="sub">{size.name}</div>
+        <div class="choices">
+          {#each ["stacked", "single"] as const as view (view)}
+            <button class:on={view === picked} onclick={() => diffView.set(size.wide, view)}>
+              <span class="mark">{view === picked ? "(•)" : "( )"}</span>{view === "stacked" ? "all files stacked" : "one file at a time"}
+            </button>
+          {/each}
+        </div>
+      {/each}
     </section>
 
     {#if project}

@@ -506,6 +506,7 @@ impl SessionManager {
         let id = session_id.to_string();
         tokio::spawn(async move {
             manager.follow_branch(&id).await;
+            manager.finish_turn_diff(&id).await;
             manager.pr_due(&id, Duration::ZERO); // Marks it looked up.
             manager.refresh_prs(&id).await;
         });
@@ -851,6 +852,15 @@ impl SessionManager {
             blocking(move || {
                 let _ = worktree::remove_folder(&wt);
                 worktree::drop_branch(&wt.repo_root, &wt.branch, &chat);
+            })
+            .await;
+        } else {
+            let folder = PathBuf::from(&row.project_path);
+            let chat = row.id.clone();
+            blocking(move || {
+                if let Some((repo_root, _)) = worktree::repo_of(&folder) {
+                    crate::diff::drop_turn_refs(&repo_root, &chat);
+                }
             })
             .await;
         }

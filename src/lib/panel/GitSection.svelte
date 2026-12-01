@@ -133,6 +133,7 @@
         if (what === "commit") message = "";
         if (what === "open_pr") title = body = "";
         picked = null;
+        chat.bumpDiff();
       } else {
         await refresh();
       }
@@ -203,7 +204,12 @@
     {#if git.changed || git.ahead || (git.behind && git.base) || pr}
       <div>
         {#if git.changed}
-          <div class="line"><span class="mark changed">●</span><span>{plural(git.changed, "changed file")}</span></div>
+          <div class="line">
+            <span class="mark changed">●</span>
+            <button class="diff-link" onclick={() => chat.openChanges({ scope: "uncommitted" })}>
+              {plural(git.changed, "changed file")}
+            </button>
+          </div>
         {/if}
         {#if git.ahead}
           <div class="line"><span class="mark">↑</span><span>{plural(git.ahead, "commit")} not pushed</span></div>
@@ -450,6 +456,13 @@
   }
   .menu button:disabled {
     opacity: 0.4;
+  }
+  .diff-link {
+    text-align: left;
+    color: inherit;
+  }
+  .diff-link:hover {
+    color: var(--bright);
   }
   .card {
     margin-top: calc(var(--gap) * 0.4);

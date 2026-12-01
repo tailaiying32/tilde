@@ -61,7 +61,7 @@ fn exists(dir: &Path, rev: &str) -> bool {
 
 /// The branch work merges into: `hint` (the branch the chat started from)
 /// when it exists, else the remote's default, else main or master.
-fn base_of(dir: &Path, hint: Option<&str>) -> Option<String> {
+pub(crate) fn base_of(dir: &Path, hint: Option<&str>) -> Option<String> {
     if let Some(h) = hint.filter(|h| exists(dir, &format!("refs/heads/{h}")) || exists(dir, &format!("refs/remotes/origin/{h}"))) {
         return Some(h.to_string());
     }

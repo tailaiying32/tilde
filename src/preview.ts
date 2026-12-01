@@ -130,6 +130,122 @@ function previewGitOf(sessionId: string) {
   return { ...previewGit };
 }
 
+let previewMtime = Date.now();
+const previewFiles = new Map<string, string>([
+  [
+    "src/lib/diff/timer.ts",
+    `export const IDLE_SECONDS = 300;\n\nexport function scheduleClose(id: string, ms = IDLE_SECONDS * 1000): number {\n  if (ms <= 0) return 0;\n  return window.setTimeout(() => closeSession(id), ms);\n}\n\nexport function cancelClose(handle: number): void {\n  clearTimeout(handle);\n}\n`,
+  ],
+  [
+    "src-tauri/src/diff.rs",
+    `pub fn snapshot_tree(dir: &Path) -> Result<String, String> {\n    let top = repo_top(dir)?;\n    let tree = write_temp_index(&top)?;\n    Ok(tree)\n}\n`,
+  ],
+]);
+
+/** The sample diff, with its first file moved 20 lines down and, asked for
+    whole, the unchanged lines above and below it filled in. */
+function previewDiffOf(scope: { kind: string }, whole = false) {
+  const diff = previewDiffAt(scope);
+  const file = diff.files[0];
+  const hunk = file.hunks[0];
+  const SHIFT = 20;
+  const lines = hunk.lines.map((l) => ({
+    ...l,
+    old_line: l.old_line === null ? null : l.old_line + SHIFT,
+    new_line: l.new_line === null ? null : l.new_line + SHIFT,
+  }));
+  const plain = (n: number, from: number) =>
+    Array.from({ length: n }, (_, i) => ({
+      kind: "context",
+      old_line: from + i,
+      new_line: from + i + (from > SHIFT ? 2 : 0),
+      text: `// unchanged line ${from + i}`,
+    }));
+  const all = whole ? [...plain(SHIFT, 1), ...lines, ...plain(6, SHIFT + 8)] : lines;
+  file.hunks[0] = {
+    ...hunk,
+    header: `@@ -${whole ? 1 : SHIFT + 1},${whole ? 33 : 7} +${whole ? 1 : SHIFT + 1},${whole ? 35 : 9} @@ export const IDLE_SECONDS`,
+    old_start: whole ? 1 : SHIFT + 1,
+    old_count: whole ? 33 : 7,
+    new_start: whole ? 1 : SHIFT + 1,
+    new_count: whole ? 35 : 9,
+    lines: all as typeof hunk.lines,
+  };
+  return diff;
+}
+
+function previewDiffAt(scope: { kind: string }) {
+  const kind = scope?.kind ?? "uncommitted";
+  return {
+    scope: kind,
+    base_label: kind === "branch" ? "main" : null,
+    // An earlier turn's changes can only be read.
+    editable: kind !== "turn",
+    total_added: 9,
+    total_removed: 3,
+    files: [
+      {
+        path: "src/lib/diff/timer.ts",
+        old_path: null,
+        status: "modified",
+        binary: false,
+        large: false,
+        added: 4,
+        removed: 2,
+        file_mtime_ms: previewMtime,
+        hunks: [
+          {
+            header: "@@ -1,7 +1,9 @@ export const IDLE_SECONDS",
+            old_start: 1,
+            old_count: 7,
+            new_start: 1,
+            new_count: 9,
+            lines: [
+              { kind: "context", old_line: 1, new_line: 1, text: "export const IDLE_SECONDS = 300;" },
+              { kind: "context", old_line: 2, new_line: 2, text: "" },
+              { kind: "del", old_line: 3, new_line: null, text: "export function scheduleClose(id: string): number {" },
+              { kind: "del", old_line: 4, new_line: null, text: "  return window.setTimeout(() => closeSession(id), 300_000);" },
+              { kind: "add", old_line: null, new_line: 3, text: "export function scheduleClose(id: string, ms = IDLE_SECONDS * 1000): number {" },
+              { kind: "add", old_line: null, new_line: 4, text: "  if (ms <= 0) return 0;" },
+              { kind: "add", old_line: null, new_line: 5, text: "  return window.setTimeout(() => closeSession(id), ms);" },
+              { kind: "context", old_line: 5, new_line: 6, text: "}" },
+              { kind: "context", old_line: 6, new_line: 7, text: "" },
+              { kind: "add", old_line: null, new_line: 8, text: "export function cancelClose(handle: number): void {" },
+              { kind: "context", old_line: 7, new_line: 9, text: "  clearTimeout(handle);" },
+            ],
+          },
+        ],
+      },
+      {
+        path: "src-tauri/src/diff.rs",
+        old_path: null,
+        status: "added",
+        binary: false,
+        large: false,
+        added: 5,
+        removed: 0,
+        file_mtime_ms: previewMtime,
+        hunks: [
+          {
+            header: "@@ -0,0 +1,5 @@",
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: 5,
+            lines: [
+              { kind: "add", old_line: null, new_line: 1, text: "pub fn snapshot_tree(dir: &Path) -> Result<String, String> {" },
+              { kind: "add", old_line: null, new_line: 2, text: "    let top = repo_top(dir)?;" },
+              { kind: "add", old_line: null, new_line: 3, text: "    let tree = write_temp_index(&top)?;" },
+              { kind: "add", old_line: null, new_line: 4, text: "    Ok(tree)" },
+              { kind: "add", old_line: null, new_line: 5, text: "}" },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+}
+
 let projects: ProjectRow[] = [
   {
     id: "p1",
@@ -501,6 +617,15 @@ const savedChat: AgentEvent[] = [
   result("t4", "running 29 tests\ntest result: ok. 29 passed; 0 failed"),
   text("m2", "All 29 tests pass."),
   ended,
+  {
+    kind: "turn_changes",
+    turn: 1,
+    before_tree: "aaaa1111",
+    after_tree: "bbbb2222",
+    files: 2,
+    added: 9,
+    removed: 3,
+  },
 ];
 
 // A chat in plan mode: it wrote two documents, then presented a plan that is
@@ -777,6 +902,31 @@ const commands: Record<string, (args: Args) => unknown> = {
       return { kind: "clash", files: previewGit.clashes };
     } else if (args.action === "abort_merge") Object.assign(previewGit, { merging: false, clashes: [] });
     return { kind: "done", state: previewGitOf(args.sessionId) };
+  },
+  git_diff: (args) => previewDiffOf(args.scope, !!args.wholeFile),
+  diff_read_file: (args) => ({
+    path: String(args.path),
+    text: previewFiles.get(String(args.path)) ?? "// sample file\nexport const ready = true;\n",
+    mtime_ms: previewMtime,
+    changed_lines: [
+      { line: 3, kind: "mod" },
+      { line: 4, kind: "add" },
+      { line: 5, kind: "add" },
+    ],
+  }),
+  diff_write_file: (args) => {
+    previewFiles.set(String(args.path), String(args.text));
+    return ++previewMtime;
+  },
+  diff_patch_hunk: (args) => {
+    const path = String(args.path);
+    const cur = (previewFiles.get(path) ?? "").split("\n");
+    const start = Math.max(0, Number(args.newStart) - 1);
+    const count = Number(args.oldLineCount);
+    const rep = (args.replacementLines as string[]) ?? [];
+    cur.splice(start, count, ...rep);
+    previewFiles.set(path, cur.join("\n"));
+    return ++previewMtime;
   },
   load_session: (args) => ({
     session: [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === args.sessionId),

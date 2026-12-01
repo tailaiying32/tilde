@@ -331,8 +331,7 @@ export const commentLook: Record<string, Record<string, string>> = {
  * each rule under `scope`. The docs editor takes the same rules as its theme
  * (`EditorView.theme(commentLook)`), so both look the same.
  */
-export function mountLook(scope: string): void {
-  const id = "comment-look";
+export function mountLook(scope: string, id = "comment-look"): void {
   if (document.getElementById(id)) return;
   const kebab = (prop: string) => prop.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
   const css = Object.entries(commentLook)
