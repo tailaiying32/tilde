@@ -23,7 +23,7 @@ Most desktop wrappers are heavy Electron shells that trap chat history, plans, a
 - **Message queueing and automatic idle pause:** Send follow-ups while an agent is still working (`queued`), and step away without wasting RAM. Idle sessions shut down their background process automatically and resume transparently on your next message.
 
 ### Context, docs, & memory
-- **Live markdown side panel:** Plans and markdown docs open beside the chat in an editor that stays synced with your agent. Clicking markdown file links in chat or docs opens them directly as panel tabs.
+- **Live markdown side panel:** Plans and markdown docs open beside the chat in an editor that stays synced with your agent. Embedded images render inline in docs, plans, and notes, and clicking markdown file links opens them directly as panel tabs.
 - **Chat-scoped and project-scoped docs:** Each chat keeps its own notes and draft docs, and any doc can be promoted to shared project scope so every chat and worktree in the project sees it.
 - **Cross-agent session recall:** Type `@` in the composer to attach any earlier chat in the project, or just ask. Every agent can search and read any prior sessions in the project.
 - **Shared memory, preferences, and skills:** Project memory, global standing preferences, and imported skills follow your project automatically even if you move or rename its folder.
@@ -36,12 +36,13 @@ Most desktop wrappers are heavy Electron shells that trap chat history, plans, a
 ### Git worktrees & PRs
 - **Isolated worktrees on demand:** When a task warrants its own branch, agents prompt via an in-app approval card to spin up a worktree instead of editing your main checkout.
 - **Instant setup without disk bloat:** New and restored worktrees clone git-ignored build folders, packages, and local secrets from the main repo using copy-on-write, so builds stay fast without duplicating gigabytes on disk.
+- **In-app git actions:** Commit, push, open a PR, merge, and pull main directly from Chat Info with a next-step button and action menu. Tilde runs git and `gh` itself while you write the commit messages and PR details.
 - **Live PR tracking:** Branch status glyphs in the sidebar and PR badges in the footer track open, draft, merged, and closed GitHub pull requests, even on tasks split across multiple PRs.
 - **Automatic cleanup and 30-day trash:** Idle worktrees stow uncommitted changes into a hidden git ref after 14 days and restore cleanly on the next message. Merged PRs remove the worktree and branch automatically, keeping your disk clean and Tilde's footprint small.
 
-### Embedded terminal & localhost browser
+### Embedded terminal & side-panel browser
 - **Project-scoped terminal:** Real login shell tabs shared across the project, with options to open tabs in the main checkout or the active chat's worktree. Agents can open new tabs (e.g., for dev servers) and read terminal output directly.
-- **Localhost side-panel browser:** Preview local web apps right beside the chat with viewport resizing, an "open in default browser" button, and built-in agent inspection tools (navigate, read DOM, click, type, check console logs, run JS, and capture screenshots).
+- **Side-panel browser:** Preview localhost apps or browse any website right beside the chat, with viewport resizing, an "open in default browser" button, sign-in popups, and built-in agent inspection tools (navigate, read DOM, click, type, check console logs, run JS, and capture screenshots). Agent browser access works on localhost and a per-project allow list, prompting with an approval card for other sites.
 
 ### Long runs & multitasking
 - **Chat info view:** Dedicated side-panel view tracking context window usage, active task lists, background commands, and subagents.
@@ -72,7 +73,7 @@ Tilde spawns the real CLI binaries already authenticated on your machine—no pr
 Idle agent subprocesses are shut down automatically after inactivity so background chats hold zero agent process memory; the next user message resumes the session transparently by session ID.
 
 ### Built-in MCP bridge (`mcp_http.rs`)
-Workspace capabilities—earlier chat search/read, localhost browser control, terminal tab reads, side panel navigation, worktree prompts, multi-chat splitting, and keep-awake—are exposed over local MCP servers. Every supported agent receives the same tool surface natively without modifying the underlying agent.
+Workspace capabilities—earlier chat search/read, side-panel browser control, terminal tab reads, side panel navigation, worktree prompts, multi-chat splitting, and keep-awake—are exposed over local MCP servers. Every supported agent receives the same tool surface natively without modifying the underlying agent.
 
 ### Local storage (`~/.tilde/`)
 Everything Tilde keeps for you lives on disk as plain files (tracked per project, resilient to moving or renaming project directories):
