@@ -24,7 +24,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use super::rpc::{Out, Rpc, RpcError};
-use super::{AppTools, EventSink, ImagePayload, RunningAgent, SpawnOptions, mcp_http};
+use super::{AppTools, EventSink, ImagePayload, RunningAgent, SpawnOptions, job, mcp_http};
 use crate::events::{AgentEvent, ApprovalKind, Block, Decision, SessionState};
 
 /// How many stderr lines to keep for an error message when the process dies.
@@ -550,10 +550,8 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
 
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start {label}: {e}"))?;
+    let (mut child, job) = job::spawn_async(&mut cmd).map_err(|e| format!("Could not start {label}: {e}"))?;
     let mut stdin = child.stdin.take().ok_or_else(|| format!("{label} has no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| format!("{label} has no stdout"))?;
     let stderr = child.stderr.take().ok_or_else(|| format!("{label} has no stderr"))?;
@@ -644,6 +642,9 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
                     },
                     _ = &mut stop_rx, if kill_at.is_none() => {
                         kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                        // Windows: with everything it started.
+                        #[cfg(windows)]
+                        job.kill();
                         terminate(&mut child);
                         continue;
                     },
@@ -661,6 +662,10 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
                 receive(&shared, &value);
             }
             let clean_exit = matches!(child.wait().await, Ok(status) if status.success());
+            // It ended by itself: what it left running is not ended with it.
+            if kill_at.is_none() {
+                job.keep();
+            }
             shared.rpc.fail_all();
             drop(endpoint);
             let cancelled: Vec<String> = shared.state.lock().unwrap().waiting.drain().map(|(id, _)| id).collect();

@@ -54,6 +54,14 @@ fn outside_label(site: &str) -> String {
 /// and later; older ones use the default store).
 #[cfg(target_os = "macos")]
 const DATA_STORE: [u8; 16] = *b"tilde-browser-01";
+/// The same store on Windows: a folder of this name inside the one the app's
+/// own web view keeps its data in (see `store_folder`).
+#[cfg(windows)]
+const DATA_FOLDER: &str = "browser";
+/// Names a folder WebView2 uses in place of any folder it is handed. Set at
+/// start for the app's own web view (see `run`), or by hand for a test copy.
+#[cfg(windows)]
+const FOLDER_VAR: &str = "WEBVIEW2_USER_DATA_FOLDER";
 
 /// How long an action may take before it is given up.
 const ACTION_WAIT: Duration = Duration::from_secs(15);
@@ -413,6 +421,10 @@ struct Inner {
     clicked: Mutex<usize>,
     /// What last held the window's keys rightfully: where they go back to.
     keys_home: Mutex<usize>,
+    /// The folder every page keeps its logins and site data in. None when
+    /// it couldn't be worked out: pages then share the app's own.
+    #[cfg(windows)]
+    store: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone)]
@@ -420,7 +432,12 @@ pub struct Browsers(Arc<Inner>);
 
 impl Browsers {
     pub fn new(app: AppHandle, out: Out) -> Self {
+        // The window's own web view is made by now, in the folder found here.
+        #[cfg(windows)]
+        let store = store_folder(std::env::var_os(FOLDER_VAR), app.path().app_local_data_dir().ok());
         let browsers = Self(Arc::new(Inner {
+            #[cfg(windows)]
+            store,
             app,
             out,
             tabs: Mutex::default(),
@@ -1126,6 +1143,15 @@ impl Browsers {
             });
         #[cfg(target_os = "macos")]
         let builder = builder.data_store_identifier(DATA_STORE);
+        // A sign-in popup is made in its opener's WebView2 environment, so it
+        // keeps its data here too.
+        #[cfg(windows)]
+        let own_store = self.0.store.is_some();
+        #[cfg(windows)]
+        let builder = match &self.0.store {
+            Some(folder) => builder.data_directory(folder.clone()),
+            None => builder,
+        };
 
         // Parked until the window says where the panel is.
         let size = window
@@ -1137,6 +1163,8 @@ impl Browsers {
             .unwrap_or(LogicalSize::new(640.0, 800.0));
         // `add_child` waits on the main thread; keep it off the async workers.
         let webview = tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(windows)]
+            let _handed = own_store.then(HandedFolder::take);
             window.add_child(builder, LogicalPosition::new(PARK_X, 0.0), size)
         })
         .await
@@ -1528,6 +1556,47 @@ async fn eval(webview: &Webview, script: String) -> Result<Value, String> {
         .map_err(|_| "The page didn't answer.".to_string())?
         .map_err(|_| "The page didn't answer.".to_string())?;
     Ok(decode(&raw))
+}
+
+/// Where the browser keeps its data on Windows: `DATA_FOLDER` inside the
+/// folder the app's own web view uses. That is the one `FOLDER_VAR` names
+/// (`named`) when it is set, else the app's local data folder.
+#[cfg(windows)]
+fn store_folder(named: Option<std::ffi::OsString>, local_data: Option<std::path::PathBuf>) -> Option<std::path::PathBuf> {
+    let base = named.filter(|n| !n.is_empty()).map(std::path::PathBuf::from).or(local_data)?;
+    Some(base.join(DATA_FOLDER))
+}
+
+/// While held, WebView2 keeps a new web view's data in the folder it is
+/// handed: `FOLDER_VAR` is out of the environment. Put back on drop, for
+/// whatever the app starts later. One at a time, so none puts it back while
+/// another is making its web view.
+#[cfg(windows)]
+struct HandedFolder {
+    named: Option<std::ffi::OsString>,
+    _one: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(windows)]
+impl HandedFolder {
+    fn take() -> Self {
+        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+        let named = std::env::var_os(FOLDER_VAR);
+        // SAFETY: Windows keeps its environment behind a lock of its own.
+        unsafe { std::env::remove_var(FOLDER_VAR) };
+        Self { named, _one: one }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HandedFolder {
+    fn drop(&mut self) {
+        if let Some(named) = self.named.take() {
+            // SAFETY: as in `take`.
+            unsafe { std::env::set_var(FOLDER_VAR, named) };
+        }
+    }
 }
 
 /// A PNG of what the web view shows, drawn at the page's layout size (the
@@ -2176,6 +2245,34 @@ mod tests {
             assert!(tool["name"].is_string());
             assert_eq!(tool["inputSchema"]["type"], "object");
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_store_sits_inside_the_apps_own_web_view_folder() {
+        use std::path::PathBuf;
+        let local = Some(PathBuf::from(r"C:\local\com.tailaiying.tilde"));
+        // The folder the app's own web view was told to use wins.
+        let named = Some(r"C:\local\com.harness.app".into());
+        assert_eq!(store_folder(named, local.clone()), Some(PathBuf::from(r"C:\local\com.harness.app\browser")));
+        assert_eq!(store_folder(None, local.clone()), Some(PathBuf::from(r"C:\local\com.tailaiying.tilde\browser")));
+        assert_eq!(store_folder(Some("".into()), local), Some(PathBuf::from(r"C:\local\com.tailaiying.tilde\browser")));
+        assert_eq!(store_folder(None, None), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_named_folder_is_out_only_while_a_web_view_is_made() {
+        // SAFETY: Windows keeps its environment behind a lock of its own.
+        unsafe { std::env::set_var(FOLDER_VAR, r"C:\scratch") };
+        let handed = HandedFolder::take();
+        assert_eq!(std::env::var_os(FOLDER_VAR), None);
+        drop(handed);
+        assert_eq!(std::env::var_os(FOLDER_VAR), Some(r"C:\scratch".into()));
+        unsafe { std::env::remove_var(FOLDER_VAR) };
+        // Never set: left unset.
+        drop(HandedFolder::take());
+        assert_eq!(std::env::var_os(FOLDER_VAR), None);
     }
 
     #[test]

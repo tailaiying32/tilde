@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::claude_code::clean_title;
+use super::job;
 use crate::events::CommandInfo;
 
 /// Whether an ACP error means the CLI isn't signed in yet.
@@ -219,6 +220,7 @@ pub struct SyncRpc {
     next: u64,
     /// Notifications that came while waiting for a reply, oldest first.
     notices: Vec<Value>,
+    _job: job::Job,
 }
 
 impl SyncRpc {
@@ -230,12 +232,7 @@ impl SyncRpc {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start {label}: {e}"))?;
+        let (mut child, _job) = job::spawn(&mut cmd).map_err(|e| format!("Could not start {label}: {e}"))?;
         let stdin = child.stdin.take().ok_or(format!("{label} has no stdin"))?;
         let stdout = child.stdout.take().ok_or(format!("{label} has no stdout"))?;
         let (tx, lines) = mpsc::channel();
@@ -246,7 +243,7 @@ impl SyncRpc {
                 }
             }
         });
-        Ok(Self { label, child, stdin, lines, next: 1, notices: Vec::new() })
+        Ok(Self { label, child, stdin, lines, next: 1, notices: Vec::new(), _job })
     }
 
     /// `initialize`, then `session/new` in `cwd`; returns the new session.
