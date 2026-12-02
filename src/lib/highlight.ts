@@ -107,13 +107,37 @@ export function highlightCode(source: string, lang: string | null): string {
   }
 }
 
+const MAX_HLJS_LINE_CHARS = 2_000;
+const MAX_HLJS_TOTAL_CHARS = 80_000;
+
 /**
  * Highlights `lines` together so multi-line strings and comments colour across
  * line breaks, then splits the HTML cleanly into one string per input line.
+ * Massive diffs or minified lines fall back to escaped plain text so highlighting
+ * never stalls the UI thread.
  */
 export function highlightLines(lines: string[], lang: string | null): string[] {
   if (!lines.length) return [];
   if (!lang || !hljs.getLanguage(lang)) return lines.map(escapeHtml);
+
+  let total = 0;
+  let hasLong = false;
+  for (const line of lines) {
+    total += line.length;
+    if (line.length > MAX_HLJS_LINE_CHARS) {
+      hasLong = true;
+      break;
+    }
+  }
+  if (hasLong || total > MAX_HLJS_TOTAL_CHARS) {
+    let budget = MAX_HLJS_TOTAL_CHARS;
+    return lines.map((line) => {
+      if (line.length > MAX_HLJS_LINE_CHARS || budget <= 0) return escapeHtml(line);
+      budget -= line.length;
+      return highlightCode(line, lang);
+    });
+  }
+
   const html = highlightCode(lines.join("\n"), lang);
   const rawLines = html.split("\n");
   const openTags: string[] = [];

@@ -176,7 +176,9 @@ export async function subscribe(onEvent: (e: Envelope) => void): Promise<void> {
   await invoke("subscribe", { onEvent: channel });
 }
 
-export const checkSetup = () => invoke<SetupInfo>("check_setup");
+export const checkSetup = (existingUser = false) => invoke<SetupInfo>("check_setup", { existingUser });
+export const connectProvider = (agent: AgentId) => invoke<SetupInfo>("connect_provider", { agent });
+export const disconnectProvider = (agent: AgentId) => invoke<SetupInfo>("disconnect_provider", { agent });
 
 /** A saved chat. Mirrors `SessionRow` in src-tauri/src/store.rs. */
 export type SessionRow = {
@@ -240,6 +242,7 @@ export type GitState = {
   upstream: boolean;
   ahead: number;
   behind: number;
+  behind_upstream: number;
   merging: boolean;
   clashes: string[];
   /** Commits not yet on the base branch. */
@@ -250,7 +253,7 @@ export type GitState = {
   /** `gh` can open and merge pull requests here. */
   github: boolean;
 };
-export type GitAction = "commit" | "push" | "open_pr" | "merge" | "abort_merge" | "pull_main";
+export type GitAction = "commit" | "sync" | "push" | "open_pr" | "merge" | "abort_merge" | "pull_main";
 export type GitOutcome = { kind: "done"; state: GitState | null } | { kind: "clash"; files: string[] };
 
 /** The chat's git state; null when it has none (no repo, or its worktree is put away). */
@@ -550,14 +553,32 @@ export const removeBrowserSite = (project: string, site: string) =>
   invoke<string[]>("remove_browser_site", { project, site });
 
 /** One tab of a chat's browser. `url` is "" for a new tab with no page yet. */
-export type BrowserTab = { id: string; url: string; title: string; loading: boolean };
+export type BrowserTab = {
+  id: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  width?: number | null;
+  height?: number | null;
+  mobile?: boolean;
+};
 /** Where the panel's body is, in CSS pixels from the window's top left. */
 export type BrowserRect = { x: number; y: number; width: number; height: number };
+export type BrowserSnapshot = { png_b64: string; x: number; y: number; width: number; height: number };
 
 /** Opens an address the user typed: in `tab`, else the tab on show, else a new tab. */
 export const browserNavigate = (chatId: string, tab: string | null, url: string) =>
   invoke<void>("browser_navigate", { chatId, tab, url });
 export const browserReload = (chatId: string, tab: string) => invoke<void>("browser_reload", { chatId, tab });
+/** Sets a tab's layout size (`width = null` fits the panel) and/or mobile emulation. */
+export const browserResize = (
+  chatId: string,
+  tab: string | null,
+  width: number | null,
+  height: number | null,
+  mobile: boolean | null = null,
+) => invoke<void>("browser_resize", { chatId, tab, width, height, mobile });
+export const browserSnapshot = (chatId: string) => invoke<BrowserSnapshot | null>("browser_snapshot", { chatId });
 /** A new empty tab, shown. Returns its id. */
 export const browserNewTab = (chatId: string) => invoke<string>("browser_new_tab", { chatId });
 export const browserPick = (chatId: string, tab: string) => invoke<void>("browser_pick", { chatId, tab });
@@ -642,8 +663,8 @@ export const closeWindow = () => invoke<void>("close_window");
 export const titleBar = (bg: string, fg: string, dark: boolean) => invoke<void>("title_bar", { bg, fg, dark });
 /** Whether the app was built for working on it (`npm run tauri dev`). */
 export const devBuild = () => invoke<boolean>("dev_build");
-/** Shows a picture (a PNG, base64) as the Dock icon while the app runs. Mac only; nothing elsewhere. */
-export const setAppIcon = (png: string) => invoke<void>("set_app_icon", { png });
+/** Shows a picture (a PNG, base64) as the Dock icon while the app runs (and saves it for when closed). Mac only. */
+export const setAppIcon = (png: string, isDefault = false) => invoke<void>("set_app_icon", { png, isDefault });
 /** Looks for a newer version and downloads it; its version once ready, or null. */
 export const updateCheck = () => invoke<string | null>("update_check");
 /** Puts the downloaded update in place and restarts into it. */
@@ -678,6 +699,7 @@ export type DiffFile = {
   status: "modified" | "added" | "deleted" | "renamed";
   binary: boolean;
   large: boolean;
+  deferred?: boolean;
   added: number;
   removed: number;
   hunks: DiffHunk[];

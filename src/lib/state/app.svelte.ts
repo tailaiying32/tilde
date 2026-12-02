@@ -71,7 +71,7 @@ export class AppState {
   defaultModel = "default";
   defaultAgent: AgentId = "claude-code";
   /** The agents installed here; empty until checked. */
-  agents: AgentId[] = [];
+  agents = $state<AgentId[]>([]);
 
   /** A new chat's agent, model and mode: the last ones picked (the model in its project). */
   startChat(chat: Chat): void {
@@ -152,8 +152,12 @@ export class AppState {
       this.keepAwake = event.mode && event.ends_at ? { mode: event.mode, ends_at: event.ends_at } : null;
       return;
     }
-    // A chat started in a moved project's new folder brought the project along.
-    if (event.kind === "project_moved") this.projectMoved(event.from, event.to);
+    // A chat started in a moved project's new folder (or a bookmark check) brought the project along.
+    if (event.kind === "project_moved") {
+      this.projectMoved(event.from, event.to);
+      void this.refresh();
+      if (!id) return;
+    }
     // A side chat's events belong to it alone: no sidebar mark, no usage reading.
     const side = id.indexOf("#side-");
     if (side > 0) {

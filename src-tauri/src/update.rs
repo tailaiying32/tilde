@@ -10,6 +10,9 @@
 //! On Windows the installer takes over: the updater starts it and ends the app
 //! at once, without a normal quit, so chats are finished up first.
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+
 use tauri::{AppHandle, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
@@ -69,6 +72,70 @@ pub async fn update_install(app: AppHandle, updates: State<'_, Updates>) -> Resu
         *staged = Some((update, bytes));
         return Err(e.to_string());
     }
-    app.request_restart();
+    restart_app(&app);
     Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn app_bundle_of(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|p| p.extension() == Some(OsStr::new("app")))
+        .map(Path::to_path_buf)
+}
+
+/// Restarts a macOS `.app` bundle only after the current process finishes
+/// exiting, so LaunchServices reuses the existing Dock tile instead of
+/// opening a second one (`app.request_restart()` invokes `open -n` before exit).
+#[cfg(target_os = "macos")]
+fn restart_app(app: &AppHandle) {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let Some(bundle) = std::env::current_exe().ok().and_then(|p| app_bundle_of(&p)) else {
+        app.request_restart();
+        return;
+    };
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done; sleep 0.1; exec /usr/bin/open "$app""#,
+        "tilde-restart",
+        &std::process::id().to_string(),
+    ])
+    .arg(&bundle)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    // Detach into its own session so the waiter survives this process exiting.
+    // SAFETY: `setsid` is async-signal-safe and runs in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    if cmd.spawn().is_ok() {
+        app.exit(0);
+    } else {
+        app.request_restart();
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn restart_app(app: &AppHandle) {
+    app.request_restart();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_app_bundle_ancestor_from_executable_path() {
+        assert_eq!(
+            app_bundle_of(Path::new("/Applications/Tilde.app/Contents/MacOS/tilde")),
+            Some(PathBuf::from("/Applications/Tilde.app"))
+        );
+        assert_eq!(app_bundle_of(Path::new("/usr/local/bin/tilde")), None);
+    }
 }

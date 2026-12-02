@@ -122,3 +122,27 @@ export function sectionsOf(file: DiffFile, whole: DiffFile | null, open: Readonl
   });
   return { sections, tailGap: hunks.length, tailHidden: Math.max(0, all.length - last.to) };
 }
+
+/**
+ * Each change in a file, in order: a run of removed lines and the added lines
+ * after it (or added lines alone). Named the way DiffHunkView tags its rows,
+ * so the view can find and scroll to one.
+ */
+export function changeIds(file: DiffFile): string[] {
+  const ids: string[] = [];
+  for (const h of file.hunks) {
+    const lines = h.lines;
+    let i = 0;
+    while (i < lines.length) {
+      const first = lines[i];
+      if (first.kind === "context") {
+        i++;
+        continue;
+      }
+      ids.push(`${file.path}:${first.kind === "del" ? `o${first.old_line ?? 0}` : `n${first.new_line ?? 0}`}`);
+      while (i < lines.length && lines[i].kind === "del") i++;
+      while (i < lines.length && lines[i].kind === "add") i++;
+    }
+  }
+  return ids;
+}

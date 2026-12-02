@@ -4,11 +4,12 @@
   // other files the header is a plain row that scrolls away; as the only file
   // on show (`single`) it stays at the top of the pane.
   import type { Snippet } from "svelte";
-  import { diffPatchHunk, diffReadFile, diffWriteFile, type DiffFile, type DiffScope, type RepoFile } from "../ipc";
+  import { diffReadFile, diffWriteFile, type DiffFile, type DiffScope, type RepoFile } from "../ipc";
   import type { DiffComment } from "../chat/comments";
   import type { Chat } from "../state/chat.svelte";
   import CodeEditor from "./CodeEditor.svelte";
   import DiffHunkView from "./DiffHunkView.svelte";
+  import type { Searcher } from "../find";
   import { sectionsOf } from "./gaps";
 
   let {
@@ -21,10 +22,12 @@
     single = false,
     whole = null,
     openGaps,
+    activeChange = null,
     controls,
     titled = false,
     onopengap,
     onclosegap,
+    onneedwhole,
     onexpandlarge,
     ondirty,
     onchanged,
@@ -39,8 +42,12 @@
     /** The file's diff with every line in it, once a gap between changes was opened. */
     whole?: DiffFile | null;
     openGaps: ReadonlySet<number>;
+    /** The change the view's stepper is on, if it is in this file. */
+    activeChange?: string | null;
     onopengap: (path: string, gap: number) => Promise<void>;
     onclosegap: (path: string, gap: number) => void;
+    /** Loads the file's whole diff, for gaps that start open. */
+    onneedwhole?: (path: string) => Promise<void>;
     /** Its header reads as the code's own title bar, under a row of the view's. */
     titled?: boolean;
     /** The view's own switches, drawn in this header when it is the top row. */
@@ -74,9 +81,53 @@
   let error = $state("");
   let mtimeMs = $state<number | null>(null);
   let fullEditor = $state<CodeEditor>();
+  let deferredSentinel = $state<HTMLElement>();
+  let card = $state<HTMLElement>();
+
+  /** Find in the full-file editor while it is open; the view searches the page otherwise. */
+  export function searcher(): Searcher | null {
+    return fullMode ? (fullEditor?.searcher() ?? null) : null;
+  }
+
+  // Gaps that start open (auto-collapse off, or opened before) need the whole
+  // file's diff. Fetch it once the card comes near the screen, so a long
+  // stack of files doesn't load every one up front.
+  const needsWhole = $derived(
+    hasGaps && !shut && !fullMode && !whole && openGaps.size > 0 && file.hunks.length > 0 && !!onneedwhole,
+  );
+  $effect(() => {
+    const el = card;
+    if (!el || !needsWhole) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        observer.disconnect();
+        onneedwhole?.(file.path).catch((e) => (error = String(e)));
+      },
+      { rootMargin: "600px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
 
   $effect(() => {
     mtimeMs = file.file_mtime_ms;
+  });
+
+  // Stacked view: load deferred files automatically as they scroll near the viewport.
+  $effect(() => {
+    const el = deferredSentinel;
+    if (!el || single || shut || !file.deferred || file.hunks.length > 0) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((e) => e.isIntersecting)) return;
+        observer.disconnect();
+        if (!loadingLarge) void handleExpandLarge();
+      },
+      { rootMargin: "400px 0px" },
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
   });
 
   async function toggleFull() {
@@ -114,17 +165,6 @@
     }
   }
 
-  async function handlePatchHunk(newStart: number, oldLineCount: number, replacementLines: string[]) {
-    error = "";
-    try {
-      const next = await diffPatchHunk(chat.sessionId, file.path, newStart, oldLineCount, replacementLines, mtimeMs);
-      mtimeMs = next;
-    } catch (e) {
-      error = String(e);
-      throw e;
-    }
-  }
-
   async function handleWriteFull(nextText: string) {
     error = "";
     try {
@@ -154,7 +194,7 @@
   <span class="cur-path">{file.path}</span>
 {/snippet}
 
-<section class="file-card" class:single class:titled class:shut data-diff-file={file.path}>
+<section bind:this={card} class="file-card" class:single class:titled class:shut data-diff-file={file.path}>
   <header class="file-head">
     {#if single}
       <span class="file-path" title={file.old_path ? `${file.old_path} → ${file.path}` : file.path}>
@@ -205,6 +245,13 @@
         {loadingLarge ? "loading…" : "load diff"}
       </button>
     </div>
+  {:else if file.deferred && file.hunks.length === 0}
+    <div class="placeholder" bind:this={deferredSentinel}>
+      <span>{loadingLarge ? "Loading diff…" : `${file.added + file.removed} changed lines`}</span>
+      {#if !loadingLarge}
+        <button class="expand-btn" onclick={handleExpandLarge}>load diff</button>
+      {/if}
+    </div>
   {:else if file.hunks.length === 0}
     <div class="placeholder">{file.status === "renamed" ? "File renamed without content changes" : "Empty file"}</div>
   {:else}
@@ -218,11 +265,8 @@
           onfold={(gap) => onclosegap(file.path, gap)}
           onexpand={() => void openGap(section.gap)}
           {layout}
-          editable={false}
           {comments}
-          onpatch={handlePatchHunk}
-          ondirty={(d) => ondirty(file.path, d)}
-          onblurred={onchanged}
+          activeChangeId={activeChange}
         />
       {/each}
       {#if hasGaps && shown.tailHidden !== 0}
@@ -259,7 +303,9 @@
     top: 0;
     z-index: 3;
     gap: 2ch;
-    padding: 0.5em var(--pane-x);
+    /* The pane always keeps 10px for its scroll bar; it comes out of the
+       right padding, so the buttons end where the row above's do. */
+    padding: 0.5em calc(var(--pane-x) - 10px) 0.5em var(--pane-x);
     background: var(--bg);
   }
   .file-card.single.titled .file-head {
@@ -348,11 +394,15 @@
   .file-card.single .placeholder,
   .file-card.single .file-err {
     padding-left: var(--pane-x);
-    padding-right: var(--pane-x);
+    padding-right: calc(var(--pane-x) - 10px);
   }
+  /* As wide as its longest label ("back to diff"), so switching doesn't
+     move the switches beside it. */
   .edit-btn {
     color: var(--dim);
     flex-shrink: 0;
+    min-width: 12ch;
+    text-align: right;
     text-decoration: underline;
     text-underline-offset: 0.2em;
   }

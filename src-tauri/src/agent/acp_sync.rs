@@ -12,6 +12,14 @@ use serde_json::{Value, json};
 use super::claude_code::clean_title;
 use crate::events::CommandInfo;
 
+/// Whether an ACP error means the CLI isn't signed in yet.
+pub fn is_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    ["auth", "login", "logged in", "sign in", "credential", "unauthorized", "unauthenticated"]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
+
 /// Runs a sign-in command (`args`) until it ends or `timeout` passes. The
 /// agent opens the browser itself; its error output is the error.
 pub fn sign_in(binary: &Path, args: &[&str], label: &str, timeout: Duration) -> Result<(), String> {
@@ -351,5 +359,13 @@ mod tests {
         let agy = crate::agent::antigravity::AntigravityAdapter.name_batch(&home.join("agy"), "check idle chats", &tasks);
         println!("Cursor: {cursor:?}\nAntigravity: {agy:?}");
         assert!(cursor.is_ok() && agy.is_ok());
+    }
+
+    #[test]
+    fn detects_acp_auth_errors() {
+        assert!(is_auth_error("Authentication required"));
+        assert!(is_auth_error("Not logged in; run agent login"));
+        assert!(is_auth_error("Invalid credentials"));
+        assert!(!is_auth_error("Process exited cleanly"));
     }
 }

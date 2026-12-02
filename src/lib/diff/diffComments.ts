@@ -282,7 +282,7 @@ export class DiffCommentsController {
 
   private rowOf(node: Node | null): Element | null {
     const elem = node instanceof Element ? node : node?.parentElement;
-    return elem?.closest(".cm-line, .diff-del-row, .split-old-row") ?? null;
+    return elem?.closest(".cm-line, .diff-row, .diff-del-row, .split-old-row") ?? null;
   }
 
   /** Where a picked piece of code is now; where it was, if the editor has redrawn it since. */

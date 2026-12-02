@@ -140,6 +140,26 @@ pub fn find_antigravity() -> Option<PathBuf> {
         .or_else(|| from_login_shell("agy"))
 }
 
+pub fn find_agent(id: &str) -> Option<PathBuf> {
+    match id {
+        crate::agent::CLAUDE => find_claude(),
+        crate::agent::CODEX => find_codex(),
+        crate::agent::ANTIGRAVITY => find_antigravity(),
+        crate::agent::CURSOR => find_cursor(),
+        _ => None,
+    }
+}
+
+pub fn install_hint(id: &str) -> &'static str {
+    match id {
+        crate::agent::CLAUDE => "Claude Code isn't installed. Install the `claude` CLI first.",
+        crate::agent::CODEX => "Codex isn't installed. Install the `codex` CLI first.",
+        crate::agent::ANTIGRAVITY => "Antigravity isn't installed. Install the `agy` CLI first.",
+        crate::agent::CURSOR => "Cursor Agent isn't installed. Install the `agent` or `cursor-agent` CLI first.",
+        _ => "Unknown provider.",
+    }
+}
+
 /// A helper program (git, gh): its usual install spots first, then the login
 /// shell. Looked up once per run.
 fn find_tool(name: &str, usual: &[&str]) -> Option<PathBuf> {
@@ -221,6 +241,43 @@ pub fn check_setup() -> SetupInfo {
     }
 }
 
+/// Probes only the binaries for agents in `connected`, in `agent::ALL`'s order.
+pub fn check_connected(connected: &[String]) -> SetupInfo {
+    let want = |id: &str| connected.iter().any(|c| c == id);
+    let (claude, cursor, codex, antigravity) = std::thread::scope(|s| {
+        let cursor = s.spawn(|| want(crate::agent::CURSOR).then(find_cursor).flatten());
+        let codex = s.spawn(|| want(crate::agent::CODEX).then(find_codex).flatten());
+        let antigravity = s.spawn(|| want(crate::agent::ANTIGRAVITY).then(find_antigravity).flatten());
+        (
+            want(crate::agent::CLAUDE).then(find_claude).flatten(),
+            cursor.join().ok().flatten(),
+            codex.join().ok().flatten(),
+            antigravity.join().ok().flatten(),
+        )
+    });
+    let agents = crate::agent::ALL
+        .iter()
+        .filter(|id| match **id {
+            crate::agent::CLAUDE => claude.is_some(),
+            crate::agent::CODEX => codex.is_some(),
+            crate::agent::ANTIGRAVITY => antigravity.is_some(),
+            crate::agent::CURSOR => cursor.is_some(),
+            _ => false,
+        })
+        .map(|id| id.to_string())
+        .collect::<Vec<_>>();
+    let shown = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
+    SetupInfo {
+        problem: (!connected.is_empty() && agents.is_empty())
+            .then(|| "None of your connected providers could be found. Check Providers in Settings.".into()),
+        binary: shown(claude),
+        cursor: shown(cursor),
+        codex: shown(codex),
+        antigravity: shown(antigravity),
+        agents,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +301,16 @@ mod tests {
         let info = check_setup();
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         eprintln!("{info:?} in {:?}", started.elapsed());
+    }
+
+    #[test]
+    fn empty_connected_list_skips_binary_probing_and_has_no_problem() {
+        let info = check_connected(&[]);
+        assert!(info.agents.is_empty());
+        assert_eq!(info.binary, None);
+        assert_eq!(info.codex, None);
+        assert_eq!(info.antigravity, None);
+        assert_eq!(info.cursor, None);
+        assert_eq!(info.problem, None);
     }
 }

@@ -73,6 +73,11 @@ impl Agents {
         self.0.lock().unwrap().get(id).map(|(adapter, _)| adapter.clone())
     }
 
+    /// The binary path configured for `id`, if any.
+    pub fn binary(&self, id: &str) -> Option<PathBuf> {
+        self.0.lock().unwrap().get(id).and_then(|(_, binary)| binary.clone())
+    }
+
     /// The agent and its program, or why it can't be used.
     pub fn get(&self, id: &str) -> Result<(Arc<dyn AgentAdapter>, PathBuf), String> {
         let agents = self.0.lock().unwrap();
@@ -403,6 +408,13 @@ pub trait AgentAdapter: Send + Sync {
     /// `make_title`. Agents without a small model to ask keep the default.
     fn name_batch(&self, _binary: &Path, _ask: &str, _agents: &[String]) -> Result<String, String> {
         Err("This agent can't name batches".to_string())
+    }
+
+    /// Best-effort login check before linking a provider.
+    /// `Some(true)` = signed in, `Some(false)` = signed out (trigger `sign_in`),
+    /// `None` = indeterminate (link without forcing browser login).
+    fn is_signed_in(&self, _binary: &Path) -> Option<bool> {
+        None
     }
 
     /// Sign the agent in, the way its own login command does (for Claude Code

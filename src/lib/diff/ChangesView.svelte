@@ -9,13 +9,14 @@
   import CommentDock from "../chat/CommentDock.svelte";
   import { diffInOrder } from "../chat/comments";
   import FindBar from "../FindBar.svelte";
-  import { domSearcher } from "../find";
+  import { domSearcher, type Searcher } from "../find";
   import { gitDiff, type DiffFile, type DiffResult, type DiffScope } from "../ipc";
   import type { DiffComment } from "../chat/comments";
   import type { Chat } from "../state/chat.svelte";
   import { DiffCommentsController } from "./diffComments";
   import DiffFileCard from "./DiffFileCard.svelte";
   import DiffFileTree from "./DiffFileTree.svelte";
+  import { changeIds } from "./gaps";
   import { diffView } from "./viewPrefs.svelte";
 
   let { chat }: { chat: Chat } = $props();
@@ -24,7 +25,7 @@
   let notGit = $state(false);
   let loading = $state(false);
   let error = $state("");
-    let stale = $state(false);
+  let stale = $state(false);
 
   // Track files with active focus or unsaved typing so auto-refresh doesn't
   // recreate editors mid-keystroke.
@@ -101,6 +102,50 @@
 
   let reqSeq = 0;
 
+  function sameDiffResult(a: DiffResult | null, b: DiffResult): boolean {
+    if (!a) return false;
+    if (
+      a.scope !== b.scope ||
+      a.base_label !== b.base_label ||
+      a.editable !== b.editable ||
+      a.total_added !== b.total_added ||
+      a.total_removed !== b.total_removed ||
+      a.files.length !== b.files.length
+    ) {
+      return false;
+    }
+    for (let i = 0; i < a.files.length; i++) {
+      if (!sameFile(a.files[i], b.files[i])) return false;
+    }
+    return true;
+  }
+
+  function sameFile(fa: DiffFile, fb: DiffFile): boolean {
+    if (
+      fa.path !== fb.path ||
+      fa.old_path !== fb.old_path ||
+      fa.status !== fb.status ||
+      fa.binary !== fb.binary ||
+      fa.large !== fb.large ||
+      !!fa.deferred !== !!fb.deferred ||
+      fa.added !== fb.added ||
+      fa.removed !== fb.removed ||
+      fa.file_mtime_ms !== fb.file_mtime_ms ||
+      fa.hunks.length !== fb.hunks.length
+    ) {
+      return false;
+    }
+    for (let h = 0; h < fa.hunks.length; h++) {
+      const ha = fa.hunks[h];
+      const hb = fb.hunks[h];
+      if (ha.header !== hb.header || ha.lines.length !== hb.lines.length) return false;
+      for (let l = 0; l < ha.lines.length; l++) {
+        if (ha.lines[l].kind !== hb.lines[l].kind || ha.lines[l].text !== hb.lines[l].text) return false;
+      }
+    }
+    return true;
+  }
+
   async function load(force = false): Promise<void> {
     if (!force && dirtyFiles.size > 0) {
       stale = true;
@@ -130,21 +175,24 @@
 
       if (data) {
         const files = [...data.files];
-        const wholes = new Map<string, DiffFile>();
         for (let i = 0; i < files.length; i++) {
           const path = files[i].path;
-          if (files[i].large && loadedLarge.has(path)) {
+          if ((files[i].large || files[i].deferred) && loadedLarge.has(path)) {
             files[i] = (await oneFile(scope, path, false)) ?? files[i];
             if (mine !== reqSeq) return;
           }
-          if (openGaps.has(path)) {
-            const whole = await oneFile(scope, path, true);
-            if (mine !== reqSeq) return;
-            if (whole) wholes.set(path, whole);
-          }
         }
         data = { ...data, files };
-        wholeFiles = wholes;
+        // A whole diff still holds while its file's diff is the same; the
+        // rest are fetched again by their cards when needed.
+        const before = new Map((result?.files ?? []).map((f) => [f.path, f]));
+        const kept = new Map<string, DiffFile>();
+        for (const f of files) {
+          const whole = wholeFiles.get(f.path);
+          const old = before.get(f.path);
+          if (whole && old && sameFile(old, f)) kept.set(f.path, whole);
+        }
+        if (kept.size !== wholeFiles.size) wholeFiles = kept;
       }
 
       if (data === null) {
@@ -152,7 +200,10 @@
         result = null;
       } else {
         notGit = false;
-        result = data;
+        if (force || !sameDiffResult(result, data)) {
+          result = data;
+        }
+        remember();
         if (!chat.diffActiveFile || !data.files.some((f) => f.path === chat.diffActiveFile)) {
           chat.diffActiveFile = data.files[0]?.path ?? null;
         }
@@ -169,9 +220,42 @@
   // were opened (see gaps.ts), with the whole diff of each such file. All
   // kept across refreshes.
   const loadedLarge = new Set<string>();
-  let openGaps = $state(new Map<string, ReadonlySet<number>>());
+
+  /** Keeps what is on show with the chat, so coming back shows it as it was. */
+  function remember() {
+    if (!result) return;
+    chat.diffCache = {
+      key: `${chat.sessionId}:${chat.diffScope}:${chat.diffTurn}`,
+      result,
+      wholes: wholeFiles,
+      large: new Set(loadedLarge),
+    };
+  }
+  const expanding = new Set<string>();
+  const fetchingWhole = new Map<string, Promise<void>>();
   let wholeFiles = $state(new Map<string, DiffFile>());
   const NO_GAPS: ReadonlySet<number> = new Set();
+
+  // Which gaps are open. With auto-collapse on, all start shut and the chat
+  // remembers the ones opened; with it off, all start open and it remembers
+  // the ones shut. Kept per comparison, as other hunks mean other gaps.
+  const autoCollapse = $derived(chat.panelWide ? diffView.wideCollapseGaps : diffView.narrowCollapseGaps);
+  const gapScope = $derived(`${chat.diffScope}:${chat.diffTurn ?? ""}`);
+  const openGaps = $derived.by(() => {
+    const map = new Map<string, ReadonlySet<number>>();
+    for (const file of result?.files ?? []) {
+      const key = `${gapScope}\0${file.path}`;
+      if (autoCollapse) {
+        map.set(file.path, chat.diffOpenedGaps.get(key) ?? NO_GAPS);
+        continue;
+      }
+      const shut = chat.diffClosedGaps.get(key);
+      const open = new Set<number>();
+      for (let g = 0; g <= file.hunks.length; g++) if (!shut?.has(g)) open.add(g);
+      map.set(file.path, open);
+    }
+    return map;
+  });
 
   async function oneFile(scope: DiffScope, path: string, whole: boolean): Promise<DiffFile | null> {
     const one = await gitDiff(chat.sessionId, scope, path, whole);
@@ -180,32 +264,58 @@
 
   async function expandLarge(path: string): Promise<void> {
     const scope = currentScope;
-    if (!scope || !result) return;
-    const loaded = await oneFile(scope, path, false);
-    if (!loaded || !result) return;
-    loadedLarge.add(path);
-    result = { ...result, files: result.files.map((f) => (f.path === path ? loaded : f)) };
+    if (!scope || !result || expanding.has(path)) return;
+    expanding.add(path);
+    try {
+      const loaded = await oneFile(scope, path, false);
+      if (!loaded || !result) return;
+      loadedLarge.add(path);
+      result = { ...result, files: result.files.map((f) => (f.path === path ? loaded : f)) };
+      remember();
+    } finally {
+      expanding.delete(path);
+    }
+  }
+
+  // Single-file mode: load deferred active file automatically on selection.
+  $effect(() => {
+    if (!single || !result) return;
+    const active = result.files.find((f) => f.path === chat.diffActiveFile);
+    if (active && active.deferred && active.hunks.length === 0) {
+      untrack(() => void expandLarge(active.path));
+    }
+  });
+
+  /** Fetches a file's diff with every line in it, once at a time. */
+  function ensureWhole(path: string): Promise<void> {
+    if (wholeFiles.has(path)) return Promise.resolve();
+    const running = fetchingWhole.get(path);
+    if (running) return running;
+    const scope = currentScope;
+    if (!scope) return Promise.resolve();
+    const compared = lastCompared;
+    const job = oneFile(scope, path, true)
+      .then((whole) => {
+        if (whole && compared === lastCompared) {
+          wholeFiles = new Map(wholeFiles).set(path, whole);
+          remember();
+        }
+      })
+      .finally(() => fetchingWhole.delete(path));
+    fetchingWhole.set(path, job);
+    return job;
+  }
+
+  /** Hides the unchanged lines above a hunk (or, past the last, below it) again. */
+  function closeGap(path: string, gap: number): void {
+    chat.setDiffGap(gapScope, path, gap, false, autoCollapse);
   }
 
   /** Shows the unchanged lines above a hunk (or, past the last, below it). */
-  function closeGap(path: string, gap: number): void {
-    const left = new Set(openGaps.get(path) ?? []);
-    left.delete(gap);
-    const next = new Map(openGaps);
-    if (left.size) next.set(path, left);
-    else next.delete(path);
-    openGaps = next;
-  }
-
   async function openGap(path: string, gap: number): Promise<void> {
-    const scope = currentScope;
-    if (!scope) return;
-    if (!wholeFiles.has(path)) {
-      const whole = await oneFile(scope, path, true);
-      if (!whole) return;
-      wholeFiles = new Map(wholeFiles).set(path, whole);
-    }
-    openGaps = new Map(openGaps).set(path, new Set([...(openGaps.get(path) ?? []), gap]));
+    await ensureWhole(path);
+    if (!wholeFiles.has(path)) return;
+    chat.setDiffGap(gapScope, path, gap, true, autoCollapse);
   }
 
   function setDirty(path: string, isDirty: boolean) {
@@ -243,6 +353,56 @@
     if (next) selectFile(next.path);
   }
 
+  // Jump between changes, across every file. The stepper counts the changes
+  // of files whose diff is loaded; one waiting to load joins once it does.
+  const changes = $derived(
+    (result?.files ?? []).flatMap((f) => (f.binary ? [] : changeIds(f).map((id) => ({ id, path: f.path })))),
+  );
+  let activeChange = $state<string | null>(null);
+  const changeIndex = $derived(activeChange ? changes.findIndex((c) => c.id === activeChange) : -1);
+  const activeChangePath = $derived(changeIndex >= 0 ? changes[changeIndex].path : null);
+
+  /** With none picked yet: the change just below (or above) the top of the pane. */
+  function nearestChange(by: number): number {
+    if (!scroller) return by > 0 ? 0 : changes.length - 1;
+    const top = scroller.getBoundingClientRect().top + 8;
+    const marks = [...scroller.querySelectorAll<HTMLElement>("[data-diff-change]")];
+    const pick =
+      by > 0
+        ? marks.find((m) => m.getBoundingClientRect().top > top)
+        : marks.filter((m) => m.getBoundingClientRect().top < top).at(-1);
+    const at = pick ? changes.findIndex((c) => c.id === pick.dataset.diffChange) : -1;
+    return at >= 0 ? at : by > 0 ? 0 : changes.length - 1;
+  }
+
+  async function jumpChange(by: number) {
+    if (!changes.length) return;
+    const at = changeIndex >= 0 ? changeIndex + by : nearestChange(by);
+    const target = changes[at];
+    if (!target) return;
+    activeChange = target.id;
+    if (single && target.path !== chat.diffActiveFile) {
+      dirtyFiles.clear();
+      chat.diffActiveFile = target.path;
+      await tick();
+    } else if (!single && chat.diffFolded.has(target.path)) {
+      chat.toggleDiffFold(target.path);
+      await tick();
+    }
+    const mark = scroller?.querySelector<HTMLElement>(`[data-diff-change="${CSS.escape(target.id)}"]`);
+    if (mark) mark.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    else reveal(target.path);
+  }
+
+  // Find: in the full-file editor when one file is on show and being edited,
+  // otherwise in the diff as drawn.
+  const cards: Record<string, DiffFileCard | undefined> = $state({});
+  function searcher(): Searcher | null {
+    if (!scroller) return null;
+    const editing = single && chat.diffActiveFile ? cards[chat.diffActiveFile]?.searcher() : null;
+    return editing ?? domSearcher(scroller);
+  }
+
 
   // Reload when session, scope, turn, or diffRevision changes. Another
   // comparison has other hunks, so the gaps opened in this one don't carry.
@@ -251,10 +411,19 @@
     void [chat.diffRevision, chat.workPath, chat.wtStatus];
     const compared = `${chat.sessionId}:${chat.diffScope}:${chat.diffTurn}`;
     untrack(() => {
-      if (lastCompared && lastCompared !== compared) {
-        openGaps = new Map();
-        wholeFiles = new Map();
+      if (lastCompared !== compared) {
+        activeChange = null;
+        fetchingWhole.clear();
         loadedLarge.clear();
+        // Show what this chat's comparison looked like last time at once,
+        // big files and opened gaps included, never another chat's, while a
+        // fresh one is asked for.
+        const cached = chat.diffCache?.key === compared ? chat.diffCache : null;
+        result = cached?.result ?? null;
+        wholeFiles = cached?.wholes ?? new Map();
+        for (const path of cached?.large ?? []) loadedLarge.add(path);
+        notGit = false;
+        error = "";
       }
       lastCompared = compared;
       void load();
@@ -285,8 +454,10 @@
   });
 
   // Track the top-most visible file as the user scrolls so tree highlight &
-  // expand/collapse stay locked to where they are reading.
-  function onScroll() {
+  // expand/collapse stay locked to where they are reading (throttled per frame).
+  let scrollFrame = 0;
+  function updateActiveOnScroll() {
+    scrollFrame = 0;
     if (single || !scroller || !result?.files.length) return;
     const top = scroller.getBoundingClientRect().top + 16;
     const cards = scroller.querySelectorAll<HTMLElement>("[data-diff-file]");
@@ -297,6 +468,10 @@
     }
     if (!current && cards[0]) current = cards[0].dataset.diffFile ?? null;
     if (current && current !== chat.diffActiveFile) chat.diffActiveFile = current;
+  }
+  function onScroll() {
+    if (single || scrollFrame) return;
+    scrollFrame = requestAnimationFrame(updateActiveOnScroll);
   }
 
   // Attach the drag-select comments controller whenever the diff scroller mounts.
@@ -321,7 +496,10 @@
   onMount(() => {
     const onFocus = () => void load();
     window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
+    return () => {
+      if (scrollFrame) cancelAnimationFrame(scrollFrame);
+      window.removeEventListener("focus", onFocus);
+    };
   });
 
   function badge(status: string): string {
@@ -333,7 +511,7 @@
 </script>
 
 <div class="changes-view diff-comments" bind:this={root}>
-  <FindBar root={root} searcher={() => (scroller ? domSearcher(scroller) : null)} />
+  <FindBar {root} {searcher} />
 
   {#if notGit}
     <div class="empty">
@@ -364,6 +542,16 @@
       {/if}
       {#if stale}
         <button class="refresh" onclick={() => void load(true)}>refresh</button>
+      {/if}
+      {#if changes.length}
+        <span class="stepper">
+          <button disabled={changeIndex === 0} onclick={() => void jumpChange(-1)} title="Previous change">‹</button>
+          <span>
+            {changeIndex >= 0 ? `${changeIndex + 1}/${changes.length}` : changes.length}
+            {changes.length === 1 ? "change" : "changes"}
+          </span>
+          <button disabled={changeIndex === changes.length - 1} onclick={() => void jumpChange(1)} title="Next change">›</button>
+        </span>
       {/if}
       {#if !wide && single && count > 1}
         <span class="stepper">
@@ -414,7 +602,7 @@
       <div class="main">
         <!-- Full screen with one file on show: that file's own header is the row. -->
         {#if !(wide && single)}
-          <div class="summary-bar" bind:this={summaryBar}>
+          <div class="summary-bar" class:stacked={!single} bind:this={summaryBar}>
             <span class="summary-left">
               {#if !wide}
                 <button class="jump-toggle" class:open={pickerOpen} onclick={() => (pickerOpen = !pickerOpen)}>
@@ -442,6 +630,7 @@
           <div class="files">
             {#each shownFiles as file (`${result.scope}:${chat.diffTurn ?? ""}:${file.path}`)}
               <DiffFileCard
+                bind:this={cards[file.path]}
                 {chat}
                 {file}
                 scope={currentScope ?? { kind: "uncommitted" }}
@@ -453,6 +642,8 @@
                 openGaps={openGaps.get(file.path) ?? NO_GAPS}
                 onopengap={openGap}
                 onclosegap={closeGap}
+                onneedwhole={ensureWhole}
+                activeChange={activeChangePath === file.path ? activeChange : null}
                 titled={!wide && single}
                 controls={wide && single ? controls : undefined}
                 onexpandlarge={expandLarge}
@@ -549,9 +740,10 @@
     overflow-y: scroll;
     padding: calc(var(--gap) * 0.9) calc(var(--pane-x) - 10px) var(--pad-y) var(--pane-x);
   }
-  /* One file: its header sits flush under the row above and stays put. */
+  /* One file: its header sits flush under the row above and stays put. The
+     scroll bar's room is kept here too, so a short file and a long one put
+     the header's buttons in the same place. */
   .diff-pane.single {
-    overflow-y: auto;
     padding: 0 0 var(--pad-y);
   }
   /* The row over the code. It never scrolls. */
@@ -568,6 +760,12 @@
     white-space: nowrap;
     user-select: none;
     -webkit-user-select: none;
+  }
+  /* Over a stack of boxed files: its words line up with those in the
+     files' headers, inside the box's border. */
+  .summary-bar.stacked {
+    padding-left: calc(var(--pane-x) + 1.2ch + 1px);
+    padding-right: calc(var(--pane-x) + 1.2ch + 1px);
   }
   .summary-left,
   .summary-right {
@@ -637,6 +835,7 @@
   .stepper {
     display: inline-flex;
     gap: 1ch;
+    white-space: nowrap;
     color: var(--faint);
   }
   .stepper button {

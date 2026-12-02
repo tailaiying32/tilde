@@ -249,6 +249,16 @@ fn migrate(conn: &Connection) -> Result<(), String> {
         conn.execute_batch("ALTER TABLE projects ADD COLUMN former_paths TEXT")
             .map_err(err)?;
     }
+    // Persistent OS bookmark for following renamed/moved project folders.
+    let has_bookmark: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('projects') WHERE name = 'bookmark'")
+        .map_err(err)?
+        .exists([])
+        .map_err(err)?;
+    if !has_bookmark {
+        conn.execute_batch("ALTER TABLE projects ADD COLUMN bookmark BLOB")
+            .map_err(err)?;
+    }
     // The chat whose agent opened a terminal tab.
     let has_chat: bool = conn
         .prepare("SELECT 1 FROM pragma_table_info('terminals') WHERE name = 'chat'")
@@ -686,6 +696,34 @@ impl Store {
             .map_err(err)?
             .exists([path])
             .map_err(err)
+    }
+
+    /// Every project's folder path alongside its saved OS bookmark, if any.
+    pub fn project_bookmarks(&self) -> Result<Vec<(String, Option<Vec<u8>>)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let rows = conn
+            .prepare("SELECT path, bookmark FROM projects")
+            .map_err(err)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err);
+        rows
+    }
+
+    pub fn set_project_bookmark(&self, path: &str, bookmark: &[u8]) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE projects SET bookmark = ?2 WHERE path = ?1", params![path, bookmark])
+            .map_err(err)?;
+        Ok(())
+    }
+
+    pub fn has_project_bookmark(&self, path: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT bookmark IS NOT NULL FROM projects WHERE path = ?1", [path], |r| r.get(0))
+            .optional()
+            .map_err(err)
+            .map(|b| b.unwrap_or(false))
     }
 
     /// Every project's folder, with the commit its repo was on when the
@@ -1758,6 +1796,24 @@ mod tests {
         assert_eq!(Store::open(&dir).unwrap().setting("made").as_deref(), Some("old"));
         assert!(!dir.join("tilde.db").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn project_bookmarks_round_trip_and_survive_relocation() {
+        let store = Store::in_memory();
+        store.touch_session("s1", "/old/app", "hi", "default", "default").unwrap();
+        assert!(!store.has_project_bookmark("/old/app").unwrap());
+        store.set_project_bookmark("/old/app", b"bm-bytes").unwrap();
+        assert!(store.has_project_bookmark("/old/app").unwrap());
+        assert_eq!(
+            store.project_bookmarks().unwrap(),
+            vec![("/old/app".to_string(), Some(b"bm-bytes".to_vec()))]
+        );
+        store.relocate_project("/old/app", "/new/app", None).unwrap();
+        assert_eq!(
+            store.project_bookmarks().unwrap(),
+            vec![("/new/app".to_string(), Some(b"bm-bytes".to_vec()))]
+        );
     }
 
     #[test]

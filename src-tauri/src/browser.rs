@@ -78,6 +78,9 @@ const MIN_SIDE: f64 = 240.0;
 const MAX_SIDE: f64 = 3840.0;
 /// Longest image edge sent to the agent, in pixels (larger ones are shrunk by it anyway).
 const SHOT_MAX_EDGE: f64 = 1568.0;
+/// Safari iPhone user agent used when mobile emulation is active on macOS.
+#[cfg(target_os = "macos")]
+const MOBILE_UA: &str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
 
 /// The `tab` every tool but `tabs` takes.
 fn tab_param() -> Value {
@@ -173,6 +176,7 @@ pub fn tools() -> Value {
                 "properties": {
                     "width": { "type": "number", "description": "Window width in CSS pixels" },
                     "height": { "type": "number", "description": "Window height in CSS pixels" },
+                    "mobile": { "type": "boolean", "description": "Emulate a mobile device (iPhone user agent and touch media queries)" },
                     "tab": tab_param(),
                 },
             },
@@ -183,6 +187,17 @@ pub fn tools() -> Value {
 /// Where the panel's body is, in the window's logical pixels.
 #[derive(Clone, Copy, Debug, serde::Deserialize)]
 pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Fast backing-store screenshot of the shown page, used to keep the page
+/// visible behind floating panel menus while the native web view is parked.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ViewSnapshot {
+    pub png_b64: String,
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -380,8 +395,10 @@ struct Inner {
     pages: Mutex<HashMap<Key, Page>>,
     /// By chat: where the window wants its pages (no size; see `place_of`).
     places: Mutex<HashMap<String, Place>>,
-    /// Window sizes the agent asked for, by tab.
+    /// Window sizes the agent or user asked for, by tab.
     sizes: Mutex<HashMap<Key, Size>>,
+    /// Mobile emulation per tab (`true` when emulating mobile).
+    mobile: Mutex<HashMap<Key, bool>>,
     away: Mutex<HashMap<Key, Away>>,
     /// Sign-in popups' own windows, by the chat whose page opened them.
     popups: Mutex<Vec<(String, tauri::WebviewWindow)>>,
@@ -411,6 +428,7 @@ impl Browsers {
             popups: Mutex::default(),
             places: Mutex::default(),
             sizes: Mutex::default(),
+            mobile: Mutex::default(),
             away: Mutex::default(),
             next: Mutex::new(0),
             next_action: Mutex::new(0),
@@ -579,6 +597,8 @@ impl Browsers {
         };
         let pages = self.0.pages.lock().unwrap();
         let away = self.0.away.lock().unwrap();
+        let sizes = self.0.sizes.lock().unwrap();
+        let mobile = self.0.mobile.lock().unwrap();
         let list = order
             .into_iter()
             .map(|id| {
@@ -588,10 +608,23 @@ impl Browsers {
                     (None, Some(a)) => (a.url.clone(), a.title.clone(), false),
                     (None, None) => (String::new(), String::new(), false),
                 };
-                BrowserTab { id, url, title, loading }
+                let size = sizes.get(&key).copied();
+                BrowserTab {
+                    id,
+                    url,
+                    title,
+                    loading,
+                    width: size.map(|s| s.width as u32),
+                    height: size.and_then(|s| s.height.map(|h| h as u32)),
+                    mobile: mobile.get(&key).copied().unwrap_or(false),
+                }
             })
             .collect();
         (list, shown)
+    }
+
+    fn is_mobile(&self, key: &Key) -> bool {
+        self.0.mobile.lock().unwrap().get(key).copied().unwrap_or(false)
     }
 
     /// Tells the window what the chat's browser now holds.
@@ -634,11 +667,13 @@ impl Browsers {
         }
     }
 
-    /// Gives a tab's page a window size in CSS pixels (no width: the panel's
-    /// own size), shown shrunk to fit the panel. With a page open, waits for
-    /// it to take the new size and redraw, so a screenshot right after shows
-    /// it, and says the size the page measures.
-    async fn resize(&self, key: &Key, width: Option<f64>, height: Option<f64>) -> Result<String, String> {
+    fn apply_resize(
+        &self,
+        key: &Key,
+        width: Option<f64>,
+        height: Option<f64>,
+        mobile: Option<bool>,
+    ) -> (Option<Size>, Place, bool, bool) {
         let side = |v: Option<f64>| v.filter(|v| *v > 0.0).map(|v| v.round().clamp(MIN_SIDE, MAX_SIDE));
         let size = side(width).map(|width| Size { width, height: side(height) });
         {
@@ -648,17 +683,58 @@ impl Browsers {
                 None => sizes.remove(key),
             };
         }
+        let mut mobile_changed = false;
+        let now_mobile = if let Some(m) = mobile {
+            let mut map = self.0.mobile.lock().unwrap();
+            let was = map.get(key).copied().unwrap_or(false);
+            if m {
+                map.insert(key.clone(), true);
+            } else {
+                map.remove(key);
+            }
+            mobile_changed = was != m;
+            m
+        } else {
+            self.is_mobile(key)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let _ = (now_mobile, MOBILE_JS);
         let place = self.place_of(key);
+        let has_url = self.url_of(key).is_some();
         if let Some(webview) = self.webview(key) {
             apply_place(&webview, place);
+            if mobile_changed {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = webview.with_webview(move |platform| {
+                        mac::set_mobile(platform.inner(), now_mobile, BRIDGE_JS, MOBILE_JS);
+                    });
+                }
+                if has_url {
+                    let _ = webview.reload();
+                }
+            }
         }
+        self.tabs_event(&key.chat);
+        (size, place, now_mobile, mobile_changed)
+    }
+
+    /// Gives a tab's page a window size in CSS pixels (no width: the panel's
+    /// own size), shown shrunk to fit the panel, and optional mobile emulation.
+    /// With a page open, waits for it to take the new size and redraw, so a
+    /// screenshot right after shows it, and says the size the page measures.
+    async fn resize(&self, key: &Key, width: Option<f64>, height: Option<f64>, mobile: Option<bool>) -> Result<String, String> {
+        let (size, place, now_mobile, mobile_changed) = self.apply_resize(key, width, height, mobile);
+        let mode_note = if now_mobile && mobile_changed { " (mobile emulation)" } else { "" };
         let Some(frame) = place.frame() else {
             return Ok(match size {
-                None => "The page fits the panel again.".into(),
+                None => format!("The page fits the panel again{mode_note}."),
                 Some(Size { width, height: Some(height) }) => {
-                    format!("The page will lay out at {width} x {height} once the panel shows.")
+                    format!("The page will lay out at {width} x {height}{mode_note} once the panel shows.")
                 }
-                Some(Size { width, height: None }) => format!("The page will lay out {width} px wide once the panel shows."),
+                Some(Size { width, height: None }) => {
+                    format!("The page will lay out {width} px wide{mode_note} once the panel shows.")
+                }
             });
         };
         let (mut w, mut h) = frame.layout();
@@ -671,13 +747,69 @@ impl Browsers {
             }
         }
         Ok(match size {
-            None => format!("The page fits the panel again ({w} x {h})."),
-            Some(_) if frame.zoom >= 1.0 => format!("The page now lays out at {w} x {h}, shown at full size."),
+            None => format!("The page fits the panel again ({w} x {h}){mode_note}."),
+            Some(_) if frame.zoom >= 1.0 => format!("The page now lays out at {w} x {h}{mode_note}, shown at full size."),
             Some(_) => format!(
-                "The page now lays out at {w} x {h}, shown at {:.0}% to fit the panel.",
+                "The page now lays out at {w} x {h}{mode_note}, shown at {:.0}% to fit the panel.",
                 frame.zoom * 100.0
             ),
         })
+    }
+
+    /// Resizes a tab immediately for the browser UI without waiting for `settle`.
+    pub async fn user_resize(
+        &self,
+        chat: &str,
+        tab: Option<&str>,
+        width: Option<f64>,
+        height: Option<f64>,
+        mobile: Option<bool>,
+    ) -> Result<(), String> {
+        let key = match tab {
+            Some(t) => self.resolve(chat, Some(t))?,
+            None => match self.resolve(chat, None) {
+                Ok(key) => key,
+                Err(_) => Key::new(chat, &self.add_tab(chat)),
+            },
+        };
+        let _ = self.apply_resize(&key, width, height, mobile);
+        Ok(())
+    }
+
+    /// Captures the shown tab's backing store so a floating menu over `.slot`
+    /// can temporarily park the native web view without showing a blank frame.
+    pub async fn view_snapshot(&self, chat: &str) -> Option<ViewSnapshot> {
+        #[cfg(target_os = "macos")]
+        {
+            let key = self.resolve(chat, None).ok()?;
+            let webview = self.webview(&key)?;
+            let place = self.place_of(&key);
+            let rect = place.rect?;
+            let frame = place.frame()?;
+            let (tx, rx) = oneshot::channel::<Result<Vec<u8>, String>>();
+            webview
+                .with_webview(move |platform| mac::quick_snapshot(platform.inner(), tx))
+                .ok()?;
+            let png = tokio::time::timeout(Duration::from_millis(500), rx)
+                .await
+                .ok()?
+                .ok()?
+                .ok()?;
+            use base64::Engine;
+            let png_b64 = base64::engine::general_purpose::STANDARD.encode(png);
+            Some(ViewSnapshot {
+                png_b64,
+                x: frame.x - rect.x,
+                y: frame.y - rect.y,
+                width: frame.width,
+                height: frame.height,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = chat;
+            None
+        }
     }
 
     fn webview(&self, key: &Key) -> Option<Webview> {
@@ -828,6 +960,7 @@ impl Browsers {
         let page = self.0.pages.lock().unwrap().remove(&key);
         self.0.away.lock().unwrap().remove(&key);
         self.0.sizes.lock().unwrap().remove(&key);
+        self.0.mobile.lock().unwrap().remove(&key);
         if let Some(page) = page {
             let _ = page.webview.close();
         }
@@ -854,6 +987,7 @@ impl Browsers {
         let had = self.0.tabs.lock().unwrap().remove(chat).is_some();
         self.0.places.lock().unwrap().remove(chat);
         self.0.sizes.lock().unwrap().retain(|k, _| k.chat != chat);
+        self.0.mobile.lock().unwrap().retain(|k, _| k.chat != chat);
         self.0.away.lock().unwrap().retain(|k, _| k.chat != chat);
         let pages: Vec<Page> = {
             let mut pages = self.0.pages.lock().unwrap();
@@ -1014,11 +1148,14 @@ impl Browsers {
         // app's dev page, Tilde's own included, think it runs inside Tilde.
         // On Mac they are taken out, leaving only the bridge; elsewhere they stay
         // for now (calls through them are refused: no capability covers this view).
+        let mobile = self.is_mobile(key);
+        #[cfg(not(target_os = "macos"))]
+        let _ = (mobile, MOBILE_JS);
         #[cfg(target_os = "macos")]
         let view = {
             let (tx, rx) = oneshot::channel::<usize>();
             let _ = webview.with_webview(move |platform| {
-                mac::only_bridge(platform.inner(), BRIDGE_JS);
+                mac::set_mobile(platform.inner(), mobile, BRIDGE_JS, MOBILE_JS);
                 mac::draw_when_unseen(platform.inner());
                 let _ = tx.send(platform.inner() as usize);
             });
@@ -1178,7 +1315,7 @@ impl Browsers {
                 }
                 text(out)
             }
-            "resize" => text(self.resize(&key, args["width"].as_f64(), args["height"].as_f64()).await?),
+            "resize" => text(self.resize(&key, args["width"].as_f64(), args["height"].as_f64(), args["mobile"].as_bool()).await?),
             "screenshot" => {
                 let webview = self
                     .webview(&key)
@@ -1445,12 +1582,6 @@ mod mac {
 
     /// Runs on the main thread. `view` is the page's `WKWebView`.
     pub fn snapshot(view: *mut c_void, scale: f64, size: Option<LogicalSize<f64>>, tx: Reply) {
-        let tx = Mutex::new(Some(tx));
-        let reply = move |result: Result<Vec<u8>, String>| {
-            if let Some(tx) = tx.lock().unwrap().take() {
-                let _ = tx.send(result);
-            }
-        };
         // SAFETY: wry hands over its live WKWebView; we only borrow it here,
         // on the main thread, as `with_webview` guarantees.
         let view: &WKWebView = unsafe { &*(view as *const WKWebView) };
@@ -1465,6 +1596,25 @@ mod mac {
             let width = size.width * (SHOT_MAX_EDGE / long).min(1.0);
             unsafe { config.setSnapshotWidth(Some(&NSNumber::new_f64(width))) };
         }
+        take_snapshot(view, &config, tx);
+    }
+
+    /// Fast snapshot reading WebKit's existing backing store without forcing updates.
+    pub fn quick_snapshot(view: *mut c_void, tx: Reply) {
+        let view: &WKWebView = unsafe { &*(view as *const WKWebView) };
+        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+        let config = unsafe { WKSnapshotConfiguration::new(mtm) };
+        unsafe { config.setAfterScreenUpdates(false) };
+        take_snapshot(view, &config, tx);
+    }
+
+    fn take_snapshot(view: &WKWebView, config: &WKSnapshotConfiguration, tx: Reply) {
+        let tx = Mutex::new(Some(tx));
+        let reply = move |result: Result<Vec<u8>, String>| {
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(result);
+            }
+        };
         let block = RcBlock::new(move |image: *mut NSImage, error: *mut NSError| {
             if image.is_null() {
                 let why = if error.is_null() {
@@ -1480,7 +1630,7 @@ mod mac {
             let image: &NSImage = unsafe { &*image };
             reply(png_of(image).ok_or_else(|| "Couldn't turn the screenshot into a PNG.".to_string()));
         });
-        unsafe { view.takeSnapshotWithConfiguration_completionHandler(Some(&config), &block) };
+        unsafe { view.takeSnapshotWithConfiguration_completionHandler(Some(config), &block) };
     }
 
     /// The view holding `window`'s keys (its first responder), by address; 0 for none.
@@ -1574,6 +1724,21 @@ mod mac {
         }
     }
 
+    /// Sets mobile emulation (custom iPhone UA + touch/pointer overrides) or
+    /// restores the default desktop view. Must run on the main thread.
+    pub fn set_mobile(view: *mut c_void, mobile: bool, bridge_js: &str, mobile_js: &str) {
+        // SAFETY: as in `snapshot`: wry's live WKWebView, on the main thread.
+        let wk: &WKWebView = unsafe { &*(view as *const WKWebView) };
+        if mobile {
+            unsafe { wk.setCustomUserAgent(Some(&NSString::from_str(super::MOBILE_UA))) };
+            let combined = format!("{bridge_js}\n{mobile_js}");
+            only_bridge(view, &combined);
+        } else {
+            unsafe { wk.setCustomUserAgent(None) };
+            only_bridge(view, bridge_js);
+        }
+    }
+
     /// Leaves `script` as the page's only start-up script, for every load from now on.
     pub fn only_bridge(view: *mut c_void, script: &str) {
         // SAFETY: as in `snapshot`: wry's live WKWebView, on the main thread.
@@ -1614,6 +1779,38 @@ mod mac {
         Some(png.to_vec())
     }
 }
+
+/// Runs at the start of every page load in a mobile-emulated tab so pages see
+/// coarse-pointer / hover-none / touch capabilities at document start.
+const MOBILE_JS: &str = r#"
+(() => {
+  if (window.__hbMobile) return;
+  window.__hbMobile = true;
+  try {
+    Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { get: () => 5, configurable: true });
+    if (!('ontouchstart' in window)) window.ontouchstart = null;
+  } catch (e) {}
+  const origMatchMedia = window.matchMedia.bind(window);
+  const mobileQuery = (q) => {
+    const s = String(q || '').toLowerCase();
+    if (/\(\s*(any-)?pointer\s*:\s*coarse\s*\)/.test(s) || /\(\s*(any-)?hover\s*:\s*none\s*\)/.test(s)) return true;
+    if (/\(\s*(any-)?pointer\s*:\s*fine\s*\)/.test(s) || /\(\s*(any-)?hover\s*:\s*hover\s*\)/.test(s)) return false;
+    return null;
+  };
+  window.matchMedia = function (q) {
+    const m = origMatchMedia(q);
+    const forced = mobileQuery(q);
+    if (forced === null) return m;
+    return new Proxy(m, {
+      get(target, prop) {
+        if (prop === 'matches') return forced;
+        const v = Reflect.get(target, prop, target);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+  };
+})();
+"#;
 
 /// Where the page keeps its errors and warnings, so they outlast a reload.
 const LOG_KEY: &str = "__tilde_browser_log";
@@ -2049,6 +2246,9 @@ mod tests {
             url: url.into(),
             title: title.into(),
             loading: false,
+            width: None,
+            height: None,
+            mobile: false,
         };
         let list = [tab("1", "http://localhost:5173/", "My app"), tab("2", "", "")];
         assert_eq!(
@@ -2056,5 +2256,31 @@ mod tests {
             "1  My app  http://localhost:5173/, on screen\n2  (no title)  (empty)"
         );
         assert!(tabs_lines(&list, Some("2"), false).ends_with("(empty), on show (off screen for now; every tool still works)"));
+    }
+
+    #[test]
+    fn browser_tab_carries_viewport_and_resize_schema_takes_mobile() {
+        let tab = BrowserTab {
+            id: "1".into(),
+            url: "http://localhost:5173/".into(),
+            title: "App".into(),
+            loading: false,
+            width: Some(390),
+            height: Some(844),
+            mobile: true,
+        };
+        let json = serde_json::to_value(&tab).unwrap();
+        assert_eq!(json["width"], 390);
+        assert_eq!(json["height"], 844);
+        assert_eq!(json["mobile"], true);
+
+        let resize = tools()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "resize")
+            .unwrap()
+            .clone();
+        assert_eq!(resize["inputSchema"]["properties"]["mobile"]["type"], "boolean");
     }
 }

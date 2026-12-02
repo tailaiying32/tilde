@@ -114,7 +114,7 @@ export async function applyAppIcon(id: string, starting = false): Promise<void> 
     canvas.getContext("2d")!.drawImage(picture, 0, 0, 1024, 1024);
     // A later pick has been made meanwhile: that one shows.
     if (asked !== iconAsked) return;
-    await setAppIcon(canvas.toDataURL("image/png").split(",")[1]);
+    await setAppIcon(canvas.toDataURL("image/png").split(",")[1], id === DEFAULT_APP_ICON);
   } catch {
     // The Dock keeps the icon it has.
   }

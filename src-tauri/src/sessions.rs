@@ -246,6 +246,8 @@ struct Inner {
     pr_lookup: PrLookup,
     /// One cleanup sweep at a time.
     sweep_lock: tokio::sync::Mutex<()>,
+    /// One project bookmark check at a time.
+    bookmark_sync: tokio::sync::Mutex<()>,
     /// When each chat's pull request was last looked up.
     pr_checked: Mutex<HashMap<String, Instant>>,
     /// Links to new pull requests waiting to be looked up, as (chat, link),
@@ -295,6 +297,7 @@ impl SessionManager {
             data_dir,
             pr_lookup,
             sweep_lock: tokio::sync::Mutex::default(),
+            bookmark_sync: tokio::sync::Mutex::default(),
             pr_checked: Mutex::default(),
             pr_links: Mutex::default(),
             pr_learn_lock: tokio::sync::Mutex::default(),
@@ -574,6 +577,12 @@ impl SessionManager {
             inner.notes.adopt(session_id);
             inner.store.set_agent(session_id, &agent_id)?;
         }
+        if created || !inner.store.has_project_bookmark(&project).unwrap_or(true) {
+            let folder = project_path.clone();
+            if let Some(bm) = blocking(move || crate::bookmarks::create(&folder)).await {
+                let _ = inner.store.set_project_bookmark(&project, &bm);
+            }
+        }
         if let Some(effort) = &effort {
             inner.store.set_effort(session_id, effort)?;
         }
@@ -769,7 +778,55 @@ impl SessionManager {
         if let Some(terminal) = inner.terminal.get() {
             (terminal.moved)(from, to);
         }
+        let new_path = PathBuf::from(to);
+        if let Some(bm) = blocking(move || crate::bookmarks::create(&new_path)).await {
+            let _ = inner.store.set_project_bookmark(to, &bm);
+        }
         Ok(chats)
+    }
+
+    /// Saves missing bookmarks for existing projects and automatically follows
+    /// any project whose folder moved or was renamed, returning the moved chat IDs.
+    pub async fn sync_project_bookmarks(&self) -> Vec<String> {
+        let _guard = self.0.bookmark_sync.lock().await;
+        let Ok(projects) = self.0.store.project_bookmarks() else {
+            return Vec::new();
+        };
+        let mut moved_chats = Vec::new();
+        for (path, bm) in projects {
+            let dir = PathBuf::from(&path);
+            if dir.is_dir() {
+                if bm.is_none() {
+                    let at = dir.clone();
+                    if let Some(data) = blocking(move || crate::bookmarks::create(&at)).await {
+                        let _ = self.0.store.set_project_bookmark(&path, &data);
+                    }
+                }
+                continue;
+            }
+            if !folder_gone(&dir) {
+                continue;
+            }
+            let Some(bm) = bm else {
+                continue;
+            };
+            let expected = dir.clone();
+            let resolved = blocking(move || crate::bookmarks::resolve(&bm, &expected)).await;
+            if let Some(crate::bookmarks::Resolved::Moved { to, .. }) = resolved {
+                let to_str = to.to_string_lossy().into_owned();
+                if let Ok(chats) = self.relocate_project(&path, &to_str).await {
+                    (self.0.out)(Envelope {
+                        session_id: String::new(),
+                        event: AgentEvent::ProjectMoved {
+                            from: path,
+                            to: to_str,
+                        },
+                    });
+                    moved_chats.extend(chats);
+                }
+            }
+        }
+        moved_chats
     }
 
     /// For a folder that isn't a project yet: the one project it is, moved.

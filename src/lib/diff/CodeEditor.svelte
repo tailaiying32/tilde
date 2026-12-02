@@ -7,6 +7,8 @@
   import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
   import { Compartment, EditorState, RangeSetBuilder, StateEffect, StateField } from "@codemirror/state";
   import { Decoration, EditorView, gutter, GutterMarker, keymap, lineNumbers, type DecorationSet } from "@codemirror/view";
+  import { editorSearcher, findExtension } from "../chat/findMarks";
+  import type { Searcher } from "../find";
   import { hljsCodeMirrorPlugin, languageForPath } from "../highlight";
   import type { DiffComment } from "../chat/comments";
   import type { LineMark } from "../ipc";
@@ -84,6 +86,10 @@
       builder.add(from, to, Decoration.mark({ class: "cm-comment", attributes: { "data-diff-comment": id } }));
     }
     return builder.finish();
+  }
+
+  export function searcher(): Searcher | null {
+    return view ? editorSearcher(view) : null;
   }
 
   export async function flush(): Promise<void> {
@@ -191,6 +197,7 @@
         ]),
         readOnlyComp.of([EditorState.readOnly.of(!editable), EditorView.editable.of(editable)]),
         hljsCodeMirrorPlugin(languageForPath(path)),
+        findExtension,
         commentDecoField,
         EditorView.updateListener.of((u) => {
           if (u.docChanged) scheduleSave();

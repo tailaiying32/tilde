@@ -218,6 +218,20 @@ impl AgentAdapter for CodexAdapter {
         small_answer(binary, BATCH_PROMPT, &batch_input(ask, agents))
     }
 
+    fn is_signed_in(&self, binary: &Path) -> Option<bool> {
+        let mut rpc = SyncRpc::start(binary).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        rpc.handshake(deadline).ok()?;
+        let account = rpc.call("account/read", json!({}), deadline).ok()?;
+        if account["account"].is_null() && account["requiresOpenaiAuth"] == true {
+            Some(false)
+        } else if !account["account"].is_null() || account["requiresOpenaiAuth"] == false {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
     fn sign_in(&self, binary: &Path) -> Result<(), String> {
         use std::io::Read;
         let mut cmd = std::process::Command::new(binary);
