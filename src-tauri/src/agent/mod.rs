@@ -8,6 +8,7 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod cursor;
+pub(crate) mod job;
 pub mod mcp_http;
 pub(crate) mod rpc;
 
@@ -373,7 +374,8 @@ pub trait RunningAgent: Send + Sync {
     fn close(&self);
     /// End the process now. On Mac and Linux it is asked to terminate first, so
     /// it can end its own background commands; it is killed if still running
-    /// 5 seconds later.
+    /// 5 seconds later. On Windows it is killed at once, along with everything
+    /// it started (see `job.rs`).
     fn stop(&self);
 }
 

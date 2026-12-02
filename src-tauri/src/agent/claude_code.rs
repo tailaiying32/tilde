@@ -18,8 +18,8 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    AgentAdapter, AppTools, EventSink, ImagePayload, RunningAgent, SIDE_INSTRUCTION, SideCopy, SideOptions, SpawnOptions, notes_instruction,
-    preferences_instruction,
+    AgentAdapter, AppTools, EventSink, ImagePayload, RunningAgent, SIDE_INSTRUCTION, SideCopy, SideOptions, SpawnOptions, job,
+    notes_instruction, preferences_instruction,
 };
 use crate::events::{AgentEvent, ApprovalKind, BackgroundTask, Block, CommandInfo, ContextPart, Decision, ModelInfo, SessionState};
 
@@ -380,8 +380,8 @@ struct ClaudeCodeProcess {
 
 /// Ask a process to end. On Unix that is SIGTERM, which Claude Code answers by
 /// ending its background commands (seen with a background `caffeinate`).
-/// Windows has no such signal, so the process is killed and its background
-/// commands are left running.
+/// Windows has no such signal, so the process is killed; its background
+/// commands end with its job, which the caller kills first (see `job.rs`).
 fn terminate(child: &mut tokio::process::Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
@@ -408,12 +408,8 @@ impl AgentAdapter for ClaudeCodeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start Claude Code: {e}"))?;
+        let (mut child, job) = job::spawn_async(&mut cmd).map_err(|e| format!("Could not start Claude Code: {e}"))?;
         let mut stdin = child.stdin.take().ok_or("Claude Code has no stdin")?;
         let stdout = child.stdout.take().ok_or("Claude Code has no stdout")?;
         let stderr = child.stderr.take().ok_or("Claude Code has no stderr")?;
@@ -490,6 +486,9 @@ impl AgentAdapter for ClaudeCodeAdapter {
                         // A stop, or the handle dropped (a deleted chat).
                         _ = &mut stop_rx, if kill_at.is_none() => {
                             kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                            // Windows: with everything it started.
+                            #[cfg(windows)]
+                            job.kill();
                             terminate(&mut child);
                             continue;
                         },
@@ -549,6 +548,10 @@ impl AgentAdapter for ClaudeCodeAdapter {
                     }
                 }
                 let clean_exit = matches!(child.wait().await, Ok(status) if status.success());
+                // It ended by itself: what it left running is not ended with it.
+                if kill_at.is_none() {
+                    job.keep();
+                }
                 pending.lock().unwrap().clear();
                 // A stopped process exits with an error on purpose.
                 let tail: Vec<String> = stderr_tail.lock().unwrap().iter().cloned().collect();
@@ -755,14 +758,7 @@ fn small_title(binary: &Path, system_prompt: &str, input: &str) -> Result<String
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
     .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Could not start Claude Code: {e}"))?;
+    let (mut child, _job) = job::spawn(&mut cmd).map_err(|e| format!("Could not start Claude Code: {e}"))?;
     {
         let mut stdin = child.stdin.take().ok_or("Claude Code has no stdin")?;
         write!(stdin, "{input}")
@@ -815,6 +811,7 @@ struct Probe {
     child: std::process::Child,
     stdin: Option<std::process::ChildStdin>,
     replies: std::sync::mpsc::Receiver<Value>,
+    _job: job::Job,
 }
 
 impl Probe {
@@ -838,15 +835,8 @@ impl Probe {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Could not start Claude Code: {e}"))?;
+        let (mut child, _job) = job::spawn(&mut cmd).map_err(|e| format!("Could not start Claude Code: {e}"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().ok_or("Claude Code has no stdout")?;
         // Read on another thread so a silent process can't hang the caller.
@@ -860,7 +850,7 @@ impl Probe {
                 }
             }
         });
-        Ok(Self { child, stdin, replies })
+        Ok(Self { child, stdin, replies, _job })
     }
 
     /// Sends one request and waits for its reply.

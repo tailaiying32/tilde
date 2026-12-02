@@ -1357,15 +1357,15 @@ fn foreground(live: &Live) -> Option<i32> {
 
 /// A running process, as a snapshot of them all lists it.
 #[cfg(windows)]
-struct Process {
-    pid: u32,
-    parent: u32,
-    exe: String,
+pub(crate) struct Process {
+    pub(crate) pid: u32,
+    pub(crate) parent: u32,
+    pub(crate) exe: String,
 }
 
 /// Every running process. Empty if the snapshot can't be taken.
 #[cfg(windows)]
-fn processes() -> Vec<Process> {
+pub(crate) fn processes() -> Vec<Process> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
