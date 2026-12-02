@@ -8,7 +8,7 @@
   import Composer from "./lib/chat/Composer.svelte";
   import SidePanel from "./lib/panel/SidePanel.svelte";
   import ImageViewer from "./lib/ImageViewer.svelte";
-  import Settings from "./lib/Settings.svelte";
+  import Settings, { type SettingsTab } from "./lib/Settings.svelte";
   import Sidebar from "./lib/Sidebar.svelte";
   import TopBar from "./lib/TopBar.svelte";
   import BarIcon from "./lib/BarIcon.svelte";
@@ -25,6 +25,8 @@
     autotestWait,
     browserNavigate,
     checkSetup,
+    connectProvider,
+    disconnectProvider,
     closeSession,
     listModels,
     sideEndAll,
@@ -145,6 +147,36 @@
   let fontSize = $state(prefs.fontSize);
   let setup = $state<SetupInfo | null>(null);
   let showSettings = $state(false);
+  let settingsTab = $state<SettingsTab>("appearance");
+
+  function openSettings(tab?: SettingsTab) {
+    if (tab) settingsTab = tab;
+    showSettings = true;
+  }
+
+  function applySetup(next: SetupInfo) {
+    setup = next;
+    app.agents = inOrder(next.agents);
+    if (app.agents.length && !app.agents.includes(app.defaultAgent)) {
+      app.defaultAgent = app.agents[0];
+      app.defaultModel = startingModel("", app.defaultAgent, models);
+    }
+    if (app.current.items.length === 0 && app.agents.length && !app.agents.includes(app.current.agent)) {
+      app.current.setAgent(app.agents[0], loadPrefs().mode);
+      app.followProject(app.current);
+    }
+  }
+
+  async function onConnectProvider(agent: AgentId) {
+    const next = await connectProvider(agent);
+    applySetup(next);
+    void refreshModels(agent);
+  }
+
+  async function onDisconnectProvider(agent: AgentId) {
+    const next = await disconnectProvider(agent);
+    applySetup(next);
+  }
 
   // Cmd+, (Ctrl+, on Windows) opens settings, as in most apps; Escape closes
   // them. Cmd+N starts a new chat. Cmd+F finds in the view last clicked or
@@ -234,17 +266,13 @@
     await app.refresh();
     // A first chat starts where the last one was, or at home.
     app.current.projectPath = app.projects[0]?.path ?? app.home;
-    setup = await checkSetup();
-    app.agents = inOrder(setup.agents);
-    // A saved pick of an agent that isn't installed falls back to Claude Code.
-    if (!setup.agents.includes(app.defaultAgent) && setup.agents.length) {
-      app.defaultAgent = setup.agents[0];
-      app.defaultModel = startingModel("", app.defaultAgent, models);
-    }
+    const existingUser = localStorage.getItem("tilde.prefs") !== null;
+    const initialSetup = await checkSetup(existingUser);
+    applySetup(initialSetup);
     app.followProject(app.current);
     // Each list starts an agent process: after the first paint, not during
     // it (process starts are slow on Windows). The last lists show meanwhile.
-    const agents = setup.agents;
+    const agents = initialSetup.agents;
     setTimeout(() => agents.forEach((agent) => void refreshModels(agent)), 3000);
     void runSelfTest();
   });
@@ -673,7 +701,12 @@
   <main>
     <!-- Each chat gets its own view, so scroll position and open folds don't leak between chats. -->
     {#key chat.sessionId}
-      <ChatView {chat} problem={setup?.problem ?? null} />
+      <ChatView
+        {chat}
+        problem={setup?.problem ?? null}
+        noProviders={setup !== null && setup.agents.length === 0 && !setup.problem}
+        onOpenProviders={() => openSettings("providers")}
+      />
       <Composer {chat} chats={otherChats} ready={!!setup?.agents.length} agents={app.agents} home={app.home} models={menuModels} allModels={models} focus={app.focusBox} drops={!showSettings && !chat.viewing} onModel={(agent, model) => app.rememberModel(chat, agent, model)} onNew={() => app.newChat()} />
     {/key}
   </main>
@@ -691,7 +724,21 @@
     {/key}
   {/if}
   {#if showSettings}
-    <Settings {app} {models} {shownModels} onModelPick={pickAgentModel} bind:darkTheme bind:lightTheme bind:appearance bind:size bind:fontSize onclose={() => (showSettings = false)} />
+    <Settings
+      {app}
+      {models}
+      {shownModels}
+      onModelPick={pickAgentModel}
+      onConnect={onConnectProvider}
+      onDisconnect={onDisconnectProvider}
+      bind:tab={settingsTab}
+      bind:darkTheme
+      bind:lightTheme
+      bind:appearance
+      bind:size
+      bind:fontSize
+      onclose={() => (showSettings = false)}
+    />
   {/if}
   </div>
 </div>

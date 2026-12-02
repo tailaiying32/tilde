@@ -1,4 +1,5 @@
 mod agent;
+mod bookmarks;
 mod browser;
 mod chats;
 mod diff;
@@ -97,7 +98,10 @@ async fn on_battery() -> bool {
 
 /// The sidebar: every project with its chats.
 #[tauri::command]
-fn sidebar(state: State<'_, AppState>) -> Result<Vec<ProjectRow>, String> {
+async fn sidebar(state: State<'_, AppState>) -> Result<Vec<ProjectRow>, String> {
+    for chat in state.sessions.sync_project_bookmarks().await {
+        state.side.end_chat(&chat);
+    }
     let mut projects = state.store.sidebar()?;
     // A project whose folder was moved or renamed is marked, so the window
     // can offer to be pointed at where it is now.
@@ -344,17 +348,155 @@ fn subscribe(state: State<'_, AppState>, on_event: Channel<Envelope>) {
     *state.channel.lock().unwrap() = Some(on_event);
 }
 
+const CONNECTED_AGENTS_KEY: &str = "connected_agents";
+
+fn canonical_agents(list: &[String]) -> Vec<String> {
+    agent::ALL
+        .iter()
+        .filter(|id| list.iter().any(|x| x == *id))
+        .map(|id| (*id).to_string())
+        .collect()
+}
+
+fn load_connected_agents(store: &Store) -> Option<Vec<String>> {
+    let raw = store.setting(CONNECTED_AGENTS_KEY)?;
+    let parsed: Vec<String> = serde_json::from_str(&raw).ok()?;
+    Some(canonical_agents(&parsed))
+}
+
+fn save_connected_agents(store: &Store, list: &[String]) -> Result<Vec<String>, String> {
+    let canonical = canonical_agents(list);
+    let json = serde_json::to_string(&canonical).map_err(|e| e.to_string())?;
+    store.set_setting(CONNECTED_AGENTS_KEY, &json)?;
+    Ok(canonical)
+}
+
+fn setup_from_agents(agents: &Agents, connected: &[String]) -> SetupInfo {
+    let connected = canonical_agents(connected);
+    let path_for = |id: &str| {
+        connected
+            .iter()
+            .any(|c| c == id)
+            .then(|| agents.binary(id))
+            .flatten()
+    };
+    let claude = path_for(agent::CLAUDE);
+    let codex = path_for(agent::CODEX);
+    let antigravity = path_for(agent::ANTIGRAVITY);
+    let cursor = path_for(agent::CURSOR);
+    let present: Vec<String> = agent::ALL
+        .iter()
+        .filter(|id| match **id {
+            agent::CLAUDE => claude.is_some(),
+            agent::CODEX => codex.is_some(),
+            agent::ANTIGRAVITY => antigravity.is_some(),
+            agent::CURSOR => cursor.is_some(),
+            _ => false,
+        })
+        .map(|id| (*id).to_string())
+        .collect();
+    let shown = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
+    SetupInfo {
+        problem: (!connected.is_empty() && present.is_empty())
+            .then(|| "None of your connected providers could be found. Check Providers in Settings.".into()),
+        binary: shown(claude),
+        cursor: shown(cursor),
+        codex: shown(codex),
+        antigravity: shown(antigravity),
+        agents: present,
+    }
+}
+
 #[tauri::command]
-async fn check_setup(state: State<'_, AppState>) -> Result<SetupInfo, String> {
-    // Runs a login shell; keep it off the main thread.
-    let info = tauri::async_runtime::spawn_blocking(locate::check_setup)
-        .await
-        .map_err(|e| e.to_string())?;
+async fn check_setup(state: State<'_, AppState>, existing_user: Option<bool>) -> Result<SetupInfo, String> {
+    let info = if let Some(saved) = load_connected_agents(&state.store) {
+        tauri::async_runtime::spawn_blocking(move || locate::check_connected(&saved))
+            .await
+            .map_err(|e| e.to_string())?
+    } else if crate::home::app_env_text("AUTOTEST_FOLDER").is_some() {
+        tauri::async_runtime::spawn_blocking(locate::check_setup)
+            .await
+            .map_err(|e| e.to_string())?
+    } else {
+        let has_history = !state.store.sidebar().unwrap_or_default().is_empty()
+            || !state.store.trash().unwrap_or_default().is_empty();
+        if existing_user == Some(true) || has_history {
+            let found = tauri::async_runtime::spawn_blocking(locate::check_setup)
+                .await
+                .map_err(|e| e.to_string())?;
+            save_connected_agents(&state.store, &found.agents)?;
+            found
+        } else {
+            save_connected_agents(&state.store, &[])?;
+            SetupInfo {
+                binary: None,
+                cursor: None,
+                codex: None,
+                antigravity: None,
+                agents: Vec::new(),
+                problem: None,
+            }
+        }
+    };
     state.agents.set_binary(agent::CLAUDE, info.binary.as_ref().map(PathBuf::from));
     state.agents.set_binary(agent::CURSOR, info.cursor.as_ref().map(PathBuf::from));
     state.agents.set_binary(agent::CODEX, info.codex.as_ref().map(PathBuf::from));
     state.agents.set_binary(agent::ANTIGRAVITY, info.antigravity.as_ref().map(PathBuf::from));
     Ok(info)
+}
+
+/// Connects a provider: verifies its CLI is installed, triggers browser sign-in
+/// only if definitely signed out (`is_signed_in() == Some(false)`), persists it,
+/// and returns updated `SetupInfo`.
+#[tauri::command]
+async fn connect_provider(state: State<'_, AppState>, agent: String) -> Result<SetupInfo, String> {
+    if !agent::ALL.contains(&agent.as_str()) {
+        return Err(format!("Unknown provider: {agent}"));
+    }
+    let id = agent.clone();
+    let binary = tauri::async_runtime::spawn_blocking(move || locate::find_agent(&id))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| locate::install_hint(&agent).to_string())?;
+
+    let adapter = state
+        .agents
+        .adapter(&agent)
+        .ok_or_else(|| format!("Unknown provider: {agent}"))?;
+    let check_bin = binary.clone();
+    let signed_in = tauri::async_runtime::spawn_blocking(move || adapter.is_signed_in(&check_bin))
+        .await
+        .map_err(|e| e.to_string())?;
+    if signed_in == Some(false) {
+        let sign_adapter = state
+            .agents
+            .adapter(&agent)
+            .ok_or_else(|| format!("Unknown provider: {agent}"))?;
+        let sign_bin = binary.clone();
+        tauri::async_runtime::spawn_blocking(move || sign_adapter.sign_in(&sign_bin))
+            .await
+            .map_err(|e| e.to_string())??;
+    }
+
+    let mut connected = load_connected_agents(&state.store).unwrap_or_else(|| state.agents.installed());
+    if !connected.iter().any(|c| c == &agent) {
+        connected.push(agent.clone());
+    }
+    let saved = save_connected_agents(&state.store, &connected)?;
+    state.agents.set_binary(&agent, Some(binary));
+    Ok(setup_from_agents(&state.agents, &saved))
+}
+
+#[tauri::command]
+async fn disconnect_provider(state: State<'_, AppState>, agent: String) -> Result<SetupInfo, String> {
+    if !agent::ALL.contains(&agent.as_str()) {
+        return Err(format!("Unknown provider: {agent}"));
+    }
+    let mut connected = load_connected_agents(&state.store).unwrap_or_else(|| state.agents.installed());
+    connected.retain(|c| c != &agent);
+    let saved = save_connected_agents(&state.store, &connected)?;
+    state.agents.set_binary(&agent, None);
+    Ok(setup_from_agents(&state.agents, &saved))
 }
 
 #[tauri::command]
@@ -875,6 +1017,25 @@ async fn browser_reload(state: State<'_, AppState>, chat_id: String, tab: String
     browsers.reload(&chat_id, &tab).await
 }
 
+#[tauri::command]
+async fn browser_resize(
+    state: State<'_, AppState>,
+    chat_id: String,
+    tab: Option<String>,
+    width: Option<f64>,
+    height: Option<f64>,
+    mobile: Option<bool>,
+) -> Result<(), String> {
+    let browsers = state.browsers.clone();
+    browsers.user_resize(&chat_id, tab.as_deref(), width, height, mobile).await
+}
+
+#[tauri::command]
+async fn browser_snapshot(state: State<'_, AppState>, chat_id: String) -> Result<Option<browser::ViewSnapshot>, String> {
+    let browsers = state.browsers.clone();
+    Ok(browsers.view_snapshot(&chat_id).await)
+}
+
 /// A new empty tab in a chat's browser, shown. Returns its id.
 #[tauri::command]
 fn browser_new_tab(state: State<'_, AppState>, chat_id: String) -> String {
@@ -1085,28 +1246,67 @@ fn dev_build() -> bool {
     cfg!(debug_assertions)
 }
 
-/// Shows a picture (a PNG, base64) as the app's Dock icon while it runs. It
-/// lasts until the app quits: the icon the app ships with is never changed
-/// (that would break the app's signature), so the window sets its pick again
-/// at each start. Mac only for now; elsewhere it does nothing.
+/// Shows a picture (a PNG, base64) as the app's Dock icon while it runs, and
+/// saves it for the Dock tile plugin so the picked icon stays in the Dock even
+/// after the app quits. Dev builds keep their hazard-striped runtime icon only
+/// so they never overwrite the release app's saved icon.
 #[tauri::command]
-fn set_app_icon(app: tauri::AppHandle, png: String) -> Result<(), String> {
+fn set_app_icon(app: tauri::AppHandle, state: State<'_, AppState>, png: String, is_default: Option<bool>) -> Result<(), String> {
     let bytes = images::decode_base64(&png)?;
     #[cfg(target_os = "macos")]
-    app.run_on_main_thread(move || {
-        use objc2::AnyThread;
-        use objc2_app_kit::{NSApplication, NSImage};
-        use objc2_foundation::NSData;
-        // SAFETY: this runs on the main thread.
-        let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
-        if let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes)) {
-            // SAFETY: a picture that loaded.
-            unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    {
+        if !cfg!(debug_assertions) {
+            let icon_path = state.sessions.home().root().join("dock-icon.png");
+            if is_default == Some(true) {
+                match std::fs::remove_file(&icon_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            } else {
+                if let Some(parent) = icon_path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let tmp = icon_path.with_file_name(".dock-icon.png.tmp");
+                std::fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
+                if let Err(e) = std::fs::rename(&tmp, &icon_path) {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(e.to_string());
+                }
+            }
         }
-    })
-    .map_err(|e| e.to_string())?;
+        app.run_on_main_thread(move || {
+            use objc2::runtime::AnyObject;
+            use objc2::{AnyThread, msg_send};
+            use objc2_app_kit::{NSApplication, NSImage};
+            use objc2_foundation::{NSData, NSString};
+            // SAFETY: this runs on the main thread.
+            let mtm = unsafe { objc2::MainThreadMarker::new_unchecked() };
+            if let Some(image) = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&bytes)) {
+                // SAFETY: a picture that loaded.
+                unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+            }
+            if !cfg!(debug_assertions) {
+                unsafe {
+                    let center: *mut AnyObject = msg_send![objc2::class!(NSDistributedNotificationCenter), defaultCenter];
+                    if !center.is_null() {
+                        let name = NSString::from_str("com.tailaiying.tilde.iconChanged");
+                        let nil: *const AnyObject = std::ptr::null();
+                        let _: () = msg_send![
+                            center,
+                            postNotificationName: &*name,
+                            object: nil,
+                            userInfo: nil,
+                            deliverImmediately: true
+                        ];
+                    }
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    }
     #[cfg(not(target_os = "macos"))]
-    let _ = (app, bytes);
+    let _ = (app, state, bytes, is_default);
     Ok(())
 }
 
@@ -1600,6 +1800,13 @@ pub fn run() {
             if let tauri::WindowEvent::Focused(true) = event {
                 if let Some(state) = window.try_state::<AppState>() {
                     let sessions = state.sessions.clone();
+                    let side = state.side.clone();
+                    tauri::async_runtime::spawn(async move {
+                        for chat in sessions.sync_project_bookmarks().await {
+                            side.end_chat(&chat);
+                        }
+                    });
+                    let sessions = state.sessions.clone();
                     let wait = SETTLE.saturating_sub(launched().elapsed());
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(wait).await;
@@ -1618,6 +1825,8 @@ pub fn run() {
             remove_skill,
             subscribe,
             check_setup,
+            connect_provider,
+            disconnect_provider,
             sidebar,
             relocate_project,
             load_session,
@@ -1672,6 +1881,8 @@ pub fn run() {
             write_notes,
             browser_navigate,
             browser_reload,
+            browser_resize,
+            browser_snapshot,
             browser_place,
             browser_close,
             browser_new_tab,
@@ -1725,5 +1936,38 @@ pub(crate) fn finish_up(app: &tauri::AppHandle) {
         state.terminals.shutdown();
         state.side.shutdown();
         state.sessions.shutdown(QUIT_WAIT);
+    }
+}
+
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+
+    #[test]
+    fn connected_agents_round_trip_canonical_order() {
+        let dir = std::env::temp_dir().join(format!("tilde-providers-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(load_connected_agents(&store), None);
+
+        let saved = save_connected_agents(
+            &store,
+            &[
+                "cursor".into(),
+                "unknown".into(),
+                "claude-code".into(),
+                "cursor".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(saved, vec!["claude-code".to_string(), "cursor".to_string()]);
+        assert_eq!(load_connected_agents(&store), Some(saved));
+
+        let empty = save_connected_agents(&store, &[]).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(load_connected_agents(&store), Some(vec![]));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

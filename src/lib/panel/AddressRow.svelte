@@ -3,12 +3,133 @@
   // the tab on show, and a way out to the user's own browser.
   import BarIcon from "../BarIcon.svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
+  import { currentMonitor } from "@tauri-apps/api/window";
   import { browserNavigate, browserReload } from "../ipc";
   import type { Chat } from "../state/chat.svelte";
 
-  let { chat }: { chat: Chat } = $props();
+  let {
+    chat,
+    sizeOpen = false,
+    onToggleSize = () => {},
+    onCloseSize = () => {},
+    onResize = () => {},
+  }: {
+    chat: Chat;
+    sizeOpen?: boolean;
+    onToggleSize?: () => void;
+    onCloseSize?: () => void;
+    onResize?: (width: number | null, height: number | null, mobile: boolean | null) => void;
+  } = $props();
+
+  type Preset = {
+    id: string;
+    label: string;
+    width: number | null;
+    height: number | null;
+    mobile: boolean;
+  };
+  type ScreenSize = { width: number; height: number };
+
+  // Matches browser.rs viewport clamp limits (MIN_SIDE / MAX_SIDE).
+  const MIN_SIDE = 240;
+  const MAX_SIDE = 3840;
+
+  const BASE_PRESETS: readonly Preset[] = [
+    { id: "iphone-se", label: "iPhone SE", width: 375, height: 667, mobile: true },
+    { id: "iphone-15", label: "iPhone 15", width: 390, height: 844, mobile: true },
+    { id: "ipad", label: "iPad", width: 768, height: 1024, mobile: true },
+    { id: "laptop", label: "Laptop", width: 1280, height: 800, mobile: false },
+    { id: "desktop", label: "Desktop", width: 1440, height: 900, mobile: false },
+  ];
+
+  function clampSide(n: number): number | null {
+    return n > 0 && Number.isFinite(n) ? Math.min(MAX_SIDE, Math.max(MIN_SIDE, Math.round(n))) : null;
+  }
+
+  function fallbackScreenSize(): ScreenSize | null {
+    if (typeof window === "undefined") return null;
+    const width = clampSide(window.screen?.availWidth ?? 0);
+    const height = clampSide(window.screen?.availHeight ?? 0);
+    return width !== null && height !== null ? { width, height } : null;
+  }
+
+  async function readScreenSize(): Promise<ScreenSize | null> {
+    try {
+      const monitor = await currentMonitor();
+      if (monitor && monitor.scaleFactor > 0) {
+        const logical = monitor.workArea.size.toLogical(monitor.scaleFactor);
+        const width = clampSide(logical.width);
+        const height = clampSide(logical.height);
+        if (width !== null && height !== null) return { width, height };
+      }
+    } catch {
+      // Fall back to window.screen when monitor metadata is unavailable.
+    }
+    return fallbackScreenSize();
+  }
+
+  let screenSize = $state<ScreenSize | null>(fallbackScreenSize());
+  let screenLoaded = false;
+
+  $effect(() => {
+    const open = sizeOpen;
+    if (!open && screenLoaded) return;
+    screenLoaded = true;
+    let cancelled = false;
+    void readScreenSize().then((next) => {
+      if (!cancelled && next) screenSize = next;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const presets = $derived.by<Preset[]>(() => [
+    { id: "fit", label: "Fit", width: null, height: null, mobile: false },
+    ...(screenSize ? [{ id: "screen", label: "Screen", width: screenSize.width, height: screenSize.height, mobile: false }] : []),
+    ...BASE_PRESETS,
+  ]);
 
   const page = $derived(chat.browser);
+  let sizeBox = $state<HTMLElement>();
+  const sizeLabel = $derived.by(() => {
+    if (page?.width) {
+      const dims = `${page.width}×${page.height ?? "auto"}`;
+      return page.mobile ? `${dims} · mobile` : dims;
+    }
+    return page?.mobile ? "fit · mobile" : "fit";
+  });
+
+  const activePresetId = $derived.by(() => {
+    const w = page?.width ?? null;
+    const h = page?.height ?? null;
+    if (w === null) return "fit";
+    const match = presets.find(
+      (p) => p.width !== null && ((w === p.width && h === p.height) || (w === p.height && h === p.width)),
+    );
+    return match?.id ?? null;
+  });
+
+  $effect(() => {
+    if (!sizeOpen || !sizeBox) return;
+    const box = sizeBox;
+    const away = (e: PointerEvent) => {
+      if (!box.contains(e.target as Node)) onCloseSize();
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        onCloseSize();
+      }
+    };
+    window.addEventListener("pointerdown", away, true);
+    window.addEventListener("keydown", escape, true);
+    return () => {
+      window.removeEventListener("pointerdown", away, true);
+      window.removeEventListener("keydown", escape, true);
+    };
+  });
   let address = $state("");
   let editing = $state(false);
   /** The click that focused the box; its mouseup would otherwise undo select-all. */
@@ -118,7 +239,61 @@
     autocomplete="off"
     placeholder="Type a url"
   />
+  <div class="size-picker" bind:this={sizeBox}>
     <button
+      class="size-chip"
+      class:active={sizeOpen || !!page?.width || !!page?.mobile}
+      aria-haspopup="menu"
+      aria-expanded={sizeOpen}
+      title="Viewport size"
+      onclick={onToggleSize}
+    >
+      {sizeLabel} ▾
+    </button>
+    {#if sizeOpen}
+      <div class="size-menu" role="menu">
+        {#each presets as preset (preset.id)}
+          {@const active = activePresetId === preset.id}
+          <button
+            class="size-item"
+            class:on={active}
+            role="menuitemradio"
+            aria-checked={active}
+            onclick={() => onResize(preset.width, preset.height, preset.mobile)}
+          >
+            <span class="mark">{active ? "(•)" : "( )"}</span>
+            <span class="size-name">{preset.label}</span>
+            {#if preset.width}
+              <span class="dims">{preset.width}×{preset.height}</span>
+            {/if}
+          </button>
+        {/each}
+        <div class="size-sep"></div>
+        {#if page?.width && page?.height}
+          <button
+            class="size-item"
+            role="menuitem"
+            onclick={() => page?.width && page?.height && onResize(page.height, page.width, page.mobile ?? false)}
+          >
+            <span class="mark">⇄  </span>
+            <span class="size-name">rotate</span>
+            <span class="dims">{page.height}×{page.width}</span>
+          </button>
+        {/if}
+        <button
+          class="size-item"
+          class:on={!!page?.mobile}
+          role="menuitemcheckbox"
+          aria-checked={!!page?.mobile}
+          onclick={() => onResize(page?.width ?? null, page?.height ?? null, !(page?.mobile ?? false))}
+        >
+          <span class="mark">{page?.mobile ? "[x]" : "[ ]"}</span>
+          <span class="size-name">mobile</span>
+        </button>
+      </div>
+    {/if}
+  </div>
+  <button
     class="icon"
     class:off={!page?.url}
     title="Open in browser"
@@ -143,6 +318,67 @@
   }
   .icon {
     display: flex;
+  }
+  .size-picker {
+    position: relative;
+    flex-shrink: 0;
+  }
+  .size-chip {
+    display: block;
+    white-space: nowrap;
+    color: var(--faint);
+    font-size: var(--meta-size, inherit);
+  }
+  .size-chip.active {
+    color: var(--accent);
+  }
+  .size-menu {
+    position: absolute;
+    top: calc(100% + var(--gap) * 0.4);
+    right: 0;
+    z-index: 20;
+    min-width: 24ch;
+    display: flex;
+    flex-direction: column;
+    padding: calc(var(--gap) * 0.4) 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+    font-size: var(--meta-size, inherit);
+  }
+  .size-item {
+    display: flex;
+    align-items: baseline;
+    gap: 1.5ch;
+    padding: 0 2ch;
+    text-align: left;
+    color: var(--dim);
+  }
+  .size-item:hover {
+    color: var(--fg);
+    background: var(--line);
+  }
+  .size-item.on {
+    color: var(--bright);
+  }
+  .mark {
+    width: 3ch;
+    flex-shrink: 0;
+    color: var(--faint);
+    white-space: pre;
+  }
+  .size-item.on .mark {
+    color: var(--accent);
+  }
+  .size-name {
+    flex: 1;
+  }
+  .dims {
+    color: var(--faint);
+  }
+  .size-sep {
+    margin: calc(var(--gap) * 0.4) 0;
+    border-top: 1px solid var(--line);
   }
   .icon.off {
     visibility: hidden;

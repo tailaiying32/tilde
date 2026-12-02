@@ -185,6 +185,22 @@ impl AgentAdapter for AntigravityAdapter {
         acp_sync::small_answer(binary, &how, &prompt, |id| self.forget_session(id))
     }
 
+    fn is_signed_in(&self, binary: &Path) -> Option<bool> {
+        let folder = std::env::temp_dir();
+        let mut rpc = SyncRpc::start(binary, &["acp"], LABEL, &folder).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        match rpc.open_session(json!({}), &folder, deadline) {
+            Ok(session) => {
+                if let Some(id) = session["sessionId"].as_str() {
+                    drop(rpc);
+                    self.forget_session(id);
+                }
+                Some(true)
+            }
+            Err(e) => acp_sync::is_auth_error(&e).then_some(false),
+        }
+    }
+
     /// ACP's own sign-in: Antigravity opens the browser and answers once
     /// the user has signed in with Google. (`agy acp --login` instead wants
     /// a code pasted back into a terminal.)

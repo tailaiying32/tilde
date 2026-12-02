@@ -5,18 +5,72 @@
   // top, shrunk, when Claude gave it a window size) whenever
   // this view is on screen and nothing is drawn over it; otherwise the core
   // parks it out of sight at the same size, so Claude still sees it as shown.
-  import { onDestroy } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import FindBar from "../FindBar.svelte";
   import type { Searcher } from "../find";
-  import { browserFind, browserPlace, type BrowserRect } from "../ipc";
+  import { browserFind, browserPlace, browserResize, browserSnapshot, type BrowserRect } from "../ipc";
   import AddressRow from "./AddressRow.svelte";
   import type { Chat } from "../state/chat.svelte";
 
   let { chat, covered }: { chat: Chat; covered: boolean } = $props();
 
   const page = $derived(chat.browser);
+  let sizeOpen = $state(false);
+  let frozen = $state<{ src: string; x: number; y: number; width: number; height: number } | null>(null);
+  let menuSeq = 0;
   let view = $state<HTMLElement>();
   let slot = $state<HTMLElement>();
+
+  function closeSizeMenu(clearImmediately = false) {
+    menuSeq++;
+    sizeOpen = false;
+    if (clearImmediately || !frozen || covered || !page) frozen = null;
+  }
+
+  $effect(() => {
+    if (covered) untrack(() => closeSizeMenu(true));
+  });
+
+  $effect(() => {
+    void [chat.sessionId, page?.id];
+    untrack(() => closeSizeMenu(true));
+  });
+
+  /** Resolves after the next frame has been drawn. */
+  function painted(): Promise<void> {
+    return new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+  }
+
+  async function toggleSizeMenu() {
+    if (sizeOpen) {
+      closeSizeMenu();
+      return;
+    }
+    const mine = ++menuSeq;
+    if (page?.url) {
+      const snap = await browserSnapshot(chat.sessionId).catch(() => null);
+      if (mine !== menuSeq || covered) return;
+      if (snap) {
+        const src = `data:image/png;base64,${snap.png_b64}`;
+        const img = new Image();
+        img.src = src;
+        await img.decode().catch(() => {});
+        if (mine !== menuSeq || covered) return;
+        frozen = { src, x: snap.x, y: snap.y, width: snap.width, height: snap.height };
+        // Park the live page only once the still is on screen; parking first
+        // shows the empty panel for a frame or two (a flash).
+        await tick();
+        await painted();
+        if (mine !== menuSeq || covered) return;
+      }
+    }
+    sizeOpen = true;
+  }
+
+  async function handleResize(width: number | null, height: number | null, mobile: boolean | null) {
+    await browserResize(chat.sessionId, page?.id ?? null, width, height, mobile).catch(() => {});
+    closeSizeMenu();
+  }
 
   function browserSearcher(chatId: string): Searcher {
     return {
@@ -31,19 +85,30 @@
   }
 
   // ---- Placing the page over the slot ----
-  const visible = $derived(!covered && page !== null);
+  const visible = $derived(!covered && !sizeOpen && page !== null);
   let frame = 0;
   let last = "";
 
   function place() {
     frame = 0;
-    if (!slot || !page) return;
+    if (!slot || !page) {
+      frozen = null;
+      return;
+    }
     const r = slot.getBoundingClientRect();
     const rect: BrowserRect = { x: r.left, y: r.top, width: r.width, height: r.height };
     const key = JSON.stringify([rect, visible]);
-    if (key === last) return;
+    if (key === last) {
+      if (visible && !sizeOpen) frozen = null;
+      return;
+    }
     last = key;
-    void browserPlace(chat.sessionId, rect, visible).catch(() => {});
+    const showing = visible;
+    void browserPlace(chat.sessionId, rect, showing)
+      .catch(() => {})
+      .finally(() => {
+        if (showing && !sizeOpen) frozen = null;
+      });
   }
 
   /** At most once a frame, however often the layout moves. */
@@ -81,7 +146,13 @@
 </script>
 
 <div class="browser-view" bind:this={view}>
-<AddressRow {chat} />
+<AddressRow
+  {chat}
+  {sizeOpen}
+  onToggleSize={toggleSizeMenu}
+  onCloseSize={() => closeSizeMenu()}
+  onResize={handleResize}
+/>
 <!-- Inline so the native child web view over `slot` never paints over the find bar. -->
 {#key page?.id}
   <FindBar inline root={view} searcher={() => browserSearcher(chat.sessionId)} />
@@ -90,7 +161,19 @@
 {#if chat.browserProblem}
   <div class="problem">{chat.browserProblem}</div>
 {/if}
-<div class="slot" bind:this={slot}></div>
+<div class="slot" bind:this={slot}>
+  {#if frozen}
+    <img
+      class="frozen"
+      src={frozen.src}
+      alt=""
+      style:left="{frozen.x}px"
+      style:top="{frozen.y}px"
+      style:width="{frozen.width}px"
+      style:height="{frozen.height}px"
+    />
+  {/if}
+</div>
 </div>
 
 <style>
@@ -107,7 +190,14 @@
   }
   /* The page sits over this space: the whole panel. */
   .slot {
+    position: relative;
+    overflow: hidden;
     flex: 1;
     min-height: 0;
+  }
+  .frozen {
+    position: absolute;
+    pointer-events: none;
+    user-select: none;
   }
 </style>

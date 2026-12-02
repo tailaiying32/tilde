@@ -168,6 +168,22 @@ impl AgentAdapter for CursorAdapter {
         acp_sync::small_answer(binary, &how, &prompt, |id| self.forget_session(id))
     }
 
+    fn is_signed_in(&self, binary: &Path) -> Option<bool> {
+        let folder = std::env::temp_dir();
+        let mut rpc = SyncRpc::start(binary, &["acp"], "Cursor", &folder).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        match rpc.open_session(client_meta(), &folder, deadline) {
+            Ok(session) => {
+                if let Some(id) = session["sessionId"].as_str() {
+                    drop(rpc);
+                    self.forget_session(id);
+                }
+                Some(true)
+            }
+            Err(e) => acp_sync::is_auth_error(&e).then_some(false),
+        }
+    }
+
     fn sign_in(&self, binary: &Path) -> Result<(), String> {
         acp_sync::sign_in(binary, &["login"], "Cursor", SIGN_IN_TIMEOUT)
     }

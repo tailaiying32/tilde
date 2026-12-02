@@ -25,6 +25,8 @@ pub struct GitState {
     pub ahead: u32,
     /// Commits on `origin/<base>` this branch doesn't have, as of the last fetch.
     pub behind: u32,
+    /// Commits on the branch's upstream (`@{u}`) not yet pulled.
+    pub behind_upstream: u32,
     /// A merge is half done (stopped on clashes).
     pub merging: bool,
     /// Files with unresolved clashes.
@@ -45,6 +47,14 @@ pub struct GitState {
 pub enum CatchUp {
     Clean,
     /// Stopped on clashes in these files; the merge is left half done.
+    Clash(Vec<String>),
+}
+
+/// How syncing a branch with its `origin` counterpart went.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncOutcome {
+    Clean { pulled: u32, pushed: u32 },
+    /// Pulling remote commits stopped on clashes; the merge is left half done.
     Clash(Vec<String>),
 }
 
@@ -104,6 +114,7 @@ pub fn state(dir: &Path, base_hint: Option<&str>, github: bool) -> Result<GitSta
         Some(b) if exists(dir, &format!("refs/remotes/origin/{b}")) => count(dir, &format!("HEAD..origin/{b}")),
         _ => 0,
     };
+    let behind_upstream = if upstream { count(dir, "HEAD..@{u}") } else { 0 };
     let unmerged = match &base {
         Some(b) if exists(dir, &format!("refs/remotes/origin/{b}")) => count(dir, &format!("origin/{b}..HEAD")),
         Some(b) if exists(dir, &format!("refs/heads/{b}")) => count(dir, &format!("{b}..HEAD")),
@@ -118,6 +129,7 @@ pub fn state(dir: &Path, base_hint: Option<&str>, github: bool) -> Result<GitSta
         upstream,
         ahead,
         behind,
+        behind_upstream,
         merging,
         clashes: if merging { clashes(dir) } else { Vec::new() },
         unmerged,
@@ -142,6 +154,55 @@ pub fn commit(dir: &Path, message: &str) -> Result<String, String> {
 /// Pushes the branch to `origin` and sets it as the upstream.
 pub fn push(dir: &Path, branch: &str) -> Result<(), String> {
     git(dir, ["push", "-q", "-u", "origin", branch]).map(|_| ())
+}
+
+fn remote_tracking_ref(dir: &Path, branch: &str) -> Option<String> {
+    if exists(dir, "@{u}") {
+        Some("@{u}".to_string())
+    } else {
+        let remote_branch = format!("origin/{branch}");
+        exists(dir, &remote_branch).then_some(remote_branch)
+    }
+}
+
+fn unpushed_commits(dir: &Path) -> u32 {
+    if exists(dir, "@{u}") {
+        count(dir, "@{u}..HEAD")
+    } else if exists(dir, "HEAD") {
+        git(dir, ["rev-list", "--count", "HEAD", "--not", "--remotes=origin"])
+            .ok()
+            .and_then(|n| n.trim().parse().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Fetches `origin`, merges any unpulled upstream commits into `branch` (leaving
+/// clashes half-merged for the user to resolve or cancel), then pushes unpushed
+/// commits (or sets upstream for a new branch).
+pub fn sync(dir: &Path, branch: &str) -> Result<SyncOutcome, String> {
+    git(dir, ["fetch", "-q", "origin"])?;
+    let pulled = if let Some(remote_ref) = remote_tracking_ref(dir, branch) {
+        let n = count(dir, &format!("HEAD..{remote_ref}"));
+        if n > 0 {
+            if let Err(e) = git(dir, ["merge", "-q", "--no-edit", &remote_ref]) {
+                let files = clashes(dir);
+                if files.is_empty() {
+                    return Err(e);
+                }
+                return Ok(SyncOutcome::Clash(files));
+            }
+        }
+        n
+    } else {
+        0
+    };
+    let pushed = unpushed_commits(dir);
+    if pushed > 0 || !exists(dir, "@{u}") {
+        push(dir, branch)?;
+    }
+    Ok(SyncOutcome::Clean { pulled, pushed })
 }
 
 /// Fetches `origin` and, if the branch is behind `origin/<base>`, merges that
@@ -225,14 +286,19 @@ mod tests {
         fn write(&self, rel: &str, text: &str) {
             std::fs::write(self.root.join(rel), text).unwrap();
         }
-        /// A second clone that lands a commit on origin's main.
-        fn land_on_main(&self, file: &str, text: &str) {
+        /// A second clone that lands a commit on `branch` at origin.
+        fn land_on(&self, branch: &str, file: &str, text: &str) {
             let other = self.dir.join(format!("other-{}", uuid::Uuid::new_v4().simple()));
-            git(&self.dir, ["clone", "-q", self.origin.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
+            git(&self.dir, ["clone", "-q", "-b", branch, self.origin.to_str().unwrap(), other.to_str().unwrap()]).unwrap();
             self.setup(&other);
             std::fs::write(other.join(file), text).unwrap();
-            git(&other, ["commit", "-qam", "theirs"]).unwrap();
-            git(&other, ["push", "-q", "origin", "main"]).unwrap();
+            git(&other, ["add", "-A"]).unwrap();
+            git(&other, ["commit", "-qm", "theirs"]).unwrap();
+            git(&other, ["push", "-q", "origin", branch]).unwrap();
+        }
+        /// A second clone that lands a commit on origin's main.
+        fn land_on_main(&self, file: &str, text: &str) {
+            self.land_on("main", file, text);
         }
     }
 
@@ -321,5 +387,45 @@ mod tests {
 
         pull_ff(&repo.root, "main").unwrap();
         assert_eq!(std::fs::read_to_string(repo.root.join("a.txt")).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn sync_pulls_merges_and_pushes_cleanly() {
+        let repo = Repo::new();
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("mine.txt", "mine\n");
+        commit(&repo.root, "mine").unwrap();
+        assert_eq!(sync(&repo.root, "feature").unwrap(), SyncOutcome::Clean { pulled: 0, pushed: 1 });
+        let s = state(&repo.root, Some("main"), true).unwrap();
+        assert!(s.upstream);
+        assert_eq!((s.ahead, s.behind_upstream), (0, 0));
+
+        repo.land_on("feature", "theirs.txt", "theirs\n");
+        repo.write("mine2.txt", "mine2\n");
+        commit(&repo.root, "mine2").unwrap();
+        assert_eq!(sync(&repo.root, "feature").unwrap(), SyncOutcome::Clean { pulled: 1, pushed: 2 });
+        let s = state(&repo.root, Some("main"), true).unwrap();
+        assert_eq!((s.ahead, s.behind_upstream), (0, 0));
+        assert_eq!(std::fs::read_to_string(repo.root.join("theirs.txt")).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn sync_stops_on_clashes_without_pushing() {
+        let repo = Repo::new();
+        repo.git(&["checkout", "-q", "-b", "feature"]);
+        repo.write("shared.txt", "base\n");
+        commit(&repo.root, "base").unwrap();
+        push(&repo.root, "feature").unwrap();
+
+        repo.land_on("feature", "shared.txt", "theirs\n");
+        repo.write("shared.txt", "mine\n");
+        commit(&repo.root, "mine").unwrap();
+
+        assert_eq!(sync(&repo.root, "feature").unwrap(), SyncOutcome::Clash(vec!["shared.txt".into()]));
+        let s = state(&repo.root, Some("main"), true).unwrap();
+        assert!(s.merging);
+        assert_eq!(s.clashes, vec!["shared.txt".to_string()]);
+        assert_eq!(s.behind_upstream, 1);
+        assert_eq!(s.ahead, 1);
     }
 }

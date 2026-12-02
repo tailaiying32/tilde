@@ -632,6 +632,48 @@ impl AgentAdapter for ClaudeCodeAdapter {
         small_title(binary, BATCH_PROMPT, &batch_input(ask, agents))
     }
 
+    fn is_signed_in(&self, binary: &Path) -> Option<bool> {
+        use std::io::Read;
+        if let Ok(mut probe) = Probe::start(binary, &std::env::temp_dir()) {
+            if let Some(reply) = probe.ask("auth", json!({ "subtype": "initialize" }), Duration::from_secs(10)) {
+                let acct = &reply["response"]["response"]["account"];
+                if ["email", "subscriptionType", "tokenSource", "apiKeySource", "organization"]
+                    .iter()
+                    .any(|k| acct[k].as_str().is_some_and(|s| !s.trim().is_empty()))
+                {
+                    return Some(true);
+                }
+            }
+        }
+        // Fallback only when `initialize` didn't confirm an account; only an explicit `loggedIn: false` opens browser login.
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(["auth", "status", "--json"])
+            .current_dir(std::env::temp_dir())
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stdout.read_to_string(&mut text);
+            let _ = tx.send(text);
+        });
+        let out = rx.recv_timeout(Duration::from_secs(5)).ok();
+        let _ = child.kill();
+        let _ = child.wait();
+        let v: Value = serde_json::from_str(out?.trim()).ok()?;
+        v["loggedIn"].as_bool()
+    }
+
     fn sign_in(&self, binary: &Path) -> Result<(), String> {
         use std::io::Read;
         let mut cmd = std::process::Command::new(binary);

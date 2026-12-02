@@ -16,9 +16,14 @@ use crate::worktree::{git, git_cmd, resolve};
 const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Files over these limits start collapsed until the user asks to expand them.
-const LARGE_LINES: u32 = 5_000;
-const LARGE_BYTES: u64 = 250_000;
-const LOCKFILE_LINES: u32 = 500;
+const LARGE_LINES: u32 = 1_500;
+const LARGE_BYTES: u64 = 150_000;
+const LOCKFILE_LINES: u32 = 300;
+/// Total changed lines eagerly returned in a multi-file diff before remaining files defer until scrolled into view.
+const MAX_EAGER_LINES: u32 = 4_000;
+/// Line/patch limits in multi-file diffs so minified or huge generated blobs never freeze the UI.
+const MAX_LINE_BYTES: usize = 4_000;
+const MAX_FILE_PATCH_BYTES: usize = 200_000;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -54,6 +59,8 @@ pub struct DiffFile {
     pub status: String,
     pub binary: bool,
     pub large: bool,
+    #[serde(default)]
+    pub deferred: bool,
     pub added: u32,
     pub removed: u32,
     pub hunks: Vec<DiffHunk>,
@@ -337,6 +344,7 @@ pub fn compute_diff(
     let mut paths_to_diff: Vec<String> = Vec::new();
     let mut total_added = 0u32;
     let mut total_removed = 0u32;
+    let mut eager_lines = 0u32;
 
     for entry in entries {
         if let Some(only) = single_file {
@@ -356,10 +364,21 @@ pub fn compute_diff(
         } else {
             changed_lines > LARGE_LINES
                 || (is_lockfile(&entry.path) && changed_lines > LOCKFILE_LINES)
-                || (entry.status != "deleted" && !stat.binary && file_size(&disk_path) > LARGE_BYTES && changed_lines > 400)
+                || (entry.status != "deleted" && !stat.binary && file_size(&disk_path) > LARGE_BYTES)
+        };
+        let is_deferred = if single_file.is_none() && !stat.binary && !is_large {
+            let cost = changed_lines.max(1);
+            if eager_lines > 0 && eager_lines.saturating_add(cost) > MAX_EAGER_LINES {
+                true
+            } else {
+                eager_lines = eager_lines.saturating_add(cost);
+                false
+            }
+        } else {
+            false
         };
 
-        if !stat.binary && !is_large {
+        if !stat.binary && !is_large && !is_deferred {
             if let Some(old) = &entry.old_path {
                 paths_to_diff.push(old.clone());
             }
@@ -372,6 +391,7 @@ pub fn compute_diff(
             status: entry.status,
             binary: stat.binary,
             large: is_large,
+            deferred: is_deferred,
             added: stat.added,
             removed: stat.removed,
             hunks: Vec::new(),
@@ -406,6 +426,9 @@ pub fn compute_diff(
                 if p.binary {
                     file.binary = true;
                     file.hunks.clear();
+                } else if single_file.is_none() && exceeds_patch_limits(&p.hunks) {
+                    file.large = true;
+                    file.hunks.clear();
                 } else {
                     file.hunks = p.hunks;
                 }
@@ -421,6 +444,22 @@ pub fn compute_diff(
         total_added,
         total_removed,
     })
+}
+
+fn exceeds_patch_limits(hunks: &[DiffHunk]) -> bool {
+    let mut total_bytes = 0usize;
+    for h in hunks {
+        for l in &h.lines {
+            if l.text.len() > MAX_LINE_BYTES {
+                return true;
+            }
+            total_bytes = total_bytes.saturating_add(l.text.len());
+            if total_bytes > MAX_FILE_PATCH_BYTES {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Validates that `rel_path` stays strictly inside `top`, returning the safe path.
@@ -1001,5 +1040,34 @@ mod tests {
         // Fresh mtime succeeds
         write_repo_file(&repo.root, "a.txt", "fresh\n", Some(new_mtime)).unwrap();
         assert_eq!(std::fs::read_to_string(repo.root.join("a.txt")).unwrap(), "fresh\n");
+    }
+
+    #[test]
+    fn marks_one_line_minified_files_large_and_defers_overflow_files() {
+        let repo = Repo::new("large-deferred");
+        // Single-line 200KB minified bundle must be caught as large even with only 1 changed line.
+        let minified = format!("var a='{}';\n", "x".repeat(200_000));
+        std::fs::write(repo.root.join("bundle.min.js"), minified).unwrap();
+
+        // Four 1,200-line files: each under LARGE_LINES (1,500), but together over MAX_EAGER_LINES (4,000).
+        let chunk: String = (0..1_200).map(|i| format!("line {i}\n")).collect();
+        for name in ["f1.txt", "f2.txt", "f3.txt", "f4.txt"] {
+            std::fs::write(repo.root.join(name), &chunk).unwrap();
+        }
+
+        let diff = compute_diff(&repo.root, Some("main"), &DiffScope::Uncommitted, None, false).unwrap();
+        let min = diff.files.iter().find(|f| f.path == "bundle.min.js").unwrap();
+        assert!(min.large && min.hunks.is_empty());
+
+        let f1 = diff.files.iter().find(|f| f.path == "f1.txt").unwrap();
+        let f4 = diff.files.iter().find(|f| f.path == "f4.txt").unwrap();
+        assert!(!f1.deferred && !f1.hunks.is_empty());
+        assert!(f4.deferred && f4.hunks.is_empty());
+
+        // Single-file demand loads both large and deferred files cleanly.
+        let single_min = compute_diff(&repo.root, Some("main"), &DiffScope::Uncommitted, Some("bundle.min.js"), false).unwrap();
+        assert!(!single_min.files[0].large && !single_min.files[0].hunks.is_empty());
+        let single_f4 = compute_diff(&repo.root, Some("main"), &DiffScope::Uncommitted, Some("f4.txt"), false).unwrap();
+        assert!(!single_f4.files[0].deferred && !single_f4.files[0].hunks.is_empty());
     }
 }

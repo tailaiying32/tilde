@@ -14,7 +14,12 @@
   import FindBar from "../FindBar.svelte";
   import { domSearcher } from "../find";
 
-  let { chat, problem }: { chat: Chat; problem: string | null } = $props();
+  let {
+    chat,
+    problem,
+    noProviders = false,
+    onOpenProviders,
+  }: { chat: Chat; problem: string | null; noProviders?: boolean; onOpenProviders?: () => void } = $props();
 
   // Opens another chat by the start of its ID. A side chat can't, and there
   // chat names are plain text.
@@ -207,6 +212,16 @@
   <div class="content chat-comments" bind:this={content}>
     {#if problem}
       <div class="row"><span class="marker bad">!</span><div class="body bad">{problem}</div></div>
+    {:else if noProviders && chat.items.length === 0}
+      <div class="row">
+        <span class="marker dim">○</span>
+        <div class="body dim">
+          No providers connected.
+          {#if onOpenProviders}
+            <button class="open link-btn" onclick={onOpenProviders}>Add a provider</button>
+          {/if}
+        </div>
+      </div>
     {/if}
 
     {#if hidden > 0}
@@ -440,6 +455,10 @@
   .open {
     text-decoration: underline;
     text-underline-offset: 0.2em;
+  }
+  .link-btn {
+    margin-left: 1ch;
+    color: var(--fg);
   }
   /* A page line stays on one line: a long address is cut short with "…"
      (a click still copies all of it) and "open browser" stays in view. */

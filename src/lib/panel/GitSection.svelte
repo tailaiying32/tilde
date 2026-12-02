@@ -21,28 +21,38 @@
   let message = $state("");
   let title = $state("");
   let body = $state("");
+  let clashSource = $state<"base" | "upstream">("base");
 
   $effect(() => {
     shown = git !== null;
   });
 
-  // Another chat: nothing typed or said here carries over.
+  $effect(() => {
+    if (!git?.merging) clashSource = "base";
+  });
+
+  // Another chat: nothing typed or said here carries over. Its last known
+  // state shows at once while a fresh one is asked for.
   $effect(() => {
     void chat.sessionId;
-    git = null;
+    git = chat.gitCache;
     error = message = title = body = "";
     picked = null;
     menuOpen = false;
+    clashSource = "base";
   });
 
   let asked = 0;
   async function refresh(): Promise<void> {
     const mine = ++asked;
+    const of = chat;
     try {
-      const now = await gitState(chat.sessionId);
-      if (mine === asked) git = now;
+      const now = await gitState(of.sessionId);
+      of.gitCache = now;
+      if (mine === asked && of === chat) git = now;
     } catch {
-      if (mine === asked) git = null;
+      of.gitCache = null;
+      if (mine === asked && of === chat) git = null;
     }
   }
 
@@ -70,10 +80,11 @@
   const can = $derived.by((): Record<GitAction, boolean> => {
     const g = git;
     if (!g || !g.branch) {
-      return { commit: false, push: false, open_pr: false, merge: false, abort_merge: false, pull_main: false };
+      return { commit: false, sync: false, push: false, open_pr: false, merge: false, abort_merge: false, pull_main: false };
     }
     return {
       commit: g.changed > 0 && !g.merging,
+      sync: g.has_remote && !g.merging,
       push: g.has_remote && g.ahead > 0 && !g.merging,
       open_pr:
         g.github && !!g.base && !onBase && !openPr && g.upstream && g.ahead === 0 && g.unmerged > 0 && mergedPr?.head !== g.head,
@@ -89,7 +100,7 @@
   const next = $derived.by((): GitAction | null => {
     if (!git || git.merging) return null;
     if (can.commit) return "commit";
-    if (can.push) return "push";
+    if (can.sync && (git.ahead > 0 || git.behind_upstream > 0)) return "sync";
     if (can.open_pr) return "open_pr";
     // A draft shows merge greyed out: ready it on GitHub first.
     if (can.merge || (openPr?.state === "draft" && draftWaits())) return "merge";
@@ -97,18 +108,29 @@
     return null;
   });
   const action = $derived(picked && can[picked] ? picked : next);
+  const clashTarget = $derived(clashSource === "upstream" ? `origin/${git?.branch ?? "branch"}` : (git?.base ?? "main"));
 
   const LABEL: Record<GitAction, string> = {
     commit: "commit",
+    sync: "sync",
     push: "push",
     open_pr: "open PR",
     merge: "merge",
     abort_merge: "cancel merge",
     pull_main: "pull main",
   };
-  const MENU: GitAction[] = ["commit", "push", "open_pr", "merge", "pull_main"];
-  const label = (a: GitAction) =>
-    a === "pull_main" && git?.base ? `pull ${git.base}` : a === "merge" && openPr?.state === "draft" ? "merge (draft)" : LABEL[a];
+  const MENU: GitAction[] = ["commit", "sync", "push", "open_pr", "merge", "pull_main"];
+  function label(a: GitAction): string {
+    if (a === "sync" && git) {
+      const parts: string[] = [];
+      if (git.behind_upstream > 0) parts.push(`↓${git.behind_upstream}`);
+      if (git.ahead > 0) parts.push(`↑${git.ahead}`);
+      return parts.length ? `sync ${parts.join(" ")}` : "sync";
+    }
+    if (a === "pull_main" && git?.base) return `pull ${git.base}`;
+    if (a === "merge" && openPr?.state === "draft") return "merge (draft)";
+    return LABEL[a];
+  }
 
   // A PR title starts as the last commit's first line.
   $effect(() => {
@@ -130,11 +152,14 @@
       const outcome = await gitAction(chat.sessionId, what, text, what === "open_pr" ? body : undefined);
       if (outcome.kind === "done") {
         git = outcome.state;
+        chat.gitCache = outcome.state;
         if (what === "commit") message = "";
         if (what === "open_pr") title = body = "";
         picked = null;
+        clashSource = "base";
         chat.bumpDiff();
       } else {
+        clashSource = what === "sync" ? "upstream" : "base";
         await refresh();
       }
     } catch (e) {
@@ -148,7 +173,7 @@
     if (!git) return;
     const files = git.clashes.join(", ");
     void chat.send(
-      `Merging ${git.base ?? "main"} into this branch clashed in: ${files}. Resolve the clashes, commit the merge, and push.`,
+      `Merging ${clashTarget} into this branch clashed in: ${files}. Resolve the clashes, commit the merge, and push.`,
       [],
     );
   }
@@ -201,7 +226,7 @@
       <span>{git.branch ? shortBranch(git.branch) : "detached"}</span>
     </div>
     <!-- One line each, marked in a column like tasks and subagents. -->
-    {#if git.changed || git.ahead || (git.behind && git.base) || pr}
+    {#if git.changed || git.ahead || git.behind_upstream || ((!onBase || !git.upstream) && git.behind && git.base) || pr}
       <div>
         {#if git.changed}
           <div class="line">
@@ -214,7 +239,10 @@
         {#if git.ahead}
           <div class="line"><span class="mark">↑</span><span>{plural(git.ahead, "commit")} not pushed</span></div>
         {/if}
-        {#if git.behind && git.base}
+        {#if git.behind_upstream}
+          <div class="line"><span class="mark">↓</span><span>{plural(git.behind_upstream, "commit")} to pull</span></div>
+        {/if}
+        {#if (!onBase || !git.upstream) && git.behind && git.base}
           <div class="line"><span class="mark">↓</span><span>{git.behind} behind {git.base}</span></div>
         {/if}
         {#if pr}
@@ -229,7 +257,7 @@
     {#if git.merging && git.clashes.length && !chat.busy}
       <!-- Laid out like the chat's approval cards. -->
       <div class="card" role="alertdialog">
-        <div class="dim"><span class="accent">clash</span> · merging {git.base ?? "main"} into this branch</div>
+        <div class="dim"><span class="accent">clash</span> · merging {clashTarget} into this branch</div>
         <div>
           {#each git.clashes as file (file)}
             <div class="line"><span class="mark bad">!</span><span class="bright">{file}</span></div>

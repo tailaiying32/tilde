@@ -1,7 +1,10 @@
+<script module lang="ts">
+  export type SettingsTab = "appearance" | "providers" | "usage" | "workspace" | "trash";
+</script>
+
 <script lang="ts">
   // Settings, drawn over everything but the sidebar: top bar, chat and side panel. A choice applies at once and
-  // is remembered. Also home to things that aren't part of the work at hand,
-  // like the trash.
+  // is remembered. Organized by category into Appearance, Providers, Usage, Workspace, and Trash.
   import BarIcon from "./BarIcon.svelte";
   import FindBar from "./FindBar.svelte";
   import Preferences from "./Preferences.svelte";
@@ -23,6 +26,7 @@
     pickFolder,
     removeBrowserSite,
     removeSkill,
+    signIn,
     type AgentId,
     type ModelInfo,
     type SkillInfo,
@@ -49,6 +53,7 @@
 
   let {
     app,
+    tab = $bindable<SettingsTab>("appearance"),
     darkTheme = $bindable(),
     lightTheme = $bindable(),
     appearance = $bindable(),
@@ -57,9 +62,12 @@
     models = { "claude-code": [], codex: [], antigravity: [], cursor: [] },
     shownModels = { "claude-code": [], codex: [], antigravity: [], cursor: [] },
     onModelPick = () => {},
+    onConnect,
+    onDisconnect,
     onclose,
   }: {
     app: AppState;
+    tab?: SettingsTab;
     darkTheme: string;
     lightTheme: string;
     appearance: Appearance;
@@ -70,19 +78,76 @@
     /** Which model values each agent shows in the model menu. */
     shownModels?: Record<AgentId, string[]>;
     onModelPick?: (agent: AgentId, value: string, on: boolean) => void;
+    onConnect?: (agent: AgentId) => Promise<void>;
+    onDisconnect?: (agent: AgentId) => Promise<void>;
     onclose: () => void;
   } = $props();
 
-  // Models: one row per installed agent with a floating full-height dropdown
-  // of checkboxes. Long lists pin the models already on at the top when opened
-  // so toggling doesn't make rows jump under the pointer.
+  const TABS: { id: SettingsTab; label: string }[] = [
+    { id: "appearance", label: "Appearance" },
+    { id: "providers", label: "Providers" },
+    { id: "usage", label: "Usage" },
+    { id: "workspace", label: "Workspace" },
+    { id: "trash", label: "Trash" },
+  ];
+
+  // Models: floating dropdown of checkboxes on each connected provider row.
+  // Long lists pin models already on at the top when opened so toggling doesn't jump.
   const PIN_AT = 12;
-  const modelAgents = $derived(
-    AGENTS.filter((agent) => (!app.agents.length || app.agents.includes(agent)) && models[agent].length > 0),
-  );
   let openAgent = $state<AgentId | null>(null);
   let pinnedOnOpen = $state<string[]>([]);
   let openPicker = $state<HTMLElement>();
+
+  // Per-provider action state and error feedback.
+  let busyProvider = $state<Partial<Record<AgentId, "connect" | "disconnect" | "sign_in">>>({});
+  let providerError = $state<Partial<Record<AgentId, string>>>({});
+
+  async function runConnect(agent: AgentId) {
+    if (!onConnect || busyProvider[agent]) return;
+    providerError = { ...providerError, [agent]: undefined };
+    busyProvider = { ...busyProvider, [agent]: "connect" };
+    try {
+      await onConnect(agent);
+    } catch (e) {
+      providerError = { ...providerError, [agent]: String(e) };
+    } finally {
+      busyProvider = { ...busyProvider, [agent]: undefined };
+    }
+  }
+
+  async function runDisconnect(agent: AgentId) {
+    if (!onDisconnect || busyProvider[agent]) return;
+    if (openAgent === agent) closeModels();
+    providerError = { ...providerError, [agent]: undefined };
+    busyProvider = { ...busyProvider, [agent]: "disconnect" };
+    try {
+      await onDisconnect(agent);
+    } catch (e) {
+      providerError = { ...providerError, [agent]: String(e) };
+    } finally {
+      busyProvider = { ...busyProvider, [agent]: undefined };
+    }
+  }
+
+  async function runSignIn(agent: AgentId) {
+    if (busyProvider[agent]) return;
+    providerError = { ...providerError, [agent]: undefined };
+    busyProvider = { ...busyProvider, [agent]: "sign_in" };
+    try {
+      await signIn(agent);
+    } catch (e) {
+      providerError = { ...providerError, [agent]: String(e) };
+    } finally {
+      busyProvider = { ...busyProvider, [agent]: undefined };
+    }
+  }
+
+  function pickTab(next: SettingsTab) {
+    closeModels();
+    page = null;
+    tab = next;
+    if (scroller) scroller.scrollTop = 0;
+  }
 
   function toggleModels(agent: AgentId) {
     if (openAgent === agent) {
@@ -194,6 +259,7 @@
   // model group and window ("gemini 5h", "claude and gpt week").
   const agentLimits = (agent: AgentId) =>
     Object.entries(app.limits[agent] ?? {}).map(([name, limit]) => ({ name, text: limitText(limit) }));
+  const connectedUsage = $derived([CLAUDE, CODEX, ANTIGRAVITY].filter((agent) => app.agents.includes(agent)));
   const otherLimits = $derived(
     [CODEX, ANTIGRAVITY]
       .filter((agent) => app.agents.includes(agent))
@@ -371,16 +437,15 @@
 
 <!-- It covers the title bar's strip, so its empty space moves the window. -->
 <div class="settings-shell" bind:this={shell}>
-  {#key page}
+  {#key `${page ?? ""}:${tab}`}
     <FindBar
       root={shell}
       modal
       searcher={() => (page === "preferences" ? (prefsView?.searcher() ?? null) : scroller ? domSearcher(scroller) : null)}
     />
   {/key}
-<div class="settings" bind:this={scroller} data-tauri-drag-region>
-  <div class="inner">
-    <div class="head">
+  <div class="frame" data-tauri-drag-region>
+    <div class="head" data-tauri-drag-region>
       {#if page}
         <span class="title"><button class="back" onclick={() => (page = null)}>Settings</button> / {page}</span>
       {:else}
@@ -390,297 +455,356 @@
     </div>
 
     {#if page === "preferences"}
-      <Preferences bind:this={prefsView} />
+      <div class="pane single" bind:this={scroller}>
+        <Preferences bind:this={prefsView} />
+      </div>
     {:else}
-
-    <section>
-      <div class="label">Spacing</div>
-      <div class="choices">
-        {#each sizes as s (s)}
-          <button class:on={s === size} onclick={() => pickSize(s)}>
-            <span class="mark">{s === size ? "(•)" : "( )"}</span>{s}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section>
-      <div class="label">Font size</div>
-      <div class="choices">
-        {#each fontSizes as px (px)}
-          <button class:on={px === fontSize} onclick={() => pickFontSize(px)}>
-            <span class="mark">{px === fontSize ? "(•)" : "( )"}</span>{px}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section>
-      <div class="label">Appearance</div>
-      <div class="choices">
-        {#each appearances as a (a)}
-          <button class:on={a === appearance} onclick={() => pickAppearance(a)}>
-            <span class="mark">{a === appearance ? "(•)" : "( )"}</span>{a}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section>
-      <div class="label">Theme</div>
-      {#each groups as group (group.name)}
-        <div class="sub">{group.name}</div>
-        <div class="choices grid">
-          {#each group.list as t (t.id)}
-            <button class:on={t.id === group.picked} onclick={() => pickTheme(t.id, t.dark)}>
-              <span class="mark">{t.id === group.picked ? "(•)" : "( )"}</span>{t.name}
+      <div class="layout">
+        <nav class="rail" aria-label="Settings categories">
+          {#each TABS as item (item.id)}
+            {@const active = tab === item.id}
+            <button class="cat" class:active aria-current={active ? "page" : undefined} onclick={() => pickTab(item.id)}>
+              <span class="cue">{active ? ">" : " "}</span>
+              <span class="cat-label">{item.label}</span>
+              {#if item.id === "trash" && app.trash.length > 0}
+                <span class="cat-count">{app.trash.length}</span>
+              {/if}
             </button>
           {/each}
-        </div>
-      {/each}
-    </section>
+        </nav>
 
-    {#if APP_ICONS}
-      <section>
-        <div class="label">App icon</div>
-        {#each iconGroups as group (group.name)}
-          <div class="sub">{group.name}</div>
-          <div class="choices grid icons">
-            {#each group.list as icon (icon.id)}
-              <button class:on={icon.id === appIcon} onclick={() => pickAppIcon(icon.id)}>
-                <span class="mark">{icon.id === appIcon ? "(•)" : "( )"}</span><img src={iconUrl(icon)} alt="" />{icon.name}
-              </button>
-            {/each}
-          </div>
-        {/each}
-      </section>
-    {/if}
-
-    <section>
-      <div class="label">Comment button</div>
-      <div class="choices">
-        {#each [true, false] as on (on)}
-          <button class:on={on === commentButton} onclick={() => pickCommentButton(on)}>
-            <span class="mark">{on === commentButton ? "(•)" : "( )"}</span>{on ? "show" : "hide"}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section>
-      <div class="label">Changes view</div>
-      {#each [{ wide: false, name: "Beside the chat" }, { wide: true, name: "Full screen" }] as size (size.wide)}
-        {@const picked = size.wide ? diffView.wide : diffView.narrow}
-        <div class="sub">{size.name}</div>
-        <div class="choices">
-          {#each ["stacked", "single"] as const as view (view)}
-            <button class:on={view === picked} onclick={() => diffView.set(size.wide, view)}>
-              <span class="mark">{view === picked ? "(•)" : "( )"}</span>{view === "stacked" ? "all files stacked" : "one file at a time"}
-            </button>
-          {/each}
-        </div>
-      {/each}
-    </section>
-
-    {#if project}
-      <section>
-        <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>
-        <div class="warn-line">Pages here can steer the agent.</div>
-        {#each sites as site (site)}
-          <div class="row">
-            <span class="name">{site}</span>
-            {#if removingSite === site}
-              <span class="warn">Remove {site}?</span>
-              <button class="danger" onclick={() => removeSite(site)}>yes</button>
-              <button class="act" onclick={() => (removingSite = null)}>no</button>
-            {:else}
-              <button class="act" onclick={() => (removingSite = site)}>remove</button>
-            {/if}
-          </div>
-        {/each}
-        <div class="empty">
-          <input
-            class="site-input"
-            bind:value={newSite}
-            placeholder="docs.example.com or *.example.com"
-            spellcheck="false"
-            autocapitalize="off"
-            onkeydown={(e) => {
-              if (e.key === "Enter") void addSite();
-            }}
-          />
-          <button class="act" onclick={addSite}>add</button>
-        </div>
-        {#if siteProblem}
-          <div class="sub">{siteProblem}</div>
-        {/if}
-      </section>
-    {/if}
-
-    {#if modelAgents.length}
-      <section>
-        <div class="label">Models</div>
-        {#each modelAgents as agent (agent)}
-          {@const count = shownCount(agent)}
-          {@const isOpen = openAgent === agent}
-          <div class="model-picker">
-            {#if isOpen}
-              <div bind:this={openPicker}>
-                <button
-                  class="model-trigger open"
-                  aria-haspopup="menu"
-                  aria-expanded="true"
-                  onclick={() => toggleModels(agent)}
-                >
-                  <span class="name">{agentLabel(agent)}</span>
-                  <span class="count">models</span>
-                </button>
-                <div class="model-menu" role="menu">
-                  {#each openModels.top as m (m.value)}
-                    {@const on = shownModels[agent].includes(m.value)}
-                    <button
-                      class="model-item"
-                      class:on
-                      role="menuitemcheckbox"
-                      aria-checked={on}
-                      disabled={on && count <= 1}
-                      onclick={() => toggleModel(agent, m.value)}
-                    >
-                      <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
-                    </button>
-                  {/each}
-                  {#if openModels.top.length && openModels.rest.length}
-                    <div class="model-sep"></div>
-                  {/if}
-                  {#each openModels.rest as m (m.value)}
-                    {@const on = shownModels[agent].includes(m.value)}
-                    <button
-                      class="model-item"
-                      class:on
-                      role="menuitemcheckbox"
-                      aria-checked={on}
-                      disabled={on && count <= 1}
-                      onclick={() => toggleModel(agent, m.value)}
-                    >
-                      <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
+        <div class="pane" bind:this={scroller}>
+          <div class="sections">
+            {#if tab === "appearance"}
+              <section>
+                <div class="label">Appearance</div>
+                <div class="choices">
+                  {#each appearances as a (a)}
+                    <button class:on={a === appearance} onclick={() => pickAppearance(a)}>
+                      <span class="mark">{a === appearance ? "(•)" : "( )"}</span>{a}
                     </button>
                   {/each}
                 </div>
-              </div>
-            {:else}
-              <button
-                class="model-trigger"
-                aria-haspopup="menu"
-                aria-expanded="false"
-                onclick={() => toggleModels(agent)}
-              >
-                <span class="name">{agentLabel(agent)}</span>
-                <span class="count">models</span>
-              </button>
+              </section>
+
+              <section>
+                <div class="label">Theme</div>
+                {#each groups as group (group.name)}
+                  <div class="sub">{group.name}</div>
+                  <div class="choices grid">
+                    {#each group.list as t (t.id)}
+                      <button class:on={t.id === group.picked} onclick={() => pickTheme(t.id, t.dark)}>
+                        <span class="mark">{t.id === group.picked ? "(•)" : "( )"}</span>{t.name}
+                      </button>
+                    {/each}
+                  </div>
+                {/each}
+              </section>
+
+              {#if APP_ICONS}
+                <section>
+                  <div class="label">App icon</div>
+                  {#each iconGroups as group (group.name)}
+                    <div class="sub">{group.name}</div>
+                    <div class="choices grid icons">
+                      {#each group.list as icon (icon.id)}
+                        <button class:on={icon.id === appIcon} onclick={() => pickAppIcon(icon.id)}>
+                          <span class="mark">{icon.id === appIcon ? "(•)" : "( )"}</span><img src={iconUrl(icon)} alt="" />{icon.name}
+                        </button>
+                      {/each}
+                    </div>
+                  {/each}
+                </section>
+              {/if}
+
+              <section>
+                <div class="label">Spacing</div>
+                <div class="choices">
+                  {#each sizes as s (s)}
+                    <button class:on={s === size} onclick={() => pickSize(s)}>
+                      <span class="mark">{s === size ? "(•)" : "( )"}</span>{s}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
+              <section>
+                <div class="label">Font size</div>
+                <div class="choices">
+                  {#each fontSizes as px (px)}
+                    <button class:on={px === fontSize} onclick={() => pickFontSize(px)}>
+                      <span class="mark">{px === fontSize ? "(•)" : "( )"}</span>{px}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {:else if tab === "providers"}
+              <section>
+                <div class="label">Providers</div>
+                <div class="providers">
+                  {#each AGENTS as agent (agent)}
+                    {@const connected = app.agents.includes(agent)}
+                    {@const busy = busyProvider[agent]}
+                    {@const err = providerError[agent]}
+                    {@const hasModels = connected && models[agent].length > 0}
+                    {@const count = shownCount(agent)}
+                    {@const isOpen = openAgent === agent}
+                    <div class="provider-item">
+                      <div class="row provider-row">
+                        <span class="status" class:on={connected}>{connected ? "●" : "○"}</span>
+                        <span class="name" class:dim={!connected}>{agentLabel(agent)}</span>
+                        {#if connected}
+                          {#if hasModels}
+                            <div class="model-picker">
+                              {#if isOpen}
+                                <div bind:this={openPicker}>
+                                  <button
+                                    class="act open"
+                                    aria-haspopup="menu"
+                                    aria-expanded="true"
+                                    onclick={() => toggleModels(agent)}
+                                  >
+                                    models ▾
+                                  </button>
+                                  <div class="model-menu" role="menu">
+                                    {#each openModels.top as m (m.value)}
+                                      {@const on = shownModels[agent].includes(m.value)}
+                                      <button
+                                        class="model-item"
+                                        class:on
+                                        role="menuitemcheckbox"
+                                        aria-checked={on}
+                                        disabled={on && count <= 1}
+                                        onclick={() => toggleModel(agent, m.value)}
+                                      >
+                                        <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
+                                      </button>
+                                    {/each}
+                                    {#if openModels.top.length && openModels.rest.length}
+                                      <div class="model-sep"></div>
+                                    {/if}
+                                    {#each openModels.rest as m (m.value)}
+                                      {@const on = shownModels[agent].includes(m.value)}
+                                      <button
+                                        class="model-item"
+                                        class:on
+                                        role="menuitemcheckbox"
+                                        aria-checked={on}
+                                        disabled={on && count <= 1}
+                                        onclick={() => toggleModel(agent, m.value)}
+                                      >
+                                        <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
+                                      </button>
+                                    {/each}
+                                  </div>
+                                </div>
+                              {:else}
+                                <button
+                                  class="act"
+                                  aria-haspopup="menu"
+                                  aria-expanded="false"
+                                  onclick={() => toggleModels(agent)}
+                                >
+                                  models ▾
+                                </button>
+                              {/if}
+                            </div>
+                          {/if}
+                          <button class="act" disabled={!!busy} onclick={() => void runSignIn(agent)}>
+                            {busy === "sign_in" ? "signing in…" : "sign in"}
+                          </button>
+                          <button class="act" disabled={!!busy} onclick={() => void runDisconnect(agent)}>
+                            {busy === "disconnect" ? "disconnecting…" : "disconnect"}
+                          </button>
+                        {:else}
+                          <button class="act connect" disabled={!!busy} onclick={() => void runConnect(agent)}>
+                            {busy === "connect" ? "connecting…" : "connect"}
+                          </button>
+                        {/if}
+                      </div>
+                      {#if err}
+                        <div class="provider-err">{err}</div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              </section>
+
+              <section>
+                <div class="label">Preferences</div>
+                <div class="row">
+                  <span class="name">Agent preferences</span>
+                  <button class="act" onclick={() => (page = "preferences")}>edit</button>
+                </div>
+              </section>
+
+              <section>
+                <div class="label">Skills</div>
+                {#each skills as skill (skill.name)}
+                  <div class="row">
+                    <span class="skill">{skill.name}</span>
+                    {#if removing === skill.name}
+                      <span class="warn">Remove {skill.name}?</span>
+                      <button class="danger" onclick={() => removeOne(skill.name)}>yes</button>
+                      <button class="act" onclick={() => (removing = null)}>no</button>
+                    {:else}
+                      <span class="about" title={skill.description}>{skill.description}</span>
+                      <button class="act" onclick={() => (removing = skill.name)}>remove</button>
+                    {/if}
+                  </div>
+                {/each}
+                <div class="empty">
+                  <button class="act" onclick={() => importFrom(() => pickFolder())}>import folder</button>
+                  <button class="act" onclick={() => importFrom(() => pickFile("Skill", ["zip", "md"]))}>import file</button>
+                </div>
+                {#if skillProblem}
+                  <div class="sub">{skillProblem}</div>
+                {/if}
+              </section>
+            {:else if tab === "usage"}
+              <section>
+                <div class="label">Usage</div>
+                {#if connectedUsage.length === 0}
+                  <div class="sub">No connected providers report usage.</div>
+                {:else}
+                  {#if app.agents.includes(CLAUDE)}
+                    <div class="sub">Claude Code</div>
+                    {#each claudeLimits as limit (limit.name)}
+                      <div class="row">
+                        <span class="name">{limit.name}</span>
+                        <span class="left">{limit.text}</span>
+                      </div>
+                    {/each}
+                  {/if}
+                  {#each otherLimits as { agent, label, limits } (agent)}
+                    <div class="sub">{label}</div>
+                    {#each limits as limit (limit.name)}
+                      <div class="row">
+                        <span class="name">{limit.name}</span>
+                        <span class="left">{limit.text}</span>
+                      </div>
+                    {:else}
+                      <div class="row"><span class="name">all models</span><span class="left">unknown</span></div>
+                    {/each}
+                  {/each}
+                {/if}
+              </section>
+            {:else if tab === "workspace"}
+              <section>
+                <div class="label">Changes view</div>
+                {#each [{ wide: false, name: "Beside the chat" }, { wide: true, name: "Full screen" }] as viewSize (viewSize.wide)}
+                  {@const picked = viewSize.wide ? diffView.wide : diffView.narrow}
+                  {@const collapse = viewSize.wide ? diffView.wideCollapseGaps : diffView.narrowCollapseGaps}
+                  <div class="sub">{viewSize.name}</div>
+                  <div class="choices">
+                    {#each ["stacked", "single"] as const as view (view)}
+                      <button class:on={view === picked} onclick={() => diffView.set(viewSize.wide, view)}>
+                        <span class="mark">{view === picked ? "(•)" : "( )"}</span>{view === "stacked" ? "all files stacked" : "one file at a time"}
+                      </button>
+                    {/each}
+                  </div>
+                  <div class="choices">
+                    {#each [true, false] as on (on)}
+                      <button class:on={on === collapse} onclick={() => diffView.setCollapseGaps(viewSize.wide, on)}>
+                        <span class="mark">{on === collapse ? "(•)" : "( )"}</span>{on ? "collapse unchanged lines" : "show all lines"}
+                      </button>
+                    {/each}
+                  </div>
+                {/each}
+              </section>
+
+              <section>
+                <div class="label">Comment button</div>
+                <div class="choices">
+                  {#each [true, false] as on (on)}
+                    <button class:on={on === commentButton} onclick={() => pickCommentButton(on)}>
+                      <span class="mark">{on === commentButton ? "(•)" : "( )"}</span>{on ? "show" : "hide"}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
+              {#if project}
+                <section>
+                  <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>
+                  {#each sites as site (site)}
+                    <div class="row">
+                      <span class="name">{site}</span>
+                      {#if removingSite === site}
+                        <span class="warn">Remove {site}?</span>
+                        <button class="danger" onclick={() => removeSite(site)}>yes</button>
+                        <button class="act" onclick={() => (removingSite = null)}>no</button>
+                      {:else}
+                        <button class="act" onclick={() => (removingSite = site)}>remove</button>
+                      {/if}
+                    </div>
+                  {/each}
+                  <div class="empty">
+                    <input
+                      class="site-input"
+                      bind:value={newSite}
+                      placeholder="docs.example.com or *.example.com"
+                      spellcheck="false"
+                      autocapitalize="off"
+                      onkeydown={(e) => {
+                        if (e.key === "Enter") void addSite();
+                      }}
+                    />
+                    <button class="act" onclick={addSite}>add</button>
+                  </div>
+                  {#if siteProblem}
+                    <div class="sub">{siteProblem}</div>
+                  {/if}
+                </section>
+              {/if}
+
+              <section>
+                <div class="label">Overnight keep awake until</div>
+                <div class="choices">
+                  {#each overnightTimes as time (time)}
+                    <button class:on={time === overnightUntil} onclick={() => pickOvernight(time)}>
+                      <span class="mark">{time === overnightUntil ? "(•)" : "( )"}</span>{time.replace(/^0/, "")}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+            {:else if tab === "trash"}
+              <section>
+                <div class="label">Trash</div>
+                {#if app.trash.length === 0}
+                  <div class="sub">empty</div>
+                {:else}
+                  <div class="trash">
+                    {#each app.trash.slice(0, trashShown) as session (session.id)}
+                      <div class="row">
+                        <button class="open" onclick={() => app.open(session.id)} title={session.title}>
+                          {session.title || "untitled"}
+                        </button>
+                        <span class="left">{daysLeft(session.trashed_at)}</span>
+                        <button class="act" onclick={() => app.restore(session.id)}>restore</button>
+                      </div>
+                    {/each}
+                    {#if trashShown < app.trash.length}
+                      <button class="more" onclick={() => (trashShown += CAP)}>show more</button>
+                    {/if}
+                  </div>
+                  <div class="empty">
+                    {#if emptying}
+                      <span class="warn">Delete {app.trash.length} {app.trash.length === 1 ? "chat" : "chats"} for good?</span>
+                      <button class="danger" onclick={emptyTrash}>yes</button>
+                      <button class="act" onclick={() => (emptying = false)}>no</button>
+                    {:else}
+                      <button class="act" onclick={() => (emptying = true)}>empty trash</button>
+                    {/if}
+                  </div>
+                {/if}
+              </section>
             {/if}
           </div>
-        {/each}
-      </section>
-    {/if}
-
-    <section>
-      <div class="label">Agents</div>
-      <div class="row">
-        <span class="name">preferences</span>
-        <button class="act" onclick={() => (page = "preferences")}>edit</button>
+        </div>
       </div>
-    </section>
-
-    <section>
-      <div class="label">Skills</div>
-      {#each skills as skill (skill.name)}
-        <div class="row">
-          <span class="skill">{skill.name}</span>
-          {#if removing === skill.name}
-            <span class="warn">Remove {skill.name}?</span>
-            <button class="danger" onclick={() => removeOne(skill.name)}>yes</button>
-            <button class="act" onclick={() => (removing = null)}>no</button>
-          {:else}
-            <span class="about" title={skill.description}>{skill.description}</span>
-            <button class="act" onclick={() => (removing = skill.name)}>remove</button>
-          {/if}
-        </div>
-      {/each}
-      <div class="empty">
-        <button class="act" onclick={() => importFrom(() => pickFolder())}>import folder</button>
-        <button class="act" onclick={() => importFrom(() => pickFile("Skill", ["zip", "md"]))}>import file</button>
-      </div>
-      {#if skillProblem}
-        <div class="sub">{skillProblem}</div>
-      {/if}
-    </section>
-
-    <section>
-      <div class="label">Usage</div>
-      <div class="sub">Claude Code</div>
-      {#each claudeLimits as limit (limit.name)}
-        <div class="row">
-          <span class="name">{limit.name}</span>
-          <span class="left">{limit.text}</span>
-        </div>
-      {/each}
-      {#each otherLimits as { agent, label, limits } (agent)}
-        <div class="sub">{label}</div>
-        {#each limits as limit (limit.name)}
-          <div class="row">
-            <span class="name">{limit.name}</span>
-            <span class="left">{limit.text}</span>
-          </div>
-        {:else}
-          <div class="row"><span class="name">all models</span><span class="left">unknown</span></div>
-        {/each}
-      {/each}
-    </section>
-
-    <section>
-      <div class="label">Overnight keep awake until</div>
-      <div class="choices">
-        {#each overnightTimes as time (time)}
-          <button class:on={time === overnightUntil} onclick={() => pickOvernight(time)}>
-            <span class="mark">{time === overnightUntil ? "(•)" : "( )"}</span>{time.replace(/^0/, "")}
-          </button>
-        {/each}
-      </div>
-    </section>
-
-    <section>
-      <div class="label">Trash</div>
-      {#if app.trash.length === 0}
-        <div class="sub">empty</div>
-      {:else}
-        <div class="trash">
-          {#each app.trash.slice(0, trashShown) as session (session.id)}
-            <div class="row">
-              <button class="open" onclick={() => app.open(session.id)} title={session.title}>
-                {session.title || "untitled"}
-              </button>
-              <span class="left">{daysLeft(session.trashed_at)}</span>
-              <button class="act" onclick={() => app.restore(session.id)}>restore</button>
-            </div>
-          {/each}
-          {#if trashShown < app.trash.length}
-            <button class="more" onclick={() => (trashShown += CAP)}>show more</button>
-          {/if}
-        </div>
-        <div class="empty">
-          {#if emptying}
-            <span class="warn">Delete {app.trash.length} {app.trash.length === 1 ? "chat" : "chats"} for good?</span>
-            <button class="danger" onclick={emptyTrash}>yes</button>
-            <button class="act" onclick={() => (emptying = false)}>no</button>
-          {:else}
-            <button class="act" onclick={() => (emptying = true)}>empty trash</button>
-          {/if}
-        </div>
-      {/if}
-    </section>
     {/if}
   </div>
-</div>
 </div>
 
 <style>
@@ -692,27 +816,107 @@
     background: var(--bg);
     display: flex;
     flex-direction: column;
-    --find-right: max(var(--pad-x), calc((100% - var(--col)) / 2));
+    --find-right: max(var(--pad-x), calc((100% - var(--col) - 16ch) / 2));
   }
-  .settings {
+  .frame {
     flex: 1;
     min-height: 0;
-    /* Always on so the column doesn't jump when content grows past the fold. */
-    overflow-y: scroll;
-    padding: var(--pad-y) var(--pad-x);
-  }
-  .inner {
-    max-width: var(--col);
+    width: 100%;
+    max-width: calc(var(--col) + 16ch);
     margin: 0 auto;
+    padding: var(--pad-y) var(--pad-x) 0;
+    box-sizing: border-box;
     display: flex;
     flex-direction: column;
-    gap: calc(var(--gap) * 2);
+  }
+  .layout {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    gap: 4ch;
+  }
+  .rail {
+    flex-shrink: 0;
+    width: 15ch;
+    padding-top: calc(var(--gap) * 1.4);
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: calc(var(--gap) * 0.45);
+  }
+  .cat {
+    display: flex;
+    align-items: baseline;
+    gap: 1ch;
+    text-align: left;
+    color: var(--dim);
+  }
+  .cat:hover {
+    color: var(--fg);
+  }
+  .cat.active {
+    color: var(--bright);
+  }
+  .cue {
+    color: var(--accent);
+    white-space: pre;
+  }
+  .cat-label {
+    flex: 1;
+  }
+  .cat-count {
+    color: var(--faint);
+    font-size: var(--meta-size, inherit);
+  }
+  .pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    padding: calc(var(--gap) * 1.4) 0 var(--pad-y);
+  }
+  .pane.single {
+    padding-top: calc(var(--gap) * 1.4);
+  }
+  .sections {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--gap) * 1.6);
+  }
+  .sections section {
+    padding-bottom: calc(var(--gap) * 1.6);
+    border-bottom: 1px solid var(--line);
+  }
+  .sections section:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
   }
   .head {
+    flex-shrink: 0;
     display: flex;
     justify-content: space-between;
     padding-bottom: var(--gap);
     border-bottom: 1px solid var(--line);
+  }
+  @media (max-width: 720px) {
+    .layout {
+      flex-direction: column;
+      gap: 0;
+    }
+    .rail {
+      width: auto;
+      flex-direction: row;
+      flex-wrap: wrap;
+      gap: calc(var(--gap) * 0.4) 2ch;
+      padding: calc(var(--gap) * 0.8) 0;
+      border-bottom: 1px solid var(--line);
+    }
+    .cue {
+      display: none;
+    }
+    .cat.active .cat-label {
+      color: var(--accent);
+    }
   }
   .title {
     color: var(--accent);
@@ -748,6 +952,9 @@
     display: flex;
     flex-wrap: wrap;
     gap: 0 4ch;
+  }
+  .choices + .choices {
+    margin-top: calc(var(--gap) * 0.25);
   }
   .choices.grid {
     display: grid;
@@ -833,9 +1040,6 @@
     color: var(--faint);
     font-weight: 400;
   }
-  .warn-line {
-    color: var(--faint);
-  }
   .site-input {
     flex: 1;
     min-width: 0;
@@ -860,6 +1064,44 @@
   .row .warn {
     flex: 1;
   }
+  .providers {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--gap) * 0.6);
+  }
+  .provider-item {
+    display: flex;
+    flex-direction: column;
+    gap: calc(var(--gap) * 0.25);
+  }
+  .provider-row {
+    position: relative;
+  }
+  .status {
+    flex-shrink: 0;
+    color: var(--faint);
+  }
+  .status.on {
+    color: var(--accent);
+  }
+  .name.dim {
+    color: var(--dim);
+  }
+  .act.connect {
+    color: var(--accent);
+  }
+  .act.connect:hover:not(:disabled) {
+    color: var(--bright);
+  }
+  .act:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .provider-err {
+    padding-left: 3ch;
+    color: var(--bad);
+    font-size: var(--meta-size, inherit);
+  }
   .name {
     flex: 1;
     min-width: 0;
@@ -867,31 +1109,19 @@
   }
   .model-picker {
     position: relative;
-  }
-  .model-trigger {
-    display: flex;
-    align-items: baseline;
-    gap: 2ch;
-    width: 100%;
-    text-align: left;
-  }
-  .model-trigger:hover .name,
-  .model-trigger.open .name {
-    color: var(--bright);
-  }
-  .model-trigger .count {
     flex-shrink: 0;
-    color: var(--faint);
   }
-  .model-trigger:hover .count,
-  .model-trigger.open .count {
-    color: var(--fg);
+  .act.open {
+    color: var(--bright);
   }
   .model-menu {
     position: absolute;
     top: calc(100% + var(--gap) * 0.3);
-    left: 0;
     right: 0;
+    min-width: 28ch;
+    max-width: min(44ch, 80vw);
+    max-height: min(24em, 50vh);
+    overflow-y: auto;
     z-index: 10;
     display: flex;
     flex-direction: column;

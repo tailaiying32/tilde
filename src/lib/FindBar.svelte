@@ -38,6 +38,20 @@
   let back: HTMLElement | null = null;
   /** Drops stale results from async searchers when the query changes mid-flight. */
   let seq = 0;
+  /** How long the last search took: a slow page waits for a pause in typing. */
+  let lastCost = 0;
+  let typeTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function typed() {
+    clearTimeout(typeTimer);
+    typeTimer = undefined;
+    if (lastCost < 25) void run(true);
+    else
+      typeTimer = setTimeout(() => {
+        typeTimer = undefined;
+        void run(true);
+      }, 120);
+  }
 
   const spot: Spot = { root: null as unknown as HTMLElement, open: show, close };
 
@@ -70,7 +84,9 @@
     const active = using;
     if (!active) return;
     const turn = ++seq;
+    const began = performance.now();
     const found = await active.search(query);
+    lastCost = performance.now() - began;
     if (turn !== seq || using !== active) return;
     count = found;
     index = jump ? 0 : Math.min(index, Math.max(0, count - 1));
@@ -86,6 +102,7 @@
   function close() {
     if (!open) return;
     seq++;
+    clearTimeout(typeTimer);
     const handled = count > 0 && using?.finish?.(index);
     unwatch?.();
     unwatch = undefined;
@@ -103,6 +120,13 @@
     const mod = e.metaKey || e.ctrlKey;
     if (e.key === "Enter" || (mod && e.key.toLowerCase() === "g")) {
       e.preventDefault();
+      // Still waiting to search what was typed: search now, landing on the first match.
+      if (typeTimer !== undefined) {
+        clearTimeout(typeTimer);
+        typeTimer = undefined;
+        void run(true);
+        return;
+      }
       step(e.shiftKey ? -1 : 1);
     } else if (e.key === "Escape") {
       e.preventDefault();
@@ -112,6 +136,7 @@
   }
 
   onDestroy(() => {
+    clearTimeout(typeTimer);
     unwatch?.();
     using?.clear();
     closed(spot);
@@ -120,7 +145,7 @@
 
 {#if open}
   <div class="find-bar" class:inline>
-    <input bind:this={input} bind:value={query} oninput={() => void run(true)} onkeydown={onKey} placeholder="find" spellcheck="false" />
+    <input bind:this={input} bind:value={query} oninput={typed} onkeydown={onKey} placeholder="find" spellcheck="false" />
     <span class="count" class:none={query && !count}>{query ? (count ? `${index + 1}/${count}` : "0/0") : ""}</span>
     <button title="Previous (Shift+Enter)" disabled={!count} onclick={() => step(-1)}>↑</button>
     <button title="Next (Enter)" disabled={!count} onclick={() => step(1)}>↓</button>

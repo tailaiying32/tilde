@@ -3,7 +3,7 @@
 // look only. It is not part of the built app (the build starts from index.html).
 
 import { mount } from "svelte";
-import { dropFiles, type AgentEvent, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
+import { dropFiles, type AgentEvent, type AgentId, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
 import App from "./App.svelte";
 
 type Callback = (message: unknown) => void;
@@ -21,9 +21,10 @@ function emit(session_id: string, event: AgentEvent) {
 let preferences = "# Working preferences\n\n- Be brief.\n- Ask before anything hard to undo.\n";
 
 // Each chat's browser tabs, as the core keeps them.
-type PreviewTabs = { tabs: { id: string; url: string; title: string; loading: boolean }[]; shown: string | null; next: number };
+type PreviewBrowserTab = { id: string; url: string; title: string; loading: boolean; width: number | null; height: number | null; mobile: boolean };
+type PreviewTabs = { tabs: PreviewBrowserTab[]; shown: string | null; next: number };
 const browsers = new Map<string, PreviewTabs>([
-  ["planning", { tabs: [{ id: "1", url: "http://localhost:5173/", title: "My app", loading: false }], shown: "1", next: 1 }],
+  ["planning", { tabs: [{ id: "1", url: "http://localhost:5173/", title: "My app", loading: false, width: null, height: null, mobile: false }], shown: "1", next: 1 }],
 ]);
 function browserOf(chat: string): PreviewTabs {
   let pages = browsers.get(chat);
@@ -33,7 +34,7 @@ function browserOf(chat: string): PreviewTabs {
 function newBrowserTab(chat: string): string {
   const pages = browserOf(chat);
   const id = String(++pages.next);
-  pages.tabs.push({ id, url: "", title: "", loading: false });
+  pages.tabs.push({ id, url: "", title: "", loading: false, width: null, height: null, mobile: false });
   pages.shown = id;
   return id;
 }
@@ -108,6 +109,7 @@ const previewGit = {
   upstream: false,
   ahead: 1,
   behind: 2,
+  behind_upstream: 1,
   merging: false,
   clashes: [] as string[],
   unmerged: 1,
@@ -125,7 +127,7 @@ function previewGitOf(sessionId: string) {
     // A merged one has landed: same head, nothing left to merge.
     const merged = s.prs.find((pr) => pr.state === "merged" && !s.prs.some((p) => p.state === "open" || p.state === "draft"));
     const head = merged ? merged.head : previewGit.head;
-    return { ...previewGit, branch: s.branch, changed: 0, ahead: 0, upstream: true, head, unmerged: merged ? 0 : 1, behind: merged ? 3 : 2 };
+    return { ...previewGit, branch: s.branch, changed: 0, ahead: 0, behind_upstream: 0, upstream: true, head, unmerged: merged ? 0 : 1, behind: merged ? 3 : 2 };
   }
   return { ...previewGit };
 }
@@ -822,6 +824,19 @@ const notesByChat = new Map<string, string>([
   ],
 ]);
 
+let previewConnected: AgentId[] = ["claude-code", "codex", "antigravity"];
+function previewSetup() {
+  const has = (id: AgentId) => previewConnected.includes(id);
+  return {
+    binary: has("claude-code") ? "claude" : null,
+    cursor: has("cursor") ? "agent" : null,
+    codex: has("codex") ? "codex" : null,
+    antigravity: has("antigravity") ? "agy" : null,
+    agents: ["claude-code", "codex", "antigravity", "cursor"].filter((id) => has(id as AgentId)),
+    problem: null,
+  };
+}
+
 const commands: Record<string, (args: Args) => unknown> = {
   subscribe: (args) => {
     channel = args.onEvent.id;
@@ -833,7 +848,18 @@ const commands: Record<string, (args: Args) => unknown> = {
       emit("unseen", ended);
     }, 50);
   },
-  check_setup: () => ({ binary: "claude", cursor: "agent", codex: "codex", antigravity: "agy", agents: ["claude-code", "codex", "antigravity", "cursor"], problem: null }),
+  check_setup: () => previewSetup(),
+  connect_provider: (args) => {
+    const id = String(args.agent) as AgentId;
+    if (!previewConnected.includes(id)) previewConnected = [...previewConnected, id];
+    return previewSetup();
+  },
+  disconnect_provider: (args) => {
+    const id = String(args.agent) as AgentId;
+    previewConnected = previewConnected.filter((a) => a !== id);
+    return previewSetup();
+  },
+  sign_in: () => undefined,
   keep_awake_state: () => keepAwake,
   keep_awake_start: (args) => {
     const ends_at = args.mode === "overnight" ? args.endsAt : Date.now() + 2 * 60 * 60 * 1000;
@@ -896,6 +922,7 @@ const commands: Record<string, (args: Args) => unknown> = {
   git_state: (args) => previewGitOf(args.sessionId),
   git_action: (args) => {
     if (args.action === "commit") Object.assign(previewGit, { changed: 0, ahead: previewGit.ahead + 1, last_subject: args.text });
+    else if (args.action === "sync") Object.assign(previewGit, { ahead: 0, behind_upstream: 0, upstream: true });
     else if (args.action === "push") Object.assign(previewGit, { ahead: 0, upstream: true });
     else if (args.action === "merge") {
       Object.assign(previewGit, { merging: true, clashes: ["src/app.ts", "src/lib/ipc.ts"] });
@@ -1203,6 +1230,19 @@ const commands: Record<string, (args: Args) => unknown> = {
     emitBrowser(String(args.chatId));
   },
   browser_reload: () => {},
+  browser_resize: (args: Args) => {
+    const chat = String(args.chatId);
+    const pages = browserOf(chat);
+    const id = (args.tab as string | null) ?? pages.shown ?? newBrowserTab(chat);
+    const tab = pages.tabs.find((t) => t.id === id);
+    if (!tab) return;
+    const width = args.width ? Math.round(Number(args.width)) : null;
+    const height = width && args.height ? Math.round(Number(args.height)) : null;
+    Object.assign(tab, { width, height });
+    if (typeof args.mobile === "boolean") tab.mobile = args.mobile;
+    emitBrowser(chat);
+  },
+  browser_snapshot: () => null,
   browser_place: () => {},
   browser_close: (args: Args) => {
     browsers.delete(String(args.chatId));
@@ -1470,6 +1510,23 @@ Object.assign(commands, {
   title_bar: () => {},
   dev_build: () => false,
   set_app_icon: () => {},
+  "plugin:window|current_monitor": () => {
+    const scaleFactor = window.devicePixelRatio || 1;
+    const fullW = window.screen?.width || 1512;
+    const fullH = window.screen?.height || 982;
+    const availW = window.screen?.availWidth || 1512;
+    const availH = window.screen?.availHeight || 944;
+    return {
+      name: "Built-in Retina Display",
+      scaleFactor,
+      position: { x: 0, y: 0 },
+      size: { width: Math.round(fullW * scaleFactor), height: Math.round(fullH * scaleFactor) },
+      workArea: {
+        position: { x: 0, y: 0 },
+        size: { width: Math.round(availW * scaleFactor), height: Math.round(availH * scaleFactor) },
+      },
+    };
+  },
   update_check: () => null,
   update_install: () => {},
 });

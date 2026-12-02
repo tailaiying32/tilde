@@ -415,6 +415,12 @@ pub struct BrowserTab {
     pub url: String,
     pub title: String,
     pub loading: bool,
+    #[serde(default)]
+    pub width: Option<u32>,
+    #[serde(default)]
+    pub height: Option<u32>,
+    #[serde(default)]
+    pub mobile: bool,
 }
 
 impl AgentEvent {

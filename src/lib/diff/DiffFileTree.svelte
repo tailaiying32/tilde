@@ -110,14 +110,14 @@
 {#snippet renderNodes(nodes: TreeNode[], depth: number)}
   {#each nodes as node (node.kind === "dir" ? `d:${node.fullPath}` : `f:${node.file.path}`)}
     {#if node.kind === "dir"}
-      <div class="dir" style:padding-left="{depth * 1.4 + 1.2}ch">{node.name}/</div>
+      <div class="dir" style:padding-left="calc(var(--tree-left) + {depth * 1.4}ch)">{node.name}/</div>
       {@render renderNodes(node.children, depth + 1)}
     {:else}
       {@const count = commentCounts.get(node.file.path) ?? 0}
       <button
         class="file"
         class:on={activeFile === node.file.path}
-        style:padding-left="{depth * 1.4 + 1.2}ch"
+        style:padding-left="calc(var(--tree-left) + {depth * 1.4}ch)"
         title={node.file.path}
         onclick={() => onselect(node.file.path)}
       >
@@ -158,9 +158,13 @@
 
 <style>
   .tree {
-    width: 28ch;
-    min-width: 22ch;
-    max-width: 38ch;
+    /* The same room on both sides, and the same as the code pane beside it
+       (its --pane-x in full screen). */
+    --tree-left: calc(var(--pad-x) * 0.8);
+    --tree-right: calc(var(--pad-x) * 0.8);
+    width: 32ch;
+    min-width: 24ch;
+    max-width: 44ch;
     flex-shrink: 0;
     border-right: 1px solid var(--line);
     position: relative;
@@ -188,7 +192,7 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 1ch;
-    padding: 0.5em 1.2ch;
+    padding: 0.5em var(--tree-right) 0.5em var(--tree-left);
     border-bottom: 1px solid var(--line);
     color: var(--fg);
     white-space: nowrap;
@@ -196,15 +200,18 @@
   .totals .stats {
     font-size: inherit;
   }
+  /* Room for the 10px scroll bar is always kept, and taken out of the rows'
+     right padding, so a short list and a long one line up with the totals. */
   .list {
+    --list-right: calc(var(--tree-right) - 10px);
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
+    overflow-y: scroll;
     padding: calc(var(--gap) * 0.8) 0;
   }
   .dir {
     color: var(--faint);
-    padding-right: 1ch;
+    padding-right: var(--list-right);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -219,7 +226,7 @@
     display: flex;
     align-items: baseline;
     gap: 0.8ch;
-    padding-right: 1.2ch;
+    padding-right: var(--list-right);
     text-align: left;
     color: var(--dim);
   }

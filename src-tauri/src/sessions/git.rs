@@ -10,13 +10,14 @@ use serde::{Deserialize, Serialize};
 use super::{SessionManager, blocking};
 use crate::diff::{self, DiffResult, DiffScope, RepoFile};
 use crate::events::AgentEvent;
-use crate::gitops::{self, CatchUp, GitState};
+use crate::gitops::{self, CatchUp, GitState, SyncOutcome};
 use crate::worktree::{self, PrInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GitAction {
     Commit,
+    Sync,
     Push,
     OpenPr,
     Merge,
@@ -113,6 +114,22 @@ impl SessionManager {
                 let hash = blocking(move || gitops::commit(&at, &msg)).await?;
                 format!("The user committed \"{}\" ({hash}) from the app.", message.trim())
             }
+            GitAction::Sync => {
+                if state.merging {
+                    return Err("Finish or cancel the merge first".into());
+                }
+                let branch = need_branch()?;
+                let (at, b) = (folder.clone(), branch.clone());
+                match blocking(move || gitops::sync(&at, &b)).await? {
+                    SyncOutcome::Clash(files) => return Ok(GitOutcome::Clash { files }),
+                    SyncOutcome::Clean { pulled, pushed } => match (pulled, pushed) {
+                        (0, 0) => format!("The user synced {branch} with origin from the app (already up to date)."),
+                        (p, 0) => format!("The user synced {branch} with origin from the app (pulled {p})."),
+                        (0, u) => format!("The user synced {branch} with origin from the app (pushed {u})."),
+                        (p, u) => format!("The user synced {branch} with origin from the app (pulled {p}, pushed {u})."),
+                    },
+                }
+            }
             GitAction::Push => {
                 let branch = need_branch()?;
                 let (at, b) = (folder.clone(), branch.clone());
@@ -168,10 +185,7 @@ impl SessionManager {
             GitAction::AbortMerge => {
                 let at = folder.clone();
                 blocking(move || gitops::abort_merge(&at)).await?;
-                format!(
-                    "The user cancelled merging {} into this branch because of clashes.",
-                    base.as_deref().unwrap_or("main")
-                )
+                "The user cancelled the unfinished merge because of clashes.".to_string()
             }
             GitAction::PullMain => {
                 let base = need_base()?;

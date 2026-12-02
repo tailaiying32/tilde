@@ -70,11 +70,15 @@ import {
   CLAUDE,
   agentLabel,
   type AgentId,
+  type DiffFile,
+  type DiffResult,
+  type GitState,
 } from "../ipc";
 import { agentModes, defaultMode, modeFor, modelName } from "../models";
 import { FILE_LINK, fileWord, linkable, toLinks, type FileRef } from "../chat/files";
 import { chatsTool, currentToolName, docPath, planOf, showsOutput, textAfter, type ToolCall } from "../tools";
 import { ChatInfo } from "./chatInfo.svelte";
+import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
 
 /** What the side panel shows. */
@@ -311,6 +315,9 @@ export class Chat {
   constructor(sessionId: string = crypto.randomUUID(), owner: Chat | null = null) {
     this.sessionId = sessionId;
     this.owner = owner;
+    const gaps = loadGapState(sessionId);
+    this.diffOpenedGaps = gaps.opened;
+    this.diffClosedGaps = gaps.closed;
     // A side chat's subagents aren't saved; only a chat of its own labels them.
     if (!owner) this.info.onBatch = (toolId, ask, agents) => void titleBatch(sessionId, toolId, ask, agents).catch(() => {});
   }
@@ -1090,6 +1097,17 @@ export class Chat {
   diffActiveFile = $state<string | null>(null);
   /** Files folded to their header in the stacked Changes view, by path. */
   diffFolded = $state<ReadonlySet<string>>(new Set());
+  /** Gaps explicitly opened when auto-collapse is enabled, keyed by `${scopeKey}\0${path}`. */
+  diffOpenedGaps = $state<Map<string, ReadonlySet<number>>>(new Map());
+  /** Gaps explicitly closed when auto-collapse is disabled, keyed by `${scopeKey}\0${path}`. */
+  diffClosedGaps = $state<Map<string, ReadonlySet<number>>>(new Map());
+  /** The git section's last answer, shown at once when chat info opens
+   *  again while a fresh one is asked for. */
+  gitCache: GitState | null = null;
+  /** The Changes view's last diff and which comparison it was of, shown at
+   *  once when the view opens again while a fresh one is asked for: with the
+   *  big files loaded since and the whole diffs fetched for opened gaps. */
+  diffCache: { key: string; result: DiffResult; wholes: Map<string, DiffFile>; large: Set<string> } | null = null;
   /** Incremented whenever git state changes so ChangesView refreshes. */
   diffRevision = $state(0);
   /** Comments on code in the Changes view; cleared once sent. */
@@ -1134,6 +1152,28 @@ export class Chat {
     const next = new Set(this.diffFolded);
     if (!next.delete(path)) next.add(path);
     this.diffFolded = next;
+  }
+
+  setDiffGap(scopeKey: string, path: string, gap: number, open: boolean, autoCollapse: boolean): void {
+    const key = `${scopeKey}\0${path}`;
+    if (autoCollapse) {
+      const next = new Map(this.diffOpenedGaps);
+      const set = new Set(next.get(key) ?? []);
+      if (open) set.add(gap);
+      else set.delete(gap);
+      if (set.size > 0) next.set(key, set);
+      else next.delete(key);
+      this.diffOpenedGaps = next;
+    } else {
+      const next = new Map(this.diffClosedGaps);
+      const set = new Set(next.get(key) ?? []);
+      if (open) set.delete(gap);
+      else set.add(gap);
+      if (set.size > 0) next.set(key, set);
+      else next.delete(key);
+      this.diffClosedGaps = next;
+    }
+    saveGapState(this.sessionId, this.diffOpenedGaps, this.diffClosedGaps);
   }
 
   addDiffComment(comment: Omit<DiffComment, "id">): DiffComment {
