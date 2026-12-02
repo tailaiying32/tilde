@@ -40,6 +40,8 @@ export type Agent = {
   lastAt?: number;
   /** How long it ran, as the agent reported at the end (survives a restart). */
   durationMs?: number;
+  /** Total tokens used by this subagent, when reported (Claude Code and Codex). */
+  tokens?: number;
   /** The turn that started it: agents started in one turn are one batch. */
   batch: number;
   /** The user's message its batch answers. */
@@ -326,6 +328,7 @@ export class ChatInfo {
         const agent = event.tool_id ? this.agent(event.tool_id) : undefined;
         if (agent) {
           if (event.description) agent.live = event.description;
+          if (event.total_tokens) agent.tokens = event.total_tokens;
           if (now) agent.lastAt = now;
         }
         return false;
@@ -333,11 +336,13 @@ export class ChatInfo {
 
       case "task_ended": {
         const agent = event.tool_id ? this.agent(event.tool_id) : undefined;
-        if (!agent || agent.state !== "running") return false;
+        if (!agent) return false;
+        if (event.total_tokens) agent.tokens = event.total_tokens;
+        if (event.duration_ms && !agent.durationMs) agent.durationMs = event.duration_ms;
+        if (agent.state !== "running") return false;
         agent.state = event.status === "completed" ? "done" : event.status === "failed" ? "failed" : "stopped";
         // A stopped task's summary is only its description again.
         if (event.summary && !agent.answer && event.status !== "stopped") agent.answer = event.summary;
-        if (event.duration_ms) agent.durationMs = event.duration_ms;
         agent.endedAt = now;
         agent.live = "";
         return false;

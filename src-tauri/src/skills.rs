@@ -5,11 +5,14 @@
 //! is touched. Agents load a skill through the app's `skill` tool, which also
 //! reads the skill's other files, so no agent needs access to this folder.
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
+
+use crate::events::CommandInfo;
 
 /// The name the agent knows the tool group by.
 pub const SERVER: &str = "tilde_skills";
@@ -196,19 +199,189 @@ impl Skills {
         Ok(vec![json!({ "type": "text", "text": text })])
     }
 
-    /// A typed `/name request` for an imported skill, rewritten so the agent
-    /// gets the skill with it. None when the text isn't one.
+    /// A typed `/name` (or `$name` for Codex) for imported skills, rewritten so
+    /// the agent gets those skills attached. None when the text names none.
+    #[cfg(test)]
     pub fn expand(&self, text: &str) -> Option<String> {
-        let rest = text.trim().strip_prefix('/')?;
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        let (name, request) = rest.split_at(end);
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        self.expand_for(crate::agent::CLAUDE, text)
+    }
+
+    pub fn expand_for(&self, agent: &str, text: &str) -> Option<String> {
+        let trigger = if agent == crate::agent::CODEX { '$' } else { '/' };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
             return None;
         }
-        let skill = self.load(name).ok()?;
-        let request = request.trim();
-        let request = if request.is_empty() { "(none given)" } else { request };
-        Some(format!("Use this Tilde skill for the request below.\n\n{skill}\n\nRequest: {request}"))
+        let mut matched: Vec<(String, String)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for (at, ch) in text.char_indices() {
+            if ch != trigger {
+                continue;
+            }
+            if text[..at].chars().next_back().is_some_and(|c| !c.is_whitespace() && c != '(') {
+                continue;
+            }
+            let after = &text[at + ch.len_utf8()..];
+            let name: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if name.is_empty() {
+                continue;
+            }
+            // A `/` followed immediately by `/` (e.g. `/api/users`) is a path, not a skill.
+            if trigger == '/' && after[name.len()..].starts_with('/') {
+                continue;
+            }
+            if seen.contains(&name) {
+                continue;
+            }
+            if let Ok(skill) = self.load(&name) {
+                seen.insert(name.clone());
+                matched.push((name, skill));
+            }
+        }
+        if matched.is_empty() {
+            return None;
+        }
+        if matched.len() == 1 && trigger == '/' {
+            let name = &matched[0].0;
+            if let Some(rest) = trimmed.strip_prefix('/').and_then(|s| s.strip_prefix(name.as_str())) {
+                if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                    let request = rest.trim();
+                    let request = if request.is_empty() { "(none given)" } else { request };
+                    return Some(format!(
+                        "Use this Tilde skill for the request below.\n\n{}\n\nRequest: {request}",
+                        matched[0].1
+                    ));
+                }
+            }
+        }
+        let header = if matched.len() == 1 {
+            "Use this Tilde skill for the request below."
+        } else {
+            "Use these Tilde skills for the request below."
+        };
+        let body: String = matched.into_iter().map(|(_, s)| s).collect::<Vec<_>>().join("\n\n---\n\n");
+        Some(format!("{header}\n\n{body}\n\nRequest: {trimmed}"))
+    }
+}
+
+/// Directories where `agent` finds skills installed in `folder` or globally.
+fn skill_dirs(agent: &str, folder: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let home = crate::home::user_home();
+    match agent {
+        crate::agent::CLAUDE => {
+            dirs.push(folder.join(".claude").join("skills"));
+            dirs.push(folder.join(".agents").join("skills"));
+            if let Some(h) = &home {
+                dirs.push(h.join(".claude").join("skills"));
+                dirs.push(h.join(".agents").join("skills"));
+            }
+        }
+        crate::agent::CODEX => {
+            dirs.push(folder.join(".codex").join("skills"));
+            dirs.push(folder.join(".agents").join("skills"));
+            if let Some(h) = &home {
+                dirs.push(h.join(".codex").join("skills"));
+                dirs.push(h.join(".agents").join("skills"));
+            }
+        }
+        crate::agent::CURSOR => {
+            dirs.push(folder.join(".cursor").join("skills"));
+            dirs.push(folder.join(".claude").join("skills"));
+            dirs.push(folder.join(".agents").join("skills"));
+            if let Some(h) = &home {
+                dirs.push(h.join(".cursor").join("skills"));
+                dirs.push(h.join(".claude").join("skills"));
+                dirs.push(h.join(".agents").join("skills"));
+            }
+        }
+        crate::agent::ANTIGRAVITY => {
+            dirs.push(folder.join(".agent").join("skills"));
+            dirs.push(folder.join(".agents").join("skills"));
+            if let Some(h) = &home {
+                dirs.push(h.join(".gemini").join("antigravity").join("skills"));
+                dirs.push(h.join(".agents").join("skills"));
+            }
+        }
+        _ => {}
+    }
+    dirs
+}
+
+fn scan_skill_dirs(dirs: &[PathBuf]) -> Vec<(CommandInfo, PathBuf)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for entry in paths {
+            let Some(dir_name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
+            // `entry.is_dir()` follows symlinks (used by `npx skills add`).
+            if dir_name.starts_with('.') || !entry.is_dir() {
+                continue;
+            }
+            let skill_md = entry.join(FILE);
+            if !skill_md.is_file() {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&skill_md) else { continue };
+            let (header_name, header_desc) = parse_header(&text);
+            let name = header_name
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| dir_name.to_string());
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let description = header_desc.unwrap_or_default().trim().to_string();
+            out.push((
+                CommandInfo {
+                    name,
+                    description,
+                    hint: None,
+                    aliases: Vec::new(),
+                    skill: true,
+                },
+                skill_md,
+            ));
+        }
+    }
+    out
+}
+
+fn discover_in(dirs: &[PathBuf]) -> Vec<CommandInfo> {
+    scan_skill_dirs(dirs).into_iter().map(|(c, _)| c).collect()
+}
+
+/// Skills installed on disk for `agent` in `folder` or user skill folders.
+pub fn discover_installed(agent: &str, folder: &Path) -> Vec<CommandInfo> {
+    discover_in(&skill_dirs(agent, folder))
+}
+
+/// Path to `SKILL.md` for an installed skill `name`, if found on disk.
+pub fn find_installed_path(agent: &str, folder: &Path, name: &str) -> Option<PathBuf> {
+    scan_skill_dirs(&skill_dirs(agent, folder))
+        .into_iter()
+        .find(|(c, _)| c.name == name)
+        .map(|(_, path)| path)
+}
+
+/// Merges disk-discovered skills into an agent's command list, marking matching
+/// entries as skills and filling any missing description or entry.
+pub fn merge_installed(commands: &mut Vec<CommandInfo>, installed: Vec<CommandInfo>) {
+    for skill in installed {
+        if let Some(existing) = commands.iter_mut().find(|c| c.name == skill.name) {
+            existing.skill = true;
+            if existing.description.is_empty() && !skill.description.is_empty() {
+                existing.description = skill.description;
+            }
+        } else {
+            commands.push(skill);
+        }
     }
 }
 
@@ -609,6 +782,9 @@ mod tests {
         let md = src.join("kb.md");
         std::fs::write(&md, skill_md("kb", "d")).unwrap();
         skills.import(&md).unwrap();
+        let other = src.join("other.md");
+        std::fs::write(&other, skill_md("other", "o")).unwrap();
+        skills.import(&other).unwrap();
         let expanded = skills.expand("/kb  fix the docs\nplease").unwrap();
         assert!(expanded.contains("Do the thing."));
         assert!(expanded.ends_with("Request: fix the docs\nplease"));
@@ -616,6 +792,63 @@ mod tests {
         assert_eq!(skills.expand("/compact"), None);
         assert_eq!(skills.expand("kb please"), None);
         assert_eq!(skills.expand("/../kb"), None);
+        assert_eq!(skills.expand("check /kb/file"), None);
+
+        // Multiple skills & mid-message skills expand together, and Codex uses `$`.
+        let multi = skills.expand_for(crate::agent::CLAUDE, "please /kb and /other").unwrap();
+        assert!(multi.starts_with("Use these Tilde skills"));
+        assert!(multi.contains("Skill \"kb\""));
+        assert!(multi.contains("Skill \"other\""));
+        assert!(multi.ends_with("Request: please /kb and /other"));
+
+        let codex = skills.expand_for(crate::agent::CODEX, "use $kb here").unwrap();
+        assert!(codex.starts_with("Use this Tilde skill"));
+        assert!(codex.contains("Skill \"kb\""));
+        assert_eq!(skills.expand_for(crate::agent::CODEX, "/kb"), None);
+    }
+
+    #[test]
+    fn installed_skills_are_discovered_including_symlinks() {
+        let base = temp("discover");
+        let project = base.join("project");
+        let shared = base.join("shared");
+        let skill_src = shared.join("x");
+        std::fs::create_dir_all(&skill_src).unwrap();
+        std::fs::write(skill_src.join(FILE), skill_md("x", "From symlink")).unwrap();
+        let local_skills = project.join("local");
+        std::fs::create_dir_all(local_skills.join("plain")).unwrap();
+        std::fs::write(local_skills.join("plain").join(FILE), "# Plain\nno frontmatter\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&skill_src, local_skills.join("x")).unwrap();
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(local_skills.join("x")).unwrap();
+            std::fs::write(local_skills.join("x").join(FILE), skill_md("x", "From symlink")).unwrap();
+        }
+        let global_skills = base.join("global");
+        std::fs::create_dir_all(global_skills.join("x")).unwrap();
+        std::fs::write(global_skills.join("x").join(FILE), skill_md("x", "Global copy")).unwrap();
+
+        let found = discover_in(&[local_skills, global_skills]);
+        assert_eq!(
+            found,
+            vec![
+                CommandInfo { name: "plain".into(), description: "".into(), hint: None, aliases: vec![], skill: true },
+                CommandInfo { name: "x".into(), description: "From symlink".into(), hint: None, aliases: vec![], skill: true },
+            ]
+        );
+
+        let mut cmds = vec![
+            CommandInfo { name: "compact".into(), description: "c".into(), hint: None, aliases: vec![], skill: false },
+            CommandInfo { name: "x".into(), description: "".into(), hint: None, aliases: vec![], skill: false },
+        ];
+        merge_installed(&mut cmds, found);
+        assert_eq!(cmds.len(), 3);
+        assert!(!cmds[0].skill);
+        assert!(cmds[1].skill);
+        assert_eq!(cmds[1].description, "From symlink");
+        assert_eq!(cmds[2].name, "plain");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]

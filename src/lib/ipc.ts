@@ -82,6 +82,7 @@ export type AgentEvent =
       description: string | null;
       tool_uses: number | null;
       last_tool: string | null;
+      total_tokens?: number | null;
     }
   | {
       kind: "task_ended";
@@ -90,6 +91,7 @@ export type AgentEvent =
       status: "completed" | "failed" | "stopped";
       summary: string | null;
       duration_ms?: number | null;
+      total_tokens?: number | null;
     }
   | { kind: "context_usage"; used: number; max: number; parts?: { name: string; tokens: number }[] }
   | { kind: "error"; message: string }
@@ -413,13 +415,17 @@ export type CommandInfo = {
   /** What it takes after the name, if the agent says. */
   hint: string | null;
   aliases: string[];
-  /** A skill picked with `$` (Codex's way), not a `/` command. */
+  /** Marks a skill (picked with `$` on Codex, or `/` on other agents). */
   skill?: boolean;
 };
 
 /** The slash commands an agent takes in a folder, as it reports them. A second or a few. */
 export const listCommands = (agent: AgentId, folder: string) =>
   invoke<CommandInfo[]>("list_commands", { agent, folder });
+
+/** Skills installed in the project or user skill folders (fast local scan). */
+export const listInstalledSkills = (agent: AgentId, folder: string) =>
+  invoke<CommandInfo[]>("list_installed_skills", { agent, folder });
 
 /** Native file picker for the given extensions. Null if the user cancels. */
 export async function pickFile(name: string, extensions: string[]): Promise<string | null> {

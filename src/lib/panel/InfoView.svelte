@@ -40,7 +40,9 @@
     if (agent.state === "failed" && agent.answer) return agent.answer.trim().split("\n")[0];
     if (agent.state !== "running") {
       const n = agent.steps.filter((s) => s.type === "tool").length;
-      return n ? `${n} step${n === 1 ? "" : "s"}` : "";
+      return [n ? `${n} step${n === 1 ? "" : "s"}` : "", agent.tokens ? `${tokens(agent.tokens)} tokens` : ""]
+        .filter(Boolean)
+        .join(" · ");
     }
     if (agent.live) return agent.live;
     for (let i = agent.steps.length - 1; i >= 0; i--) {

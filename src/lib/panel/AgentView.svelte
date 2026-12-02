@@ -9,7 +9,7 @@
   import Markdown from "../chat/Markdown.svelte";
   import WorkRun from "../chat/WorkRun.svelte";
   import type { Chat } from "../state/chat.svelte";
-  import { ago, runTime, type Agent, type AgentStep } from "../state/chatInfo.svelte";
+  import { ago, runTime, tokens as formatTokens, type Agent, type AgentStep } from "../state/chatInfo.svelte";
   import type { ToolCall } from "../tools";
   import { MARKS } from "./agentMarks";
 
@@ -57,12 +57,13 @@
   const top = $derived.by(() => {
     const time = runTime(agent, now);
     const steps = `${tools} step${tools === 1 ? "" : "s"}`;
+    const usage = agent.tokens ? `${formatTokens(agent.tokens)} tokens` : "";
     if (running) {
       const last = agent.lastAt ? `last step ${ago(now - agent.lastAt)}` : "";
-      return [time && `running ${time}`, steps, last].filter(Boolean).join(" · ");
+      return [time && `running ${time}`, steps, usage, last].filter(Boolean).join(" · ");
     }
     const how = agent.state === "done" ? "done" : agent.state;
-    return [time ? `${how} after ${time}` : how, steps].join(" · ");
+    return [time ? `${how} after ${time}` : how, steps, usage].filter(Boolean).join(" · ");
   });
 
   let promptOpen = $state(false);

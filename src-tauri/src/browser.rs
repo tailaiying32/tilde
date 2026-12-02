@@ -1162,8 +1162,12 @@ impl Browsers {
                     return Err(format!("Tab {} has no page yet; call open with tab {0}.", key.tab));
                 }
                 let value = self.page_action(&key, tool, args).await?;
+                if matches!(tool, "click" | "type") {
+                    self.guard_keys().await;
+                }
                 if tool == "click" {
                     self.settle(&key).await;
+                    self.guard_keys().await;
                 }
                 let mut out = match value {
                     Value::String(s) => s,

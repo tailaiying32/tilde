@@ -672,9 +672,9 @@ impl SessionManager {
 
         let agent = self.agent(session_id)?;
         let replied = if show { self.answer_by_message(session_id, agent.as_ref()) } else { Vec::new() };
-        // A typed `/name` for one of the app's skills goes to the agent with
-        // the skill attached; the chat keeps what the user typed.
-        let expanded = if show { inner.skills.expand(text) } else { None };
+        // Typed `/name` (or `$name` on Codex) for the app's skills goes to the
+        // agent with the skill attached; the chat keeps what the user typed.
+        let expanded = if show { inner.skills.expand_for(&agent_id, text) } else { None };
         // Something the app left for this chat's agent (its folder moved,
         // say) is told once, with the next message the user sends.
         // A `/command` handed on to the agent stays exactly as typed: a note

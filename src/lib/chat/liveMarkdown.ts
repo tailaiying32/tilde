@@ -55,6 +55,22 @@ const hide = Decoration.replace({});
 const mark = (cls: string) => Decoration.mark({ class: cls });
 const line = (cls: string) => Decoration.line({ class: cls });
 
+/** A horizontal divider (`---`) drawn when the cursor isn't on its line. */
+class HrWidget extends WidgetType {
+  eq() {
+    return true;
+  }
+  toDOM() {
+    const hr = document.createElement("span");
+    hr.className = "cm-md-hr";
+    hr.setAttribute("aria-hidden", "true");
+    return hr;
+  }
+  ignoreEvent() {
+    return false;
+  }
+}
+
 /** Lines with the cursor or a selection on them, where a heading's marks show. None while unfocused. */
 function activeLines(view: EditorView): Set<number> {
   const lines = new Set<number>();
@@ -178,9 +194,20 @@ function decorate(view: EditorView): DecorationSet {
           case "QuoteMark":
           case "TableDelimiter":
           case "CodeInfo":
-          case "HorizontalRule":
             out.push(mark("cm-md-mark").range(node.from, node.to));
             return;
+          case "HorizontalRule": {
+            const l = doc.lineAt(node.from);
+            if (active.has(l.number)) {
+              out.push(mark("cm-md-mark").range(node.from, node.to));
+            } else {
+              const whole = l.text.trim() === doc.sliceString(node.from, node.to).trim();
+              out.push(
+                Decoration.replace({ widget: new HrWidget() }).range(whole ? l.from : node.from, whole ? l.to : node.to),
+              );
+            }
+            return;
+          }
           case "Blockquote": {
             for (let pos = node.from; pos <= node.to; ) {
               const l = doc.lineAt(pos);
@@ -586,6 +613,14 @@ const look = EditorView.theme({
   ".cm-md-link, .cm-md-linktext": { color: "var(--accent)" },
   ".cm-md-link": { textDecoration: "underline", textUnderlineOffset: "2px", cursor: "pointer" },
   ".cm-md-quote": { color: "var(--dim)", borderLeft: "1px solid var(--dim)", paddingLeft: "2ch !important" },
+  ".cm-md-hr": {
+    display: "inline-block",
+    width: "100%",
+    height: "0",
+    borderTop: "1px solid var(--line)",
+    verticalAlign: "middle",
+    cursor: "text",
+  },
   ".cm-md-codeblock": { backgroundColor: "var(--panel)", paddingLeft: "1ch !important" },
   // Words stay whole (the editor's wrapping would split them); a table too
   // wide for the panel scrolls on its own instead.

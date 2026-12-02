@@ -1703,6 +1703,7 @@ fn update(state: &mut State, d: &Dialect, own: &[String], u: &Value) -> Vec<Agen
                 status: status.to_string(),
                 summary: None,
                 duration_ms: None,
+                total_tokens: None,
             });
         }
         "session_info_update" => {
