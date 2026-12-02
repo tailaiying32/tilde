@@ -4,7 +4,16 @@
 // app. The last lists are kept so the menu is full from the first `/` next
 // time; each is read again once per run.
 
-import { agentLabel, listCommands, listSkills, type AgentId, type CommandInfo, type SkillInfo } from "./ipc";
+import {
+  agentLabel,
+  CODEX,
+  listCommands,
+  listInstalledSkills,
+  listSkills,
+  type AgentId,
+  type CommandInfo,
+  type SkillInfo,
+} from "./ipc";
 
 /** A command in the menu. `tilde` marks the app's own: `/model`, `/btw`, `/clear`, or one of its skills. */
 export type Command = CommandInfo & { tilde?: "model" | "btw" | "clear" | "skill" };
@@ -141,10 +150,17 @@ function load(): Record<string, CommandInfo[]> {
   }
 }
 
-const store = $state<{ lists: Record<string, CommandInfo[]>; skills: SkillInfo[] }>({ lists: load(), skills: [] });
-/** Lists asked for in this run. */
-const asked = new Set<string>();
-let skillsAsked = false;
+const store = $state<{
+  lists: Record<string, CommandInfo[]>;
+  installed: Record<string, CommandInfo[]>;
+  skills: SkillInfo[];
+}>({ lists: load(), installed: {}, skills: [] });
+const inFlight = new Set<string>();
+const lastFetched = new Map<string, number>();
+const lastDiskFetched = new Map<string, number>();
+let lastSkillsFetched = 0;
+const COMMANDS_TTL = 30_000;
+const DISK_TTL = 1_000;
 
 const keyOf = (agent: AgentId, folder: string) => `${agent}\n${folder}`;
 
@@ -160,7 +176,7 @@ function save() {
 
 /** Reads Tilde's skills again: after one is imported or removed. */
 export async function refreshSkills(): Promise<void> {
-  skillsAsked = true;
+  lastSkillsFetched = Date.now();
   try {
     store.skills = await listSkills();
   } catch {
@@ -169,22 +185,36 @@ export async function refreshSkills(): Promise<void> {
 }
 
 /**
- * Asks the agent for its commands in the folder, once per run. A failed ask
- * (say the agent isn't found yet, at startup) is tried again next time.
+ * Asks the agent for its commands in the folder (cached briefly), and refreshes
+ * Tilde and disk-installed skills immediately so newly added skills show up
+ * without restarting.
  */
 export function fetchCommands(agent: AgentId, folder: string): void {
-  if (!skillsAsked) void refreshSkills();
+  const now = Date.now();
+  if (now - lastSkillsFetched >= DISK_TTL) {
+    lastSkillsFetched = now;
+    void refreshSkills();
+  }
   if (!folder) return;
   const key = keyOf(agent, folder);
-  if (asked.has(key)) return;
-  asked.add(key);
+  if (now - (lastDiskFetched.get(key) ?? 0) >= DISK_TTL) {
+    lastDiskFetched.set(key, now);
+    listInstalledSkills(agent, folder)
+      .then((list) => {
+        store.installed[key] = list;
+      })
+      .catch(() => {
+        lastDiskFetched.delete(key);
+      });
+  }
+  if (inFlight.has(key) || now - (lastFetched.get(key) ?? 0) < COMMANDS_TTL) return;
+  inFlight.add(key);
   listCommands(agent, folder)
     .then((list) => {
+      inFlight.delete(key);
       // Every agent lists some; none means it wasn't ready, so ask again later.
-      if (!list.length) {
-        asked.delete(key);
-        return;
-      }
+      if (!list.length) return;
+      lastFetched.set(key, Date.now());
       // Newest last, so the oldest go first when trimming.
       delete store.lists[key];
       store.lists[key] = list;
@@ -192,32 +222,96 @@ export function fetchCommands(agent: AgentId, folder: string): void {
     })
     .catch(() => {
       // Keep the saved list meanwhile.
-      asked.delete(key);
+      inFlight.delete(key);
     });
 }
 
-/** What the `/` menu offers: Tilde's own commands and skills, then the agent's, by name. */
+function tildeSkillCommands(): Command[] {
+  return store.skills.map((skill) => ({
+    name: skill.name,
+    description: skill.description,
+    hint: null,
+    aliases: [],
+    skill: true,
+    tilde: "skill" as const,
+  }));
+}
+
+/** What the `/` menu offers at position 0: Tilde's own commands, skills (except Codex, which uses `$`), and the agent's commands. */
 export function commandsFor(agent: AgentId, folder: string): Command[] {
   const own = [MODEL, BTW, CLEAR];
   const out: Command[] = [...own];
   const taken = new Set(own.map((c) => c.name));
-  for (const skill of store.skills) {
-    if (taken.has(skill.name)) continue;
-    taken.add(skill.name);
-    out.push({ name: skill.name, description: skill.description, hint: null, aliases: [], tilde: "skill" });
+  const key = keyOf(agent, folder);
+  if (agent !== CODEX) {
+    for (const skill of tildeSkillCommands()) {
+      if (taken.has(skill.name)) continue;
+      taken.add(skill.name);
+      out.push(skill);
+    }
   }
-  for (const command of store.lists[keyOf(agent, folder)] ?? []) {
-    // A Tilde skill of the same name is the one attached (see `Skills::expand`).
-    if (command.skill || taken.has(command.name) || HIDDEN[agent].has(command.name) || command.name.startsWith("__")) continue;
+  for (const command of store.lists[key] ?? []) {
+    if (agent === CODEX && command.skill) continue;
+    if (taken.has(command.name) || HIDDEN[agent].has(command.name) || command.name.startsWith("__")) continue;
     taken.add(command.name);
     out.push(command);
+  }
+  if (agent !== CODEX) {
+    for (const skill of store.installed[key] ?? []) {
+      if (taken.has(skill.name) || HIDDEN[agent].has(skill.name) || skill.name.startsWith("__")) continue;
+      taken.add(skill.name);
+      out.push(skill);
+    }
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-/** The agent's skills picked with `$` (Codex's), by name; none for the others. */
+/** Codex's skills picked with `$` (imported + Codex's + disk-installed); none for other agents. */
 export function skillsFor(agent: AgentId, folder: string): Command[] {
-  return (store.lists[keyOf(agent, folder)] ?? []).filter((c) => c.skill).sort((a, b) => a.name.localeCompare(b.name));
+  if (agent !== CODEX) return [];
+  const key = keyOf(agent, folder);
+  const out: Command[] = [];
+  const taken = new Set<string>();
+  for (const skill of tildeSkillCommands()) {
+    if (taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    out.push(skill);
+  }
+  for (const skill of store.lists[key] ?? []) {
+    if (!skill.skill || taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    out.push(skill);
+  }
+  for (const skill of store.installed[key] ?? []) {
+    if (taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    out.push(skill);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** Skills offered mid-message on `/` for non-Codex agents. */
+export function midSlashSkillsFor(agent: AgentId, folder: string): Command[] {
+  if (agent === CODEX) return [];
+  const key = keyOf(agent, folder);
+  const out: Command[] = [];
+  const taken = new Set<string>();
+  for (const skill of tildeSkillCommands()) {
+    if (taken.has(skill.name)) continue;
+    taken.add(skill.name);
+    out.push(skill);
+  }
+  for (const command of store.lists[key] ?? []) {
+    if (!command.skill || taken.has(command.name) || HIDDEN[agent].has(command.name) || command.name.startsWith("__")) continue;
+    taken.add(command.name);
+    out.push(command);
+  }
+  for (const skill of store.installed[key] ?? []) {
+    if (taken.has(skill.name) || HIDDEN[agent].has(skill.name) || skill.name.startsWith("__")) continue;
+    taken.add(skill.name);
+    out.push(skill);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 /**

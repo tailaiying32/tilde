@@ -1,7 +1,7 @@
 <script lang="ts">
   // The message box: a prompt marker, a plain text area, and one faint line of
   // context under it. Enter sends; Shift+Enter adds a line.
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import BranchMark from "../BranchMark.svelte";
   import { agentLabel, clipboardFiles, CLAUDE, CURSOR, onFileDrop, pickFolder, readImageFile, type AgentId, type Mode, type ModelInfo } from "../ipc";
@@ -16,7 +16,16 @@
   import CommentDock from "./CommentDock.svelte";
   import { chatInOrder } from "./comments";
   import SuggestMenu from "./SuggestMenu.svelte";
-  import { commandsFor, fetchCommands, findCommand, matchCommands, screenOnly, skillsFor, type Command } from "../commands.svelte";
+  import {
+    commandsFor,
+    fetchCommands,
+    findCommand,
+    matchCommands,
+    midSlashSkillsFor,
+    screenOnly,
+    skillsFor,
+    type Command,
+  } from "../commands.svelte";
 
   let {
     chat,
@@ -59,12 +68,23 @@
   onMount(() => {
     grow();
     box.focus();
+    let lastWidth = box.clientWidth;
+    const resize = new ResizeObserver(() => {
+      if (box.clientWidth === lastWidth) return;
+      lastWidth = box.clientWidth;
+      grow();
+    });
+    resize.observe(box);
     // Files dropped anywhere on the window land in the message box.
-    return onFileDrop((paths) => {
+    const offDrop = onFileDrop((paths) => {
       if (!drops) return;
       box.focus();
       void addPaths(paths);
     });
+    return () => {
+      resize.disconnect();
+      offDrop();
+    };
   });
 
   // Asking for a new chat while already on an empty one changes nothing on
@@ -171,13 +191,21 @@
     };
   });
 
-  // The box is measured by letting it collapse for a moment. The composer's
-  // own height is held meanwhile: otherwise the chat above would stretch into
-  // the freed space and back, and lose its place at the end on every key.
+  // The box is measured with overflow hidden so collapsing it never flashes
+  // a layout-taking scroll bar that narrows the text and wraps an extra line.
+  // The composer's own height is held meanwhile: otherwise the chat above
+  // would stretch into the freed space and back, and lose its place at the end.
   function grow() {
     frame.style.height = `${frame.offsetHeight}px`;
+    const top = box.scrollTop;
+    const max = parseFloat(getComputedStyle(box).maxHeight) || Infinity;
+    box.style.overflowY = "hidden";
     box.style.height = "auto";
-    box.style.height = `${box.scrollHeight}px`;
+    const content = box.scrollHeight;
+    const capped = content > max;
+    box.style.overflowY = capped ? "auto" : "hidden";
+    box.style.height = `${capped ? max : content}px`;
+    if (capped) box.scrollTop = top;
     frame.style.height = "";
     syncMirror();
   }
@@ -208,16 +236,39 @@
     return out.sort((a, b) => a.at - b.at);
   }
 
-  /** A known command the draft starts with, as `/name`: shown in colour, so a typo stands out by staying plain. */
-  const commandWord = $derived.by(() => {
-    const typed = chat.draft.match(/^\/([^\s/]+)/);
-    return typed && findCommand(commands, typed[1]) ? typed[0] : null;
-  });
+  /** Known commands and skills in the draft, shown in colour so typos stay plain. */
+  function commandPieces(): { at: number; text: string; command: true }[] {
+    const out: { at: number; text: string; command: true }[] = [];
+    const lead = chat.draft.match(/^\/([^\s/]+)(?=$|\s)/);
+    if (lead && findCommand(commands, lead[1])) {
+      out.push({ at: 0, text: lead[0], command: true });
+    }
+    if (midSlashSkills.length) {
+      for (const m of chat.draft.matchAll(/(?:^|\s)(\/([^\s/]+))(?=$|\s|[.,;:!?)\]])/g)) {
+        const slashAt = m.index + m[0].length - m[1].length;
+        if (slashAt === 0 && lead) continue;
+        const clean = m[2].replace(/[.,;:!?)\]]+$/, "");
+        if (clean && findCommand(midSlashSkills, clean)) {
+          out.push({ at: slashAt, text: `/${clean}`, command: true });
+        }
+      }
+    }
+    if (skills.length) {
+      for (const m of chat.draft.matchAll(/(?:^|\s)(\$([^\s$]+))/g)) {
+        const dollarAt = m.index + m[0].length - m[1].length;
+        const clean = m[2].replace(/[.,;:!?)\]]+$/, "");
+        if (clean && findCommand(skills, clean)) {
+          out.push({ at: dollarAt, text: `$${clean}`, command: true });
+        }
+      }
+    }
+    return out;
+  }
 
-  /** The draft in pieces: plain text, a command, the words of images and files it carries, and web addresses. */
+  /** The draft in pieces: plain text, commands/skills, the words of images and files it carries, and web addresses. */
   const pieces = $derived.by(() => {
     const found: { at: number; text: string; open?: () => void; url?: string; command?: boolean }[] = [
-      ...(commandWord ? [{ at: 0, text: commandWord, command: true }] : []),
+      ...commandPieces(),
       ...words(),
       ...webLinks(chat.draft).map((link) => ({ ...link, url: link.text })),
     ].sort((a, b) => a.at - b.at);
@@ -440,18 +491,26 @@
   // the agent's side sends it as that skill.
 
   /** The @, / or $ being typed: where it and the cursor are, and the row the keys are on. */
-  let suggest = $state<{ kind: "chat" | "command" | "skill"; at: number; end: number; row: number } | null>(null);
+  let suggest = $state<{ kind: "chat" | "command" | "midSkill" | "skill"; at: number; end: number; row: number } | null>(null);
   /** An @ or / whose list was closed with Escape: it stays closed. */
   let dismissed = -1;
 
   // The commands are read from the agent the first time a chat on it shows
-  // in a folder (once per run), once the agents are found, and again on a
-  // `/` if that failed; until then the last list is offered.
+  // in a folder, and disk/imported skills refresh immediately on `/`/`$`.
   $effect(() => {
     if (ready) fetchCommands(chat.agent, chat.root);
   });
   const commands = $derived(commandsFor(chat.agent, chat.root));
   const skills = $derived(skillsFor(chat.agent, chat.root));
+  const midSlashSkills = $derived(midSlashSkillsFor(chat.agent, chat.root));
+  $effect(() => {
+    void commands;
+    void skills;
+    void midSlashSkills;
+    untrack(() => {
+      if (box && document.activeElement === box) findSuggest();
+    });
+  });
 
   const typedWord = $derived(suggest ? chat.draft.slice(suggest.at + 1, suggest.end) : "");
   const mentioned = $derived.by(() => {
@@ -460,7 +519,13 @@
     return chats.filter((c) => c.title.toLowerCase().includes(typed));
   });
   const commanded = $derived<Command[]>(
-    suggest?.kind === "command" ? matchCommands(commands, typedWord) : suggest?.kind === "skill" ? matchCommands(skills, typedWord) : [],
+    suggest?.kind === "command"
+      ? matchCommands(commands, typedWord)
+      : suggest?.kind === "midSkill"
+        ? matchCommands(midSlashSkills, typedWord)
+        : suggest?.kind === "skill"
+          ? matchCommands(skills, typedWord)
+          : [],
   );
   const suggestRows = $derived(
     suggest?.kind === "chat"
@@ -468,29 +533,30 @@
       : commanded.map((c) => ({ key: c.name, label: `${suggest?.kind === "skill" ? "$" : "/"}${c.name}`, detail: c.description })),
   );
 
-  /** Looks for an @ or a / being typed just before the cursor. */
+  /** Looks for an @, / or $ being typed just before the cursor. */
   function findSuggest() {
     const at = box && document.activeElement === box && box.selectionStart === box.selectionEnd ? box.selectionStart : -1;
     const before = at < 0 ? "" : chat.draft.slice(0, at);
-    // A / only as the message's first word; an @ after a space or at the
-    // start, so an address like me@example.com isn't one.
+    if (ready && /(?:^|\s)[/$][^\s/$]*$/.test(before)) fetchCommands(chat.agent, chat.root);
+    // Position-0 `/` offers all commands and skills; mid-message `/` offers only
+    // skills once at least one character is typed (so paths like `/api/users` stay quiet).
     const command = before.match(/^\/([^\s/]*)$/);
-    const mention = command || !chats.length ? null : before.match(/(?:^|\s)@((?:\S[^\n@[\]]{0,39})?)$/);
-    const skill = command || mention || !skills.length ? null : before.match(/(?:^|\s)\$([^\s$]*)$/);
-    const typed = command ?? mention ?? skill;
+    const midSkill = command || !midSlashSkills.length ? null : before.match(/(?:^|\s)\/([^\s/]+)$/);
+    const mention = command || midSkill || !chats.length ? null : before.match(/(?:^|\s)@((?:\S[^\n@[\]]{0,39})?)$/);
+    const skill = command || midSkill || mention || !skills.length ? null : before.match(/(?:^|\s)\$([^\s$]*)$/);
+    const typed = command ?? midSkill ?? mention ?? skill;
     if (!typed) {
       suggest = null;
       dismissed = -1;
       return;
     }
-    const kind = command ? "command" : skill ? "skill" : "chat";
-    if ((command || skill) && ready) fetchCommands(chat.agent, chat.root);
+    const kind = command ? "command" : midSkill ? "midSkill" : skill ? "skill" : "chat";
     const start = at - typed[1].length - 1;
     if (start === dismissed) suggest = null;
     else if (suggest?.at !== start || suggest.end !== at || suggest.kind !== kind) suggest = { kind, at: start, end: at, row: 0 };
   }
 
-  /** Puts the picked row in where the @ or / and what was typed after it are. */
+  /** Puts the picked row in where the @, / or $ and what was typed after it are. */
   async function pick(i: number) {
     if (!suggest) return;
     const { kind, at, end } = suggest;
@@ -514,14 +580,14 @@
       await apply({ from: at, to, insert, selStart: at + insert.length, selEnd: at + insert.length });
       return;
     }
-    if (picked.tilde === "model") {
+    if (kind === "command" && picked.tilde === "model") {
       // Take out what was typed (up to the end of the word) and open the menu.
       const word = chat.draft.slice(at).match(/^\S*\s?/)?.[0] ?? "";
       await apply({ from: at, to: at + word.length, insert: "", selStart: at, selEnd: at });
       open = "model";
       return;
     }
-    // The whole first word is replaced, if the cursor was inside it.
+    // The whole token is replaced, if the cursor was inside it.
     const word = chat.draft.slice(at).match(/^\S*/)?.[0] ?? "";
     const insert = `/${picked.name} `;
     const to = at + word.length + (chat.draft[at + word.length] === " " ? 1 : 0);
@@ -699,8 +765,8 @@
             rows={suggestRows}
             bind:row={suggest.row}
             onPick={(i) => void pick(i)}
-            label={suggest.kind === "chat" ? "Chats in this project" : "Commands"}
-            wide={suggest.kind === "command"}
+            label={suggest.kind === "chat" ? "Chats in this project" : suggest.kind === "command" ? "Commands" : "Skills"}
+            wide={suggest.kind !== "chat"}
           />
         {/if}
       </div>
@@ -859,6 +925,8 @@
     flex: 1;
     min-width: 0;
     resize: none;
+    overflow-y: hidden;
+    overflow-wrap: break-word;
     border: 0;
     outline: 0;
     padding: 0;

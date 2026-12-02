@@ -111,6 +111,7 @@ impl Waiting {
 struct Child {
     parent_tool: String,
     ended: bool,
+    total_tokens: Option<u64>,
 }
 
 #[derive(Default)]
@@ -898,14 +899,14 @@ async fn drive(shared: Arc<Shared>, opts: SpawnOptions, servers: Vec<(String, St
         if closing {
             break;
         }
-        next_turn(&shared, &thread_id).await;
+        next_turn(&shared, &thread_id, &opts.project_path).await;
     }
     // Closing stdin makes Codex exit.
     let _ = shared.rpc.tx.send(Out::Close);
 }
 
 /// What's waiting goes to Codex: into the running turn, or as a new one.
-async fn next_turn(shared: &Arc<Shared>, thread_id: &str) {
+async fn next_turn(shared: &Arc<Shared>, thread_id: &str, folder: &Path) {
     let (turn, messages, notes) = {
         let mut state = shared.state.lock().unwrap();
         // A plan waiting for its answer holds everything back.
@@ -936,7 +937,7 @@ async fn next_turn(shared: &Arc<Shared>, thread_id: &str) {
             None => return,
         }
     }
-    add_skills(&mut input, &shared.state.lock().unwrap().skills);
+    add_skills(&mut input, &shared.state.lock().unwrap().skills, Some(folder));
 
     // Mid-turn: Codex reads it while it works. If it can't take it now, it
     // waits for the turn to end.
@@ -1050,9 +1051,11 @@ fn skill_commands(reply: &Value) -> Vec<CommandInfo> {
 }
 
 /// Each skill a message names with `$name` goes with it as a skill input,
-/// once, as Codex's own screen sends a skill picked with `$`.
-fn add_skills(input: &mut Vec<Value>, skills: &HashMap<String, String>) {
-    let mut named: Vec<String> = Vec::new();
+/// once, as Codex's own screen sends a skill picked with `$`. Falls back to
+/// installed skill folders on disk so skills added mid-session still attach.
+fn add_skills(input: &mut Vec<Value>, skills: &HashMap<String, String>, folder: Option<&Path>) {
+    let mut named: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for part in input.iter().filter(|p| p["type"] == "text") {
         let text = part["text"].as_str().unwrap_or_default();
         for (at, _) in text.match_indices('$') {
@@ -1065,13 +1068,21 @@ fn add_skills(input: &mut Vec<Value>, skills: &HashMap<String, String>) {
                 .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
                 .collect();
             let name = name.trim_end_matches(['.', ':']).to_string();
-            if skills.contains_key(&name) && !named.contains(&name) {
-                named.push(name);
+            if name.is_empty() || seen.contains(&name) {
+                continue;
+            }
+            let path = skills.get(&name).cloned().or_else(|| {
+                folder
+                    .and_then(|dir| crate::skills::find_installed_path(crate::agent::CODEX, dir, &name))
+                    .map(|p| p.to_string_lossy().into_owned())
+            });
+            if let Some(path) = path {
+                seen.insert(name.clone());
+                named.push((name, path));
             }
         }
     }
-    for name in named {
-        let path = skills[&name].clone();
+    for (name, path) in named {
         input.push(json!({ "type": "skill", "name": name, "path": path }));
     }
 }
@@ -1769,7 +1780,10 @@ fn child_started(state: &mut State, thread: &str, tool_id: &str, item: &Value, o
     if state.children.contains_key(thread) {
         return;
     }
-    state.children.insert(thread.to_string(), Child { parent_tool: tool_id.to_string(), ended: false });
+    state.children.insert(
+        thread.to_string(),
+        Child { parent_tool: tool_id.to_string(), ended: false, total_tokens: None },
+    );
     let prompt = item["prompt"].as_str().unwrap_or_default();
     out.push(AgentEvent::TaskStarted {
         task_id: thread.to_string(),
@@ -1788,12 +1802,14 @@ fn child_ended(state: &mut State, thread: &str, status: &str, out: &mut Vec<Agen
     }
     child.ended = true;
     let tool_id = child.parent_tool.clone();
+    let total_tokens = child.total_tokens;
     out.push(AgentEvent::TaskEnded {
         task_id: thread.to_string(),
         tool_id: Some(tool_id),
         status: status.to_string(),
         summary: None,
         duration_ms: None,
+        total_tokens,
     });
     out.push(background(state));
 }
@@ -1945,10 +1961,31 @@ fn notification(shared: &Shared, method: &str, params: &Value) -> Vec<AgentEvent
                 out.extend(result(&mut state, &tool_id, String::new(), false, None));
             }
         }
-        "thread/tokenUsage/updated" if parent.is_none() => {
+        "thread/tokenUsage/updated" => {
             let usage = &params["tokenUsage"];
-            if let (Some(used), Some(max)) = (usage["last"]["totalTokens"].as_u64(), usage["modelContextWindow"].as_u64()) {
-                out.push(AgentEvent::ContextUsage { used, max, parts: Vec::new() });
+            match parent {
+                None => {
+                    if let (Some(used), Some(max)) = (usage["last"]["totalTokens"].as_u64(), usage["modelContextWindow"].as_u64()) {
+                        out.push(AgentEvent::ContextUsage { used, max, parts: Vec::new() });
+                    }
+                }
+                Some(tool_id) => {
+                    if let Some(total) = usage["total"]["totalTokens"].as_u64().or_else(|| usage["last"]["totalTokens"].as_u64()) {
+                        if let Some(thread) = params["threadId"].as_str() {
+                            if let Some(child) = state.children.get_mut(thread) {
+                                child.total_tokens = Some(total);
+                            }
+                            out.push(AgentEvent::TaskProgress {
+                                task_id: thread.to_string(),
+                                tool_id: Some(tool_id),
+                                description: None,
+                                tool_uses: None,
+                                last_tool: None,
+                                total_tokens: Some(total),
+                            });
+                        }
+                    }
+                }
             }
         }
         "account/rateLimits/updated" => out.extend(usage_events(&params["rateLimits"])),
@@ -2629,8 +2666,9 @@ mod tests {
             agents: 1,
             tasks: vec![BackgroundTask { id: "child".into(), kind: "agent".into(), description: "spawn1".into() }]
         }));
-        // Its steps carry the call's id; its turn ending ends the task.
+        // Its steps carry the call's id; token usage updates progress and sticks to TaskEnded.
         r.feed(note("item/completed", json!({ "threadId": "child", "item": { "type": "agentMessage", "id": "cm", "text": "Found it" } })));
+        r.feed(note("thread/tokenUsage/updated", json!({ "threadId": "child", "tokenUsage": { "total": { "totalTokens": 12450 }, "last": { "totalTokens": 4200 } } })));
         r.feed(note("turn/completed", json!({ "threadId": "child", "turn": { "id": "cu", "status": "completed" } })));
         let events = r.events();
         assert_eq!(
@@ -2641,8 +2679,19 @@ mod tests {
                 parent_tool_id: Some("spawn1".into())
             }
         );
-        assert!(matches!(&events[1], AgentEvent::TaskEnded { status, .. } if status == "completed"));
-        assert_eq!(events[2], AgentEvent::BackgroundWork { running: 0, agents: 0, tasks: vec![] });
+        assert_eq!(
+            events[1],
+            AgentEvent::TaskProgress {
+                task_id: "child".into(),
+                tool_id: Some("spawn1".into()),
+                description: None,
+                tool_uses: None,
+                last_tool: None,
+                total_tokens: Some(12450),
+            }
+        );
+        assert!(matches!(&events[2], AgentEvent::TaskEnded { status, total_tokens: Some(12450), .. } if status == "completed"));
+        assert_eq!(events[3], AgentEvent::BackgroundWork { running: 0, agents: 0, tasks: vec![] });
         assert!(!events.iter().any(|e| matches!(e, AgentEvent::TurnEnded { .. })), "the chat's own turn is not over");
     }
 
@@ -2768,7 +2817,7 @@ mod tests {
         ]);
         let skills = skill_paths(&reply);
         let mut input = vec![text_input("Use $imagegen, then $pdf:pdf. Not a$imagegen, $off or $1. Again $imagegen")];
-        add_skills(&mut input, &skills);
+        add_skills(&mut input, &skills, None);
         assert_eq!(&input[1..], [
             json!({ "type": "skill", "name": "imagegen", "path": "/s/imagegen/SKILL.md" }),
             json!({ "type": "skill", "name": "pdf:pdf", "path": "/s/pdf/SKILL.md" }),

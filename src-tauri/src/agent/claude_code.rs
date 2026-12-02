@@ -910,7 +910,7 @@ fn parse_commands(reply: &Value) -> Vec<CommandInfo> {
                     .flatten()
                     .filter_map(|a| a.as_str().map(str::to_owned))
                     .collect(),
-                skill: false,
+                skill: c["builtin"].as_bool() != Some(true),
             })
         })
         .collect()
@@ -1396,6 +1396,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                 description: v["description"].as_str().map(str::to_owned),
                 tool_uses: v["usage"]["tool_uses"].as_u64().map(|n| n as u32),
                 last_tool: v["last_tool_name"].as_str().map(str::to_owned),
+                total_tokens: v["usage"]["total_tokens"].as_u64(),
             });
         }
 
@@ -1414,6 +1415,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                 .to_string(),
                 summary: v["summary"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
                 duration_ms: v["usage"]["duration_ms"].as_u64(),
+                total_tokens: v["usage"]["total_tokens"].as_u64(),
             });
         }
         "system" if v["subtype"] == "task_updated" && v["patch"]["status"] == "killed" => {
@@ -1423,6 +1425,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                 status: "stopped".to_string(),
                 summary: None,
                 duration_ms: None,
+                total_tokens: None,
             });
         }
 
@@ -2203,6 +2206,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                 description: Some("Reading src/one.txt".into()),
                 tool_uses: Some(2),
                 last_tool: Some("Read".into()),
+                total_tokens: Some(21799),
             }]
         );
         // A finished task's `task_updated` is left to the notification after it.
@@ -2217,6 +2221,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                 status: "completed".into(),
                 summary: Some("Found two files.".into()),
                 duration_ms: Some(4293),
+                total_tokens: Some(26128),
             }]
         );
         let killed = r#"{"type":"system","subtype":"task_updated","task_id":"a09","patch":{"status":"killed"}}"#;
@@ -2374,7 +2379,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                     description: "(design) Write or review UX copy".into(),
                     hint: None,
                     aliases: vec![],
-                    skill: false,
+                    skill: true,
                 },
             ]
         );

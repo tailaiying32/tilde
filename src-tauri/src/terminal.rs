@@ -19,8 +19,10 @@
 //!   line saying why, and typing starts a fresh shell under it. The clock is
 //!   `Instant`, which doesn't advance while the Mac sleeps.
 //! - A shell that exits by itself (`exit`, Ctrl+D) takes its tab with it.
-//! - Quitting saves every tab's output and ends every shell. On the next start
-//!   the tabs are back, closed, with a "restored" line.
+//! - Quitting saves every live tab's output and ends every shell. On the next
+//!   start, tabs saved within the last day come back closed with a "restored"
+//!   line; once closed (idle, worktree gone, or never reopened after restore),
+//!   they aren't saved again and stay closed.
 //! - A tab opened in a chat's worktree keeps that worktree from being put away
 //!   while its shell runs, and is closed with a line when the worktree goes.
 //! - A tab an agent opened knows when its last command failed: its zsh starts
@@ -329,7 +331,12 @@ impl Terminals {
             let (cols, rows) = s.split_once('x')?;
             Some(size(cols.trim().parse().ok()?, rows.trim().parse().ok()?))
         });
+        let max_age = self.0.idle.as_millis().min(i64::MAX as u128) as i64;
+        let cutoff = now_ms().saturating_sub(max_age);
         for row in saved {
+            if row.saved_at <= 0 || row.saved_at < cutoff {
+                continue;
+            }
             let project = PathBuf::from(&row.project);
             let worktree = row.worktree.map(PathBuf::from).filter(|w| w.is_dir());
             let folder = PathBuf::from(&row.folder);
@@ -837,6 +844,10 @@ impl Terminals {
             for id in order {
                 let Some(tab) = state.tabs.get_mut(&id) else { continue };
                 tab.dirty = false;
+                // Already-closed tabs (idle, worktree gone, or never reopened after restore) stay closed.
+                if tab.live.is_none() {
+                    continue;
+                }
                 let position = positions.entry(tab.project.clone()).or_insert(0);
                 let start = if tab.tail.len() > SAVE_MAX { trim_point(&tab.tail, tab.tail.len() - SAVE_MAX) } else { 0 };
                 let mut output = last_size_mark(&tab.tail[..start]).map(|m| m.to_vec()).unwrap_or_default();
@@ -1850,6 +1861,76 @@ mod tests {
         let tab = again.run_for_agent(&project, "chat-1", None, SIZE, &|_| {}).unwrap();
         assert!(wait_for(&again, &tab.id, "30 52"));
         again.close(&tab.id);
+    }
+
+    #[test]
+    fn expired_saved_tabs_are_not_restored() {
+        let store = Arc::new(Store::in_memory());
+        let project = folder();
+        store.touch_session("chat-1", &project, "hi", "default", "default").unwrap();
+        let now = now_ms();
+        let row = |id: &str, saved_at: i64| SavedTerminal {
+            id: id.into(),
+            project: project.clone(),
+            folder: project.clone(),
+            worktree: None,
+            label: id.into(),
+            position: 0,
+            output: Vec::new(),
+            saved_at,
+            chat: None,
+        };
+        store.save_terminals(&[row("old", now - 10_000), row("fresh", now)]).unwrap();
+        let t = Terminals::with(Arc::new(|_| {}), store, Duration::from_secs(1));
+        t.restore();
+        let tabs = t.tabs(&project);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, "fresh");
+    }
+
+    #[test]
+    fn closed_tabs_stay_closed_across_restarts() {
+        let store = Arc::new(Store::in_memory());
+        let project = folder();
+        store.touch_session("chat-1", &project, "hi", "default", "default").unwrap();
+        let out: Out = Arc::new(|_| {});
+
+        // A tab closed as idle is not saved and does not return on restore.
+        let t = Terminals::with(out.clone(), store.clone(), Duration::from_millis(1));
+        let idle = t.open(&project, None, Some("idle".into()), 80, 24).unwrap();
+        let live = t.open(&project, None, Some("live".into()), 80, 24).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        t.place(Some(live.id.clone()), true);
+        t.close_unused();
+        assert!(t.tabs(&project).iter().find(|x| x.id == idle.id).unwrap().closed);
+        t.shutdown();
+
+        let second = Terminals::with(out.clone(), store.clone(), IDLE);
+        second.restore();
+        let tabs = second.tabs(&project);
+        assert_eq!(tabs.len(), 1);
+        assert_eq!(tabs[0].id, live.id);
+        // Never reopened after restore -> dropped on the next quit.
+        second.shutdown();
+
+        let third = Terminals::with(out.clone(), store.clone(), IDLE);
+        third.restore();
+        assert!(third.tabs(&project).is_empty());
+
+        // Reopening a restored tab by typing starts a live shell, so it stays across quits.
+        let fourth = Terminals::with(out.clone(), store.clone(), IDLE);
+        let tab = fourth.open(&project, None, Some("reopen".into()), 80, 24).unwrap();
+        fourth.shutdown();
+        let fifth = Terminals::with(out.clone(), store.clone(), IDLE);
+        fifth.restore();
+        assert_eq!(fifth.tabs(&project).len(), 1);
+        fifth.write(&tab.id, "echo back\r").unwrap();
+        assert!(wait_for(&fifth, &tab.id, "back"));
+        fifth.shutdown();
+
+        let sixth = Terminals::with(out, store, IDLE);
+        sixth.restore();
+        assert_eq!(sixth.tabs(&project).len(), 1);
     }
 
     #[test]

@@ -7,7 +7,7 @@
   import RenameField from "./RenameField.svelte";
   import { prLabel, shortPath } from "./paths";
   import { loadPrefs, savePrefs } from "./themes";
-  import { onMount } from "svelte";
+  import { onDestroy, onMount } from "svelte";
   import { updateCheck, updateInstall } from "./ipc";
 
   let { app, onsettings }: { app: AppState; onsettings: () => void } = $props();
@@ -60,8 +60,8 @@
     }),
   );
 
-  /** The folder being pressed; it starts dragging once the pointer moves a few pixels. */
-  let pressed: { path: string; y: number } | null = null;
+  /** The active drag's teardown, if any. */
+  let stopDrag: (() => void) | null = null;
   let dragging = $state<string | null>(null);
   /** Set by a drag, so the click that ends it doesn't fold the folder too. */
   let dragged = false;
@@ -69,31 +69,73 @@
 
   function press(e: PointerEvent, path: string) {
     if (e.button !== 0) return;
-    pressed = { path, y: e.clientY };
+    stopDrag?.();
+    const y0 = e.clientY;
+    const initial = [...order];
     dragged = false;
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+
+    // Live: the folder moves among the others as the pointer passes their middles.
+    const move = (ev: PointerEvent) => {
+      if ((ev.buttons & 1) === 0) {
+        finish(true);
+        return;
+      }
+      if (!dragging && Math.abs(ev.clientY - y0) < 4) return;
+      dragging = path;
+      dragged = true;
+      const others = order.filter((p) => p !== path);
+      const to = others.filter((p) => {
+        const r = blocks[p]?.getBoundingClientRect();
+        return r && ev.clientY > r.top + r.height / 2;
+      }).length;
+      const next = [...others.slice(0, to), path, ...others.slice(to)];
+      if (next.join("\n") !== order.join("\n")) order = next;
+    };
+
+    const finish = (keep: boolean) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", up);
+      window.removeEventListener("keydown", escape, true);
+      stopDrag = null;
+      const wasDragging = dragging !== null;
+      if (wasDragging) {
+        if (keep) savePrefs({ projectOrder: order });
+        else order = initial;
+      }
+      dragging = null;
+      if (dragged) {
+        // The click that ends a drag isn't a fold; if released off the button no click fires, so clear after this tick.
+        const swallow = (ev: Event) => {
+          ev.stopPropagation();
+          ev.preventDefault();
+        };
+        window.addEventListener("click", swallow, { capture: true, once: true });
+        setTimeout(() => {
+          window.removeEventListener("click", swallow, { capture: true });
+          dragged = false;
+        });
+      }
+    };
+
+    const up = () => finish(true);
+    const cancel = () => finish(false);
+    const escape = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || !dragging) return;
+      ev.stopPropagation();
+      finish(false);
+    };
+
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", up);
+    window.addEventListener("keydown", escape, true);
+    stopDrag = () => finish(false);
   }
 
-  // Live: the folder moves among the others as the pointer passes their middles.
-  function drag(e: PointerEvent) {
-    if (!pressed) return;
-    if (!dragging && Math.abs(e.clientY - pressed.y) < 4) return;
-    dragging = pressed.path;
-    dragged = true;
-    const others = order.filter((p) => p !== dragging);
-    const to = others.filter((p) => {
-      const r = blocks[p]?.getBoundingClientRect();
-      return r && e.clientY > r.top + r.height / 2;
-    }).length;
-    const next = [...others.slice(0, to), dragging, ...others.slice(to)];
-    if (next.join("\n") !== order.join("\n")) order = next;
-  }
-
-  function drop() {
-    if (dragging) savePrefs({ projectOrder: order });
-    pressed = null;
-    dragging = null;
-  }
+  onDestroy(() => stopDrag?.());
 
   /** The folder name folds one step: back to the first CAP chats, then away. */
   function fold(project: { id: string; path: string }) {
@@ -197,9 +239,6 @@
             title={project.path}
             onclick={() => fold(project)}
             onpointerdown={(e) => press(e, project.path)}
-            onpointermove={drag}
-            onpointerup={drop}
-            onpointercancel={drop}
           >
             <svg class="caret" class:shut={isFolded} viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
             <span class="name" class:missing={project.missing}>{shortPath(project.path, app.home, 20)}/</span>

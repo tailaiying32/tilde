@@ -392,7 +392,7 @@ const agentsChat: AgentEvent[] = [
   sub("ag1", "s3", "Read", { file_path: `${home}/code/tilde/src-tauri/src/terminal.rs` }),
   subResult("ag1", "s3", ""),
   subSaid("ag1", "Chats close in two places: `close_idle` (sessions.rs:512) after the idle timer, and `child.kill()` (sessions.rs:688) on quit. Terminals close their own shells separately."),
-  { kind: "task_ended", task_id: "t1", tool_id: "ag1", status: "completed", summary: "Chats close in two places: `close_idle` (sessions.rs:512) after the idle timer, and `child.kill()` (sessions.rs:688) on quit. Terminals close their own shells separately.", duration_ms: 108000 },
+  { kind: "task_ended", task_id: "t1", tool_id: "ag1", status: "completed", summary: "Chats close in two places: `close_idle` (sessions.rs:512) after the idle timer, and `child.kill()` (sessions.rs:688) on quit. Terminals close their own shells separately.", duration_ms: 108000, total_tokens: 21_799 },
   tool("ag3", "Agent", { description: "run session tests", prompt: "Run the session black-box tests and report failures." }),
   sub("ag3", "s9", "Bash", { command: "cargo test sessions::tests" }),
   subResult("ag3", "s9", "test black_box::idle_closes ... FAILED\nerror: test failed"),
@@ -426,7 +426,7 @@ function playAgents() {
   say(subResult("ag2", "s6", "4412  268144  claude --output-format stream-json\n4419  259872  claude --output-format stream-json"), 1000);
   say(subSaid("ag2", "About 260 MB each at rest. Sampling once a minute to see whether it grows."), 1200);
   say(sub("ag2", "s7", "Bash", { command: "sleep 60 && ps -o rss -p 4412" }), 1400);
-  say({ kind: "task_progress", task_id: "t2", tool_id: "ag2", description: "Running sleep 60 && ps -o rss -p 4412", tool_uses: 3, last_tool: "Bash" }, 1450);
+  say({ kind: "task_progress", task_id: "t2", tool_id: "ag2", description: "Running sleep 60 && ps -o rss -p 4412", tool_uses: 3, last_tool: "Bash", total_tokens: 14_200 }, 1450);
 }
 
 /** A chat where the agent asked for a worktree, waiting for the answer. */
@@ -1008,12 +1008,25 @@ const commands: Record<string, (args: Args) => unknown> = {
   set_mode: (args) => emit(args.sessionId, { kind: "mode_changed", mode: args.mode }),
   set_model: () => undefined,
   set_effort: () => undefined,
+  list_installed_skills: (args) => {
+    if (args.agent === "codex")
+      return [
+        { name: "imagegen", description: "Generate or edit images", hint: null, aliases: [], skill: true },
+        { name: "installed-x", description: "Skill installed via npx skills", hint: null, aliases: [], skill: true },
+      ];
+    return [
+      { name: "installed-x", description: "Skill installed via npx skills", hint: null, aliases: [], skill: true },
+    ];
+  },
   list_commands: async (args) => {
     // Late, as from a real agent process, so the menu is seen filling in.
     await new Promise((r) => setTimeout(r, 2500));
     // As the core sends them (trimmed): Claude Code's, then Cursor's and Codex's.
     if (args.agent === "codex")
-      return [{ name: "compact", description: "Summarize the conversation to free up context", hint: null, aliases: [] }];
+      return [
+        { name: "compact", description: "Summarize the conversation to free up context", hint: null, aliases: [] },
+        { name: "imagegen", description: "Generate or edit images", hint: null, aliases: [], skill: true },
+      ];
     if (args.agent === "antigravity")
       return [
         { name: "goal", description: "Run until the specified goal is completely finished.", hint: null, aliases: [] },
@@ -1030,11 +1043,11 @@ const commands: Record<string, (args: Args) => unknown> = {
         {"name": "split-to-prs", "description": "Split current work into small reviewable PRs. (builtin skill)", "hint": null, "aliases": []},
       ];
     return [
-      {"name": "design:ux-copy", "description": "(design) Write or review UX copy \u2014 microcopy, error messages, empty states, CTAs. Trigger with \"write copy for\", \"what should this button...", "hint": "<context or copy to review>", "aliases": ["ux-copy"]},
+      {"name": "design:ux-copy", "description": "(design) Write or review UX copy \u2014 microcopy, error messages, empty states, CTAs. Trigger with \"write copy for\", \"what should this button...", "hint": "<context or copy to review>", "aliases": ["ux-copy"], "skill": true},
       {"name": "verify", "description": "Verify that a code change actually does what it's supposed to by exercising it end-to-end and observing behavior \u2014 drive the affected flo...", "hint": null, "aliases": []},
       {"name": "debug", "description": "Enable debug logging for this session and help diagnose issues", "hint": "[issue description]", "aliases": []},
       {"name": "code-review", "description": "Review the current diff, or a PR number/branch/path target, for correctness bugs (plus reuse/simplification/efficiency cleanups where the...", "hint": "[low|medium|high|xhigh|max|ultra] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]", "aliases": ["review"]},
-      {"name": "simplify", "description": "Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only \u2014 it does not hu...", "hint": "[<target>]", "aliases": []},
+      {"name": "simplify", "description": "Review the changed code for reuse, simplification, efficiency, and altitude cleanups, then apply the fixes. Quality only \u2014 it does not hu...", "hint": "[<target>]", "aliases": [], "skill": true},
       {"name": "batch", "description": "Research and plan a large-scale change, then execute it in parallel across 5\u201330 isolated worktree agents that each open a PR.", "hint": "<instruction>", "aliases": []},
       {"name": "doctor", "description": "Health-check the user's Claude Code setup and fix issues: diagnose installation health \u2014 what the `claude doctor` terminal diagnostics co...", "hint": "[prompt-audit [<path>]]", "aliases": ["checkup"]},
       {"name": "loop", "description": "Run a prompt or slash command on a recurring interval (e.g. /loop 5m /foo). Omit the interval to let the model self-pace.", "hint": "[interval] [prompt]", "aliases": ["proactive"]},
@@ -1052,10 +1065,10 @@ const commands: Record<string, (args: Args) => unknown> = {
       {"name": "usage", "description": "Show session cost, plan usage, and what's contributing to your limits", "hint": null, "aliases": ["cost", "stats"]},
       {"name": "recap", "description": "Generate a one-line session recap now", "hint": null, "aliases": []},
       {"name": "goal", "description": "Set a goal \u2014 keep working until the condition is met", "hint": null, "aliases": []},
-      {"name": "learn", "description": "Use this skill when the user wants intellectual understanding \u2014 learning how or why something works, not getting a task done or solicitin...", "hint": null, "aliases": ["anthropic-skills:learn"]},
-      {"name": "pdf", "description": "Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combinin...", "hint": null, "aliases": ["anthropic-skills:pdf"]},
-      {"name": "skill-creator", "description": "Create new skills, modify and improve existing skills, and measure skill performance. Use when users want to create a skill from scratch,...", "hint": null, "aliases": ["anthropic-skills:skill-creator"]},
-      {"name": "xlsx", "description": "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit,...", "hint": null, "aliases": ["anthropic-skills:xlsx"]},
+      {"name": "learn", "description": "Use this skill when the user wants intellectual understanding \u2014 learning how or why something works, not getting a task done or solicitin...", "hint": null, "aliases": ["anthropic-skills:learn"], "skill": true},
+      {"name": "pdf", "description": "Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combinin...", "hint": null, "aliases": ["anthropic-skills:pdf"], "skill": true},
+      {"name": "skill-creator", "description": "Create new skills, modify and improve existing skills, and measure skill performance. Use when users want to create a skill from scratch,...", "hint": null, "aliases": ["anthropic-skills:skill-creator"], "skill": true},
+      {"name": "xlsx", "description": "Use this skill any time a spreadsheet file is the primary input or output. This means any task where the user wants to: open, read, edit,...", "hint": null, "aliases": ["anthropic-skills:xlsx"], "skill": true},
     ];
   },
   list_models: (args) => {

@@ -31,6 +31,100 @@ export type CommentBox = {
   destroy: () => void;
 };
 
+function posAt(root: Node, targetNode: Node, targetOffset: number): number {
+  let count = 0;
+  let found = false;
+  function walk(node: Node): void {
+    if (found) return;
+    if (node === targetNode) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        count += Math.min(targetOffset, (node.textContent ?? "").length);
+        found = true;
+        return;
+      }
+      for (let i = 0; i < targetOffset && i < node.childNodes.length; i++) {
+        walk(node.childNodes[i]);
+        if (found) return;
+      }
+      found = true;
+      return;
+    }
+    if (node.nodeType === Node.TEXT_NODE) {
+      count += (node.textContent ?? "").length;
+    } else if (node instanceof HTMLBRElement) {
+      count += 1;
+    } else {
+      for (const child of node.childNodes) {
+        walk(child);
+        if (found) return;
+      }
+    }
+  }
+  walk(root);
+  return count;
+}
+
+function resolvePos(root: HTMLElement, wanted: number): { node: Node; offset: number } {
+  let left = Math.max(0, wanted);
+  let result: { node: Node; offset: number } | null = null;
+  function walk(node: Node): void {
+    if (result) return;
+    if (node.nodeType === Node.TEXT_NODE) {
+      const len = (node.textContent ?? "").length;
+      if (left <= len) {
+        result = { node, offset: left };
+        return;
+      }
+      left -= len;
+    } else if (node instanceof HTMLBRElement) {
+      if (left === 0) {
+        const parent = node.parentNode!;
+        const idx = Array.prototype.indexOf.call(parent.childNodes, node);
+        result = { node: parent, offset: idx };
+        return;
+      }
+      left -= 1;
+      if (left === 0) {
+        const parent = node.parentNode!;
+        const idx = Array.prototype.indexOf.call(parent.childNodes, node);
+        result = { node: parent, offset: idx + 1 };
+        return;
+      }
+    } else {
+      for (const child of node.childNodes) {
+        walk(child);
+        if (result) return;
+      }
+    }
+  }
+  walk(root);
+  return result ?? { node: root, offset: root.childNodes.length };
+}
+
+/** Selection inside `root` measured as character offsets (counting `<br>` as 1), or null. */
+export function readSelection(root: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  return {
+    start: posAt(root, range.startContainer, range.startOffset),
+    end: posAt(root, range.endContainer, range.endOffset),
+  };
+}
+
+/** Sets the selection inside `root` using character offsets from `readSelection`. */
+export function writeSelection(root: HTMLElement, start: number, end: number): void {
+  const a = resolvePos(root, Math.min(start, end));
+  const b = resolvePos(root, Math.max(start, end));
+  const range = document.createRange();
+  range.setStart(a.node, a.offset);
+  range.setEnd(b.node, b.offset);
+  const sel = window.getSelection();
+  sel?.removeAllRanges();
+  sel?.addRange(range);
+}
+
 /**
  * A comment's box: plain text edited in place, in an element that is as big
  * as its text (a textarea isn't: sized by measuring a copy of the text, it
@@ -80,19 +174,55 @@ export function commentBox(
     // One line is as wide as its text already.
     if (lines.size > 1) box.style.width = `${Math.ceil(right - left) + 1}px`;
   };
+  let saved: { start: number; end: number } | null = null;
+  let pressingInside = false;
+  let windowBlurred = false;
+  const remember = () => {
+    if (windowBlurred || document.activeElement !== box || !document.hasFocus()) return;
+    const sel = readSelection(box);
+    if (sel) saved = sel;
+  };
+  const restoreSaved = () => {
+    if (!saved || !box.isConnected || document.activeElement !== box || pressingInside) return;
+    const now = readSelection(box);
+    if (windowBlurred || !now || (now.start === 0 && now.end === 0 && (saved.start > 0 || saved.end > 0))) {
+      writeSelection(box, saved.start, saved.end);
+    }
+  };
+  const recover = () => {
+    if (!windowBlurred) return;
+    restoreSaved();
+    requestAnimationFrame(() => {
+      if (!windowBlurred) return;
+      restoreSaved();
+      windowBlurred = false;
+    });
+  };
   const changed = () => {
     box.dataset.empty = box.textContent ? "" : "1";
     fit();
     resized();
   };
   box.addEventListener("input", () => {
+    windowBlurred = false;
     changed();
+    remember();
+  });
+  box.addEventListener("pointerdown", () => {
+    pressingInside = true;
+    windowBlurred = false;
+  });
+  box.addEventListener("keyup", remember);
+  box.addEventListener("mouseup", () => {
+    pressingInside = false;
+    remember();
   });
   box.addEventListener("keydown", (e) => {
     // Let Cmd+F / Ctrl+F reach the app's find handler.
     if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") return;
     // The box's own keys: the editor's (and the app's) never see them.
     e.stopPropagation();
+    windowBlurred = false;
     if (e.isComposing) return;
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -113,7 +243,24 @@ export function commentBox(
   const onPress = (e: PointerEvent) => {
     if (!dom.contains(e.target as Node)) pressedAway = Date.now();
   };
+  const onRelease = () => {
+    if (!pressingInside) return;
+    requestAnimationFrame(() => {
+      pressingInside = false;
+      remember();
+    });
+  };
+  const onWindowBlur = () => {
+    if (document.activeElement === box) windowBlurred = true;
+  };
+  const onWindowFocus = () => {
+    if (windowBlurred && document.activeElement === document.body && Date.now() - pressedAway >= 500) {
+      box.focus();
+    }
+    recover();
+  };
   const focus = () => {
+    windowBlurred = false;
     box.focus();
     const range = document.createRange();
     range.selectNodeContents(box);
@@ -121,30 +268,55 @@ export function commentBox(
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(range);
+    remember();
   };
-  box.addEventListener("focus", () => (ready = true));
+  box.addEventListener("focus", () => {
+    ready = true;
+    if (windowBlurred) recover();
+    else remember();
+  });
   box.addEventListener("blur", () => {
     if (!ready) return;
+    if (!document.hasFocus()) windowBlurred = true;
     requestAnimationFrame(() => {
       if (document.activeElement === box || !box.isConnected) return;
+      if (!document.hasFocus()) {
+        windowBlurred = true;
+        return;
+      }
       // A click or tab elsewhere: done. Otherwise the window was only moved: take the cursor back.
       if (Date.now() - pressedAway < 500 || document.activeElement !== document.body) done(value(), false);
-      else focus();
+      else {
+        box.focus();
+        if (saved) writeSelection(box, saved.start, saved.end);
+        else focus();
+      }
     });
   });
   return {
     box,
     set: (next) => {
       box.textContent = next;
+      saved = null;
       changed();
     },
     focus,
     mount() {
       window.addEventListener("pointerdown", onPress, true);
+      window.addEventListener("pointerup", onRelease, true);
+      window.addEventListener("pointercancel", onRelease, true);
+      window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("focus", onWindowFocus);
+      document.addEventListener("selectionchange", remember);
       changed();
     },
     destroy() {
       window.removeEventListener("pointerdown", onPress, true);
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+      window.removeEventListener("blur", onWindowBlur);
+      window.removeEventListener("focus", onWindowFocus);
+      document.removeEventListener("selectionchange", remember);
     },
   };
 }

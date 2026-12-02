@@ -217,6 +217,8 @@ pub enum AgentEvent {
         description: Option<String>,
         tool_uses: Option<u32>,
         last_tool: Option<String>,
+        #[serde(default)]
+        total_tokens: Option<u64>,
     },
     /// A task finished: "completed", "failed" or "stopped". `summary` is the
     /// answer it handed back, when the agent sends one.
@@ -228,6 +230,8 @@ pub enum AgentEvent {
         /// How long it ran, when the agent says.
         #[serde(default)]
         duration_ms: Option<u64>,
+        #[serde(default)]
+        total_tokens: Option<u64>,
     },
     /// How full the context window is, read after each turn. Saved, so a
     /// reopened chat shows its last reading.
@@ -571,7 +575,8 @@ mod tests {
             tool_id: None,
             description: None,
             tool_uses: None,
-            last_tool: None
+            last_tool: None,
+            total_tokens: None,
         }
         .is_saved());
         assert!(AgentEvent::ContextUsage { used: 1, max: 2, parts: vec![] }.is_saved());

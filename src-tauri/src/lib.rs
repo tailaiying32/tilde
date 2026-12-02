@@ -1128,18 +1128,30 @@ async fn list_models(
 }
 
 /// The slash commands an agent (Claude Code if none is named) takes in a
-/// folder, as it reports them. Starts a short-lived agent process: about a
-/// second for Claude Code, a few for Cursor.
+/// folder, as it reports them, merged with skills installed on disk.
 #[tauri::command]
 async fn list_commands(
     state: State<'_, AppState>,
     agent: Option<String>,
     folder: String,
 ) -> Result<Vec<CommandInfo>, String> {
-    let (adapter, binary) = state.agents.get(agent.as_deref().unwrap_or(agent::CLAUDE))?;
-    tauri::async_runtime::spawn_blocking(move || adapter.list_commands(&binary, Path::new(&folder)))
-        .await
-        .map_err(|e| e.to_string())?
+    let agent_id = agent.as_deref().unwrap_or(agent::CLAUDE).to_string();
+    let (adapter, binary) = state.agents.get(&agent_id)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&folder);
+        let mut commands = adapter.list_commands(&binary, path)?;
+        skills::merge_installed(&mut commands, skills::discover_installed(&agent_id, path));
+        Ok(commands)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Skills installed in the project or user skill folders (fast local scan, no CLI).
+#[tauri::command]
+fn list_installed_skills(agent: Option<String>, folder: String) -> Vec<CommandInfo> {
+    let agent_id = agent.as_deref().unwrap_or(agent::CLAUDE);
+    skills::discover_installed(agent_id, Path::new(&folder))
 }
 
 /// Runs an agent's own sign-in (Claude Code if none is named), which opens
@@ -1638,6 +1650,7 @@ pub fn run() {
             set_effort,
             list_models,
             list_commands,
+            list_installed_skills,
             sign_in,
             side_send,
             side_withdraw_message,
