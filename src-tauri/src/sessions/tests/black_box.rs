@@ -168,6 +168,10 @@ fn opens(rig: &Rig, gh: &Gh, number: i64, state: &str, dir: &Path) {
 async fn end_turn(rig: &Rig) {
     rig.manager.0.pr_checked.lock().unwrap().clear();
     rig.turn_ends();
+    // The app's work after a turn runs git before it looks pull requests up,
+    // which takes about a second where git starts slowly (Windows): wait
+    // until it has marked the chat looked up, then for the lookup itself.
+    until(|| !rig.manager.0.pr_checked.lock().unwrap().is_empty()).await;
     settle().await;
 }
 
@@ -342,6 +346,9 @@ async fn old_chat(state: &str) -> (PathBuf, PathBuf, Worktree, Gh) {
         let tip = commit(&wt.path, "a.txt", "work\n");
         end_turn(&rig).await;
         close(&rig).await;
+        // The exit starts a cleanup pass in the background. A restart comes
+        // after the old app has stopped, so wait for that pass to finish.
+        drop(rig.manager.0.sweep_lock.lock().await);
         (wt, tip)
     };
     let db = rusqlite::Connection::open(dir.join("tilde.db")).unwrap();

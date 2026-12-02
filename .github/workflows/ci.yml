@@ -1,0 +1,74 @@
+name: CI
+
+# Checks only. Releases are built by hand (scripts/release.sh), so nothing
+# here signs, bundles or needs a secret.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+# A newer push to the same pull request or branch replaces the run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    name: Frontend (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run build
+      - run: npm run build:site
+
+  # No frontend build first: outside `tauri build`, the app is compiled to
+  # load the dev server's address, so cargo doesn't read dist/.
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      RUST_BACKTRACE: 1
+    defaults:
+      run:
+        working-directory: src-tauri
+    steps:
+      - uses: actions/checkout@v7
+
+      # Pull requests start from main's cache and save none of their own:
+      # the build folder is several gigabytes, and a repo's caches are capped.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The terminal tests start the user's shell. The runner's account uses
+      # bash; the app's users on a Mac have zsh, and one test runs only there.
+      - if: runner.os == 'macOS'
+        run: echo "SHELL=/bin/zsh" >> "$GITHUB_ENV"
+
+      # Building the tests compiles the whole app, so it covers `cargo check`.
+      - name: Build the tests
+        run: cargo test --locked --no-run
+
+      - name: Run the tests
+        run: cargo test --locked
