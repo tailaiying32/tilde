@@ -92,8 +92,19 @@
   // Gaps that start open (auto-collapse off, or opened before) need the whole
   // file's diff. Fetch it once the card comes near the screen, so a long
   // stack of files doesn't load every one up front.
+  // Until it arrives the lines are held back: drawn now, the gaps would show
+  // shut and then spring open. A fetch that brought nothing is not asked for
+  // again until the file's diff changes.
+  let triedWhole = $state<DiffFile | null>(null);
   const needsWhole = $derived(
-    hasGaps && !shut && !fullMode && !whole && openGaps.size > 0 && file.hunks.length > 0 && !!onneedwhole,
+    hasGaps &&
+      !shut &&
+      !fullMode &&
+      !whole &&
+      openGaps.size > 0 &&
+      file.hunks.length > 0 &&
+      !!onneedwhole &&
+      triedWhole !== file,
   );
   $effect(() => {
     const el = card;
@@ -102,7 +113,10 @@
       (entries) => {
         if (!entries.some((e) => e.isIntersecting)) return;
         observer.disconnect();
-        onneedwhole?.(file.path).catch((e) => (error = String(e)));
+        const asked = file;
+        onneedwhole?.(file.path)
+          .catch((e) => (error = String(e)))
+          .finally(() => (triedWhole = asked));
       },
       { rootMargin: "600px 0px" },
     );
@@ -254,6 +268,9 @@
     </div>
   {:else if file.hunks.length === 0}
     <div class="placeholder">{file.status === "renamed" ? "File renamed without content changes" : "Empty file"}</div>
+  {:else if needsWhole}
+    <!-- Waiting for the lines of its open gaps. -->
+    <div class="hunks waiting"></div>
   {:else}
     <div class="hunks">
       {#each shown.sections as section, idx (`${section.folds.length}:${section.gap}:${section.hunk.old_start}:${section.hunk.new_start}:${section.hunk.lines.length}:${idx}:${layout}`)}

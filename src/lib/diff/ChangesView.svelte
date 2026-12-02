@@ -183,16 +183,27 @@
           }
         }
         data = { ...data, files };
-        // A whole diff still holds while its file's diff is the same; the
-        // rest are fetched again by their cards when needed.
+        // A whole diff still holds while its file's diff is the same. One
+        // that no longer does, and the first file on show, are fetched here,
+        // so they come up with their gaps already open; the rest are fetched
+        // by their cards when they come near the screen.
         const before = new Map((result?.files ?? []).map((f) => [f.path, f]));
         const kept = new Map<string, DiffFile>();
+        const first = files.find((f) => f.path === chat.diffActiveFile) ?? files[0];
+        const wanted: string[] = [];
         for (const f of files) {
           const whole = wholeFiles.get(f.path);
           const old = before.get(f.path);
           if (whole && old && sameFile(old, f)) kept.set(f.path, whole);
+          else if ((whole || f === first) && startsOpen(f)) wanted.push(f.path);
         }
-        if (kept.size !== wholeFiles.size) wholeFiles = kept;
+        const fetched = await Promise.all(wanted.map((path) => oneFile(scope, path, true).catch(() => null)));
+        if (mine !== reqSeq) return;
+        wanted.forEach((path, i) => {
+          const whole = fetched[i];
+          if (whole) kept.set(path, whole);
+        });
+        wholeFiles = kept;
       }
 
       if (data === null) {
@@ -241,21 +252,20 @@
   // the ones shut. Kept per comparison, as other hunks mean other gaps.
   const autoCollapse = $derived(chat.panelWide ? diffView.wideCollapseGaps : diffView.narrowCollapseGaps);
   const gapScope = $derived(`${chat.diffScope}:${chat.diffTurn ?? ""}`);
-  const openGaps = $derived.by(() => {
-    const map = new Map<string, ReadonlySet<number>>();
-    for (const file of result?.files ?? []) {
-      const key = `${gapScope}\0${file.path}`;
-      if (autoCollapse) {
-        map.set(file.path, chat.diffOpenedGaps.get(key) ?? NO_GAPS);
-        continue;
-      }
-      const shut = chat.diffClosedGaps.get(key);
-      const open = new Set<number>();
-      for (let g = 0; g <= file.hunks.length; g++) if (!shut?.has(g)) open.add(g);
-      map.set(file.path, open);
-    }
-    return map;
-  });
+  function gapsOf(file: DiffFile): ReadonlySet<number> {
+    const key = `${gapScope}\0${file.path}`;
+    if (autoCollapse) return chat.diffOpenedGaps.get(key) ?? NO_GAPS;
+    const shut = chat.diffClosedGaps.get(key);
+    const open = new Set<number>();
+    for (let g = 0; g <= file.hunks.length; g++) if (!shut?.has(g)) open.add(g);
+    return open;
+  }
+  const openGaps = $derived(new Map((result?.files ?? []).map((f) => [f.path, gapsOf(f)])));
+  /** Whether a file comes up with a gap open, and so needs its whole diff. */
+  function startsOpen(file: DiffFile): boolean {
+    if (file.binary || file.status === "added" || file.status === "deleted" || !file.hunks.length) return false;
+    return gapsOf(file).size > 0;
+  }
 
   async function oneFile(scope: DiffScope, path: string, whole: boolean): Promise<DiffFile | null> {
     const one = await gitDiff(chat.sessionId, scope, path, whole);
@@ -660,7 +670,7 @@
   <!-- The comments waiting to go, docked at the foot as a doc's are. Sending
        from full screen goes back to the chat, to see the answer. -->
   {#if chat.diffComments.length}
-    <div class="foot">
+    <div class="foot" class:wide={chat.panelWide}>
       <CommentDock
         items={diffInOrder(chat.diffComments).map((c) => ({
           id: c.id,
@@ -697,6 +707,11 @@
     margin: 0 var(--pad-x) var(--foot-y);
     padding-top: var(--gap);
     border-top: 1px solid var(--line);
+  }
+  /* Full screen: the line runs edge to edge, so the file tree's line ends on it. */
+  .foot.wide {
+    margin: 0 0 var(--foot-y);
+    padding: var(--gap) var(--pad-x) 0;
   }
   .actions {
     display: flex;
