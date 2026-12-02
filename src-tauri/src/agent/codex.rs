@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::acp::terminate;
 use super::claude_code::{BATCH_PROMPT, TITLE_INPUT_CHARS, TITLE_PROMPT, batch_input, clean_title};
 use super::rpc::{Out, Rpc, RpcError};
-use super::{AgentAdapter, EventSink, ImagePayload, RunningAgent, SideCopy, SpawnOptions, mcp_http, plain_id};
+use super::{AgentAdapter, EventSink, ImagePayload, RunningAgent, SideCopy, SpawnOptions, job, mcp_http, plain_id};
 use crate::events::{AgentEvent, ApprovalKind, BackgroundTask, Block, CommandInfo, Decision, ModelInfo, SessionState};
 
 pub struct CodexAdapter;
@@ -409,6 +409,7 @@ struct SyncRpc {
     next: u64,
     /// Notifications that came while waiting for a reply, oldest first.
     notices: Vec<Value>,
+    _job: job::Job,
 }
 
 impl SyncRpc {
@@ -419,12 +420,7 @@ impl SyncRpc {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("Could not start Codex: {e}"))?;
+        let (mut child, _job) = job::spawn(&mut cmd).map_err(|e| format!("Could not start Codex: {e}"))?;
         let stdin = child.stdin.take().ok_or("Codex has no stdin")?;
         let stdout = child.stdout.take().ok_or("Codex has no stdout")?;
         let (tx, lines) = std::sync::mpsc::channel();
@@ -435,7 +431,7 @@ impl SyncRpc {
                 }
             }
         });
-        Ok(Self { child, stdin, lines, next: 1, notices: Vec::new() })
+        Ok(Self { child, stdin, lines, next: 1, notices: Vec::new(), _job })
     }
 
     fn write(&mut self, value: Value) -> Result<(), String> {
@@ -612,10 +608,8 @@ fn spawn(opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, S
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash
 
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start Codex: {e}"))?;
+    let (mut child, job) = job::spawn_async(&mut cmd).map_err(|e| format!("Could not start Codex: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("Codex has no stdin")?;
     let stdout = child.stdout.take().ok_or("Codex has no stdout")?;
     let stderr = child.stderr.take().ok_or("Codex has no stderr")?;
@@ -703,6 +697,9 @@ fn spawn(opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, S
                     },
                     _ = &mut stop_rx, if kill_at.is_none() => {
                         kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+                        // Windows: with everything it started.
+                        #[cfg(windows)]
+                        job.kill();
                         terminate(&mut child);
                         continue;
                     },
@@ -720,6 +717,10 @@ fn spawn(opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, S
                 receive(&shared, &value);
             }
             let clean_exit = matches!(child.wait().await, Ok(status) if status.success());
+            // It ended by itself: what it left running is not ended with it.
+            if kill_at.is_none() {
+                job.keep();
+            }
             shared.rpc.fail_all();
             drop(endpoint);
             let cancelled: Vec<String> = shared.state.lock().unwrap().waiting.drain().map(|(id, _)| id).collect();

@@ -330,12 +330,12 @@ fn act(args: &[&str], folder: &Path) -> Result<String, String> {
     }
 }
 
-/// Stops a `gh` that took too long.
+/// Stops a `gh` that took too long. On Windows, with what it started (`git`).
 fn kill(pid: u32) {
     #[cfg(unix)]
     let _ = Command::new("kill").arg(pid.to_string()).status();
     #[cfg(windows)]
-    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F"]).status();
+    let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).status();
 }
 
 /// Reads one pull request from `gh`'s JSON (the `FIELDS` above).
