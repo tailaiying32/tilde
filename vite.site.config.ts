@@ -10,6 +10,8 @@ import { svelte } from "@sveltejs/vite-plugin-svelte";
 const repo = fileURLToPath(new URL(".", import.meta.url));
 const site = fileURLToPath(new URL("./site", import.meta.url));
 
+const DEFAULT_GA_ID = "G-JLZVX8P9KE";
+
 function resolveSiteOrigin(): string {
   const raw =
     process.env.SITE_URL ||
@@ -18,15 +20,34 @@ function resolveSiteOrigin(): string {
   return raw.replace(/\/+$/, "");
 }
 
+function resolveGaId(): string {
+  if (process.env.GA_MEASUREMENT_ID !== undefined) return process.env.GA_MEASUREMENT_ID.trim();
+  return process.env.VERCEL_ENV === "production" ? DEFAULT_GA_ID : "";
+}
+
 function siteMetaPlugin(): Plugin {
   const origin = resolveSiteOrigin();
+  const gaId = resolveGaId();
   return {
     name: "tilde-site-meta",
-    transformIndexHtml(html) {
+    transformIndexHtml(html, ctx) {
       const canonical = origin ? `<link rel="canonical" href="${origin}/" />\n    <meta property="og:url" content="${origin}/" />` : "";
+      const analytics =
+        !ctx.server && gaId
+          ? [
+              `<script async src="https://www.googletagmanager.com/gtag/js?id=${encodeURIComponent(gaId)}"></script>`,
+              `    <script>`,
+              `      window.dataLayer = window.dataLayer || [];`,
+              `      function gtag(){dataLayer.push(arguments);}`,
+              `      gtag('js', new Date());`,
+              `      gtag('config', ${JSON.stringify(gaId)});`,
+              `    </script>`,
+            ].join("\n")
+          : "";
       return html
         .replaceAll("%SITE_ORIGIN%", origin)
-        .replace("<!-- %CANONICAL_TAGS% -->", canonical);
+        .replace("<!-- %CANONICAL_TAGS% -->", canonical)
+        .replace("<!-- %ANALYTICS_TAGS% -->", analytics);
     },
     generateBundle() {
       this.emitFile({
