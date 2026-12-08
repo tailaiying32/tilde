@@ -22,6 +22,7 @@
     inOrder,
     autotest,
     autotestReport,
+    bugReport,
     autotestWait,
     browserNavigate,
     checkSetup,
@@ -38,6 +39,7 @@
     type NewChatsChoice,
     type WorktreeChoice,
     type SetupInfo,
+    openFile,
   } from "./lib/ipc";
   import { attach } from "./lib/chat/images";
   import {
@@ -388,6 +390,8 @@
     let background = false;
     /** `[image n]` words of pictures attached for the next message. */
     let imageWords: string[] = [];
+    /** What @bugreport got back. */
+    let bugReportText: string | null = null;
     // Timed by the core: a hidden window's own timers run late.
     const pause = (ms: number) => autotestWait(ms);
     /** Resolves when the chat's process has exited. Driven by the event, not a timer. */
@@ -427,6 +431,8 @@
       //   @file <path>   add the file at <path>, as a drop would, to the next message
       //   @browser <url> open the browser view and type <url> in its address line;
       //                  waits for the page to load. `@browser` alone only shows the view.
+      //   @bugreport     log a window error and a failed command, then take a bug
+      //                  report of the open chat (the report's `bugReport`)
       //   @settings      open or close settings (drawn over the panel, hiding the page)
       //   @terminal <text>  show the terminal (opening a tab if the project has none)
       //                  and type <text> and Enter in the tab on show
@@ -450,7 +456,7 @@
       //                  locked, the page is frozen while nothing happens and this never
       //                  ends; wait for an event (like @exited) instead.
       const [, directive, value = ""] =
-        message.match(/^@(model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments)(?:\s+(\S+))?$/) ??
+        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments)(?:\s+(\S+))?$/) ??
         message.match(/^@(notes|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait)\s+(.+)$/s) ??
         [];
       const current = app.current;
@@ -508,6 +514,14 @@
         }
       }
       if (directive === "settings") showSettings = !showSettings;
+      if (directive === "bugreport") {
+        setTimeout(() => {
+          throw new Error("self-test window error");
+        });
+        await openFile("/no/such/file").catch(() => {});
+        await pause(300);
+        bugReportText = await bugReport(current.sessionId || null).catch((e) => String(e));
+      }
       if (directive === "info") {
         current.openInfo();
         current.info.show(null);
@@ -589,6 +603,7 @@
       JSON.stringify(
         {
           seconds: Math.round((performance.now() - started) / 100) / 10,
+          bugReport: bugReportText,
           model: current.model,
           modelsUsed,
           modesAfter,

@@ -312,7 +312,7 @@ impl SessionManager {
         for part in &ask.parts {
             let started = self.start_child(parent, part, &ask.from, &ask.repo_root).await;
             if let Err(e) = &started {
-                eprintln!("tilde: couldn't start a chat for \"{}\": {e}", part.title);
+                crate::log_warn!("new-chats", "couldn't start a chat for \"{}\": {e}", part.title);
             }
             chats.push(StartedChat {
                 title: part.title.clone(),

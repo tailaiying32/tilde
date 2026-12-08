@@ -1312,6 +1312,21 @@ impl Store {
             .collect())
     }
 
+    /// A chat's last `limit` saved events, oldest first: when each was saved
+    /// (ms since 1970) and the event as saved. For a bug report.
+    pub fn recent_events(&self, session_id: &str, limit: usize) -> Result<Vec<(i64, String)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut rows: Vec<(i64, String)> = conn
+            .prepare("SELECT created_at, payload FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2")
+            .map_err(err)?
+            .query_map(params![session_id, limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// The ID of every chat, the trash included.
     pub fn session_ids(&self) -> Result<std::collections::HashSet<String>, String> {
         let conn = self.conn.lock().unwrap();

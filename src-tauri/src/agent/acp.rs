@@ -564,7 +564,7 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
         match mcp_http::open(recording(&opts.tools, &served)) {
             Ok(endpoint) => Some(endpoint),
             Err(e) => {
-                eprintln!("tilde: the app's tools aren't available to {label}: {e}");
+                crate::log_warn!("tools", "the app's tools aren't available to {label}: {e}");
                 None
             }
         }

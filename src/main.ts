@@ -1,5 +1,6 @@
 import { mount } from "svelte";
 import App from "./App.svelte";
+import { logUi } from "./lib/ipc";
 
 // On a Mac the window draws into its own title bar (see tauri.conf.json), and
 // the sidebar leaves room at its top for the window buttons.
@@ -13,5 +14,9 @@ for (const key of Object.keys(localStorage)) {
   const renamed = "tilde." + key.slice("harness.".length);
   if (localStorage.getItem(renamed) === null) localStorage.setItem(renamed, localStorage.getItem(key)!);
 }
+
+// Errors in the window's own code go to the app's log file.
+addEventListener("error", (e) => logUi("error", `${e.message} (${e.filename}:${e.lineno})`));
+addEventListener("unhandledrejection", (e) => logUi("error", `unhandled: ${e.reason?.stack ?? String(e.reason)}`));
 
 mount(App,{ target: document.getElementById("app")! });
