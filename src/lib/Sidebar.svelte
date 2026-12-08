@@ -196,7 +196,6 @@
   let pointer = { x: 0, y: 0 };
   let openTimer = 0;
   let closeTimer = 0;
-  let overCard = false;
 
   function hover(e: PointerEvent, session: SessionRow, projectName?: string) {
     clearTimeout(openTimer);
@@ -225,16 +224,13 @@
   function closePeek() {
     clearTimeout(openTimer);
     clearTimeout(closeTimer);
-    overCard = false;
     peek = null;
   }
 
-  // Its chat was answered or read. Answered from the card, the card waits a
-  // moment: the agent may ask the next thing.
+  // Its chat was answered or read, or hover preview was turned off: close right away.
   $effect(() => {
-    if (!peek || waitingIds.has(peek.session.id)) return;
-    const timer = window.setTimeout(closePeek, overCard ? 1500 : 0);
-    return () => clearTimeout(timer);
+    if (!peek) return;
+    if (!app.hoverPreview || !waitingIds.has(peek.session.id)) closePeek();
   });
 
   onDestroy(closePeek);
@@ -301,7 +297,7 @@
 <!-- One chat's row. In the inbox, where rows from every project mix, it names its project. -->
 {#snippet chatRow(session: SessionRow, projectName: string, inInbox = false)}
   {@const dot = app.dot(session.id)}
-  {@const peekable = waitingIds.has(session.id)}
+  {@const peekable = app.hoverPreview && waitingIds.has(session.id)}
   <div
     class="row chat"
     class:active={session.id === app.current.sessionId}
@@ -434,14 +430,8 @@
     projectName={peek.projectName}
     top={peek.top}
     left={peek.left}
-    onenter={() => {
-      overCard = true;
-      clearTimeout(closeTimer);
-    }}
-    onleave={() => {
-      overCard = false;
-      leave();
-    }}
+    onenter={() => clearTimeout(closeTimer)}
+    onleave={leave}
     onclose={closePeek}
   />
 {/if}
@@ -491,8 +481,7 @@
   .proj {
     flex-shrink: 0;
     max-width: 8ch;
-    /* Clear of the pull request mark at the row's end, as a cut-off title is. */
-    margin: 0 1ch 0 auto;
+    margin-left: auto;
     padding-left: 1ch;
     overflow: hidden;
     text-overflow: ellipsis;

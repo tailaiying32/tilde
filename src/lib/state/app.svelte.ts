@@ -68,6 +68,14 @@ export class AppState {
     this.inbox = on;
     savePrefs({ inbox: on });
   }
+
+  /** Hovering a chat that needs the user opens its peek card (a setting). */
+  hoverPreview = $state(loadPrefs().hoverPreview);
+
+  setHoverPreview(on: boolean): void {
+    this.hoverPreview = on;
+    savePrefs({ hoverPreview: on });
+  }
   /** The newest reading of each usage limit, by agent and then limit name.
    *  Limits are per account, so any chat's reading counts. Saved, because an
    *  agent reports a limit only after a reply from a model it applies to. */

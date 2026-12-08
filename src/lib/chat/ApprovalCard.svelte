@@ -10,7 +10,8 @@
   import Markdown from "./Markdown.svelte";
 
   // `bare`: shown inside the sidebar's peek card, which draws the frame.
-  let { item, chat, bare = false }: { item: ApprovalItem; chat: Chat; bare?: boolean } = $props();
+  let { item, chat, bare = false, onanswer }: { item: ApprovalItem; chat: Chat; bare?: boolean; onanswer?: () => void } =
+    $props();
 
   const call = $derived({ toolId: "", name: item.toolName, input: item.input });
   const diff = $derived(diffLines(call));
@@ -63,6 +64,27 @@
   function sendAnswers() {
     const answers = Object.fromEntries(questions.map((q, i) => [q.question, answerTo(i)]));
     void chat.answer(item, "allow", undefined, answers);
+    onanswer?.();
+  }
+
+  function answer(decision: Parameters<Chat["answer"]>[1], message?: string) {
+    void chat.answer(item, decision, message);
+    onanswer?.();
+  }
+
+  function pickWorktree(choice: Parameters<Chat["chooseWorktree"]>[1]) {
+    void chat.chooseWorktree(item, choice);
+    onanswer?.();
+  }
+
+  function pickSite(decision: Parameters<Chat["chooseSite"]>[1]) {
+    void chat.chooseSite(item, decision);
+    onanswer?.();
+  }
+
+  function pickNewChats(choice: Parameters<Chat["chooseNewChats"]>[1]) {
+    void chat.chooseNewChats(item, choice);
+    onanswer?.();
   }
 
   const outcome = $derived.by(() => {
@@ -123,8 +145,8 @@
         </div>
       {/each}
       <div class="actions">
-        <button class="primary" onclick={() => chat.chooseNewChats(item, "start")}>Start {plural(parts.length)}</button>
-        <button onclick={() => chat.chooseNewChats(item, "no")}>Don't start</button>
+        <button class="primary" onclick={() => pickNewChats("start")}>Start {plural(parts.length)}</button>
+        <button onclick={() => pickNewChats("no")}>Don't start</button>
       </div>
     </div>
   {/if}
@@ -146,8 +168,8 @@
         <span class="accent">Worktree</span>{#if item.workName}&nbsp;· <span class="bright">{item.workName}</span>{/if}
       </div>
       <div class="actions">
-        <button class="primary" onclick={() => chat.chooseWorktree(item, "worktree")}>New worktree</button>
-        <button onclick={() => chat.chooseWorktree(item, "here")}>Work here</button>
+        <button class="primary" onclick={() => pickWorktree("worktree")}>New worktree</button>
+        <button onclick={() => pickWorktree("here")}>Work here</button>
       </div>
     </div>
   {/if}
@@ -168,9 +190,9 @@
       <div class="head"><span class="accent">Browser</span> · <span class="bright">{item.site}</span></div>
       {#if item.url}<div class="faint command">{item.url}</div>{/if}
       <div class="actions">
-        <button class="primary" onclick={() => chat.chooseSite(item, "allow")}>Allow once</button>
-        <button class="always" onclick={() => chat.chooseSite(item, "always_allow")}>Always allow</button>
-        <button onclick={() => chat.chooseSite(item, "deny")}>Deny</button>
+        <button class="primary" onclick={() => pickSite("allow")}>Allow once</button>
+        <button class="always" onclick={() => pickSite("always_allow")}>Always allow</button>
+        <button onclick={() => pickSite("deny")}>Deny</button>
       </div>
     </div>
   {/if}
@@ -225,25 +247,23 @@
     {/if}
   {/if}
 
-  <div class="actions">
+  <div class="actions" class:multi={Boolean(item.alwaysLabel && item.foreverLabel)}>
     {#if closed}
       <span class="faint">{outcome}</span>
     {:else if item.approval === "question"}
       <button class="primary" disabled={!complete} onclick={sendAnswers}>Send answers</button>
-      <button
-        onclick={() => chat.answer(item, "deny", "The user skipped these questions. Use your best judgment.")}
-      >
+      <button onclick={() => answer("deny", "The user skipped these questions. Use your best judgment.")}>
         Skip
       </button>
     {:else}
-      <button class="primary" onclick={() => chat.answer(item, "allow")}>Allow</button>
+      <button class="primary" onclick={() => answer("allow")}>Allow</button>
       {#if item.alwaysLabel}
-        <button class="always" onclick={() => chat.answer(item, "always_allow")}>{item.alwaysLabel}</button>
+        <button class="always" title={item.alwaysLabel} onclick={() => answer("always_allow")}>{item.alwaysLabel}</button>
       {/if}
       {#if item.foreverLabel}
-        <button class="always" onclick={() => chat.answer(item, "allow_forever")}>{item.foreverLabel}</button>
+        <button class="always" title={item.foreverLabel} onclick={() => answer("allow_forever")}>{item.foreverLabel}</button>
       {/if}
-      <button onclick={() => chat.answer(item, "deny")}>Deny</button>
+      <button onclick={() => answer("deny")}>Deny</button>
     {/if}
   </div>
 </div>
@@ -358,18 +378,26 @@
   }
   .actions {
     display: flex;
-    flex-wrap: wrap;
-    gap: 0 3ch;
+    flex-wrap: nowrap;
+    gap: 0.4em 3ch;
     margin-top: 0.4em;
+  }
+  .actions.multi {
+    flex-wrap: wrap;
+  }
+  .actions button {
+    flex-shrink: 0;
+    white-space: nowrap;
   }
   .actions button:not(.primary):hover {
     color: var(--bright);
   }
-  /* A rule can be long; keep it to one line. */
-  .always {
+  /* A rule can be long: shrink it to share one line with Allow and Deny. */
+  .actions .always {
+    flex: 0 1 auto;
+    min-width: 0;
     max-width: 44ch;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
   }
 </style>

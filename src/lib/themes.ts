@@ -179,6 +179,8 @@ type Prefs = {
   commentButton: boolean;
   /** The sidebar's inbox: chats that need you, gathered in a section of their own. */
   inbox: boolean;
+  /** Hovering a chat that needs you opens its peek card in the sidebar. */
+  hoverPreview: boolean;
   /** The app's icon, one of `appIcons`. Picked by hand: it doesn't follow the theme on show. */
   appIcon: string;
 };
@@ -240,10 +242,11 @@ export function loadPrefs(): Prefs {
       commentListOpen: saved.commentListOpen === true,
       commentButton: saved.commentButton !== false,
       inbox: saved.inbox !== false,
+      hoverPreview: saved.hoverPreview !== false,
       appIcon: appIcons.some((icon) => icon.id === saved.appIcon) ? saved.appIcon! : DEFAULT_APP_ICON,
     };
   } catch {
-    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, appIcon: DEFAULT_APP_ICON };
+    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, hoverPreview: true, appIcon: DEFAULT_APP_ICON };
   }
 }
 
