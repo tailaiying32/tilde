@@ -324,7 +324,8 @@ mod tests {
         install_panic_hook();
         let _ = std::panic::catch_unwind(|| panic!("boom {}", 7));
         let text: String = tail(10_000).join("\n");
-        assert!(text.contains("ERROR crash: boom 7 at src/log.rs:"), "{text}");
+        // `file!()` is this file as the compiler names it: with a backslash on Windows.
+        assert!(text.contains(&format!("ERROR crash: boom 7 at {}:", file!())), "{text}");
         let _ = fs::remove_dir_all(dir);
     }
 
