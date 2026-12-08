@@ -1411,7 +1411,11 @@ async fn sign_in(state: State<'_, AppState>, agent: Option<String>) -> Result<()
 
 #[tauri::command]
 fn close_session(state: State<'_, AppState>, session_id: String) {
-    state.sessions.close(&session_id);
+    if side_chat::chat_of(&session_id).is_ok() {
+        state.side.close(&session_id);
+    } else {
+        state.sessions.close(&session_id);
+    }
 }
 
 /// Self-test settings, read from the environment. Used to smoke-test and measure

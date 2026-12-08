@@ -54,8 +54,11 @@ export function tabKey(chat: Chat, action: TabAction): void {
       return;
     }
     case "info": {
-      // Its "tabs" are the overview and each subagent: nothing to open or close.
-      if (action === "prev" || action === "next") chat.info.step(action === "prev" ? -1 : 1);
+      if (action === "close") {
+        if (chat.info.shown) chat.info.close(chat.info.shown);
+      } else if (action === "prev" || action === "next") {
+        chat.info.step(action === "prev" ? -1 : 1);
+      }
       return;
     }
     default:

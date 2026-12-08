@@ -172,6 +172,8 @@ struct Session {
     idle_round: u64,
     /// Asked to exit; waiting for the process to finish up.
     closing: bool,
+    /// A title request is running in the background.
+    titling: bool,
     /// The process has background commands or agents running. An idle chat
     /// with any is kept open: closing it would end them.
     background: bool,
@@ -610,6 +612,20 @@ impl SessionManager {
             if let Some((branch, commit)) = blocking(move || worktree::head_of(&folder)).await {
                 let _ = inner.store.set_start(session_id, branch.as_deref(), &commit);
             }
+        }
+        let start_title = if created || (show && inner.store.needs_title(session_id).unwrap_or(false)) {
+            let mut sessions = inner.sessions.lock().unwrap();
+            let session = sessions.entry(session_id.to_string()).or_default();
+            if !session.titling {
+                session.titling = true;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if start_title {
             self.write_title(session_id, adapter.clone(), binary.clone(), text);
         }
 
@@ -662,7 +678,7 @@ impl SessionManager {
                     preferences: inner.home.preferences(),
                     env,
                 },
-                self.sink(session_id, run),
+                self.sink(session_id, run, &agent_id),
             );
             let agent = match agent {
                 Ok(agent) => agent,
@@ -1005,6 +1021,9 @@ impl SessionManager {
         let message = first_message.to_string();
         tokio::spawn(async move {
             let title = tokio::task::spawn_blocking(move || adapter.make_title(&binary, &message)).await;
+            if let Some(session) = manager.0.sessions.lock().unwrap().get_mut(&id) {
+                session.titling = false;
+            }
             let Ok(Ok(title)) = title else {
                 return;
             };
@@ -1038,9 +1057,10 @@ impl SessionManager {
     }
 
     /// What a process's events pass through: bookkeeping, saving, then the window.
-    fn sink(&self, session_id: &str, run: u64) -> EventSink {
+    fn sink(&self, session_id: &str, run: u64, agent_id: &str) -> EventSink {
         let manager = self.clone();
         let id = session_id.to_string();
+        let sink_agent = agent_id.to_string();
         Arc::new(move |event: AgentEvent| {
             let store = &manager.0.store;
             // A deleted chat's process may still talk while it stops; drop that.
@@ -1048,6 +1068,9 @@ impl SessionManager {
                 return;
             }
             let mut event = event;
+            if let AgentEvent::UsageUpdate { agent, .. } = &mut event {
+                agent.get_or_insert_with(|| sink_agent.clone());
+            }
             match &event {
                 // Saved at once, so a crash before the turn ends can still resume.
                 AgentEvent::SessionStarted {
@@ -1533,6 +1556,8 @@ mod tests {
         told: Arc<Mutex<Vec<String>>>,
         /// Plays a process that ignores being asked to exit.
         hang_on_close: Arc<AtomicBool>,
+        /// Makes `make_title` fail (e.g. while signed out).
+        fail_title: Arc<AtomicBool>,
         /// Requests waiting for an answer, as the real adapter keeps them.
         open: Arc<Mutex<Vec<String>>>,
         /// Every plan asked about; the open ones are the waiting plans.
@@ -1656,6 +1681,9 @@ mod tests {
             Ok(Vec::new())
         }
         fn make_title(&self, _: &Path, first_message: &str) -> Result<String, String> {
+            if self.fail_title.load(Ordering::SeqCst) {
+                return Err("not signed in".into());
+            }
             Ok(format!("Written: {first_message}"))
         }
         fn name_batch(&self, _: &Path, ask: &str, agents: &[String]) -> Result<String, String> {
@@ -2014,6 +2042,72 @@ are there now, so use the new paths.)\n\ncarry on",
         assert_eq!(told, 1);
         // Not saved in the history: the store holds the title.
         assert!(!rig.store.events("s1").unwrap().iter().any(|e| matches!(e, AgentEvent::TitleChanged { .. })));
+    }
+
+    #[tokio::test]
+    async fn auto_title_retries_after_failing_while_signed_out() {
+        let rig = rig(LONG);
+        rig.fake.fail_title.store(true, Ordering::SeqCst);
+        rig.send("Hello there").await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rig.store.session("s1").unwrap().unwrap().title, "Hello there");
+
+        rig.fake.fail_title.store(false, Ordering::SeqCst);
+        rig.send("Hello there").await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rig.store.session("s1").unwrap().unwrap().title, "Written: Hello there");
+
+        // A chat the user renamed is not overwritten when titling retries.
+        rig.fake.fail_title.store(true, Ordering::SeqCst);
+        rig.manager
+            .send_message("s2", crate::agent::CLAUDE, PathBuf::from("/proj"), None, None, None, "First", &[], "m1", &[])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        rig.manager.rename("s2", "Custom name").unwrap();
+        rig.fake.fail_title.store(false, Ordering::SeqCst);
+        rig.manager
+            .send_message("s2", crate::agent::CLAUDE, PathBuf::from("/proj"), None, None, None, "Second", &[], "m2", &[])
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(rig.store.session("s2").unwrap().unwrap().title, "Custom name");
+    }
+
+    #[tokio::test]
+    async fn usage_updates_carry_their_process_agent() {
+        let fake = Arc::new(Fake::default());
+        let agents = Agents::default();
+        agents.add(crate::agent::CLAUDE, fake.clone(), Some("claude".into()));
+        agents.add(crate::agent::ANTIGRAVITY, fake.clone(), Some("agy".into()));
+        let dir = std::env::temp_dir().join(format!("tilde-test-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::open(&dir).unwrap());
+        let seen: Arc<Mutex<Vec<AgentEvent>>> = Arc::default();
+        let out: Out = {
+            let seen = seen.clone();
+            Arc::new(move |envelope: Envelope| seen.lock().unwrap().push(envelope.event))
+        };
+        let timings = Timings { idle: Some(LONG), close_grace: Duration::from_millis(100), worktree_idle: Some(LONG), keep: Some(LONG) };
+        let home = Home::new(dir.join("home"));
+        let manager = SessionManager::build(agents, store, out, timings, dir, home, PrLookup::none());
+
+        manager
+            .send_message("s1", crate::agent::ANTIGRAVITY, PathBuf::from("/proj"), None, None, None, "hi", &[], "m1", &[])
+            .await
+            .unwrap();
+        let sink = fake.sinks.lock().unwrap().last().unwrap().clone();
+        sink(AgentEvent::UsageUpdate {
+            agent: None,
+            window: Some("gemini 5h".into()),
+            utilization: 0.1,
+            resets_at: None,
+        });
+        assert!(seen.lock().unwrap().contains(&AgentEvent::UsageUpdate {
+            agent: Some(crate::agent::ANTIGRAVITY.into()),
+            window: Some("gemini 5h".into()),
+            utilization: 0.1,
+            resets_at: None,
+        }));
     }
 
     #[tokio::test]

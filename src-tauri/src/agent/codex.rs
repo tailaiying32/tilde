@@ -1756,6 +1756,7 @@ fn usage_events(limits: &Value) -> Vec<AgentEvent> {
             let used = window["usedPercent"].as_f64()?;
             let length = window_name(window["windowDurationMins"].as_u64());
             Some(AgentEvent::UsageUpdate {
+                agent: None,
                 window: Some(match bucket {
                     Some(name) => format!("{name} {length}"),
                     None => length,
@@ -2724,8 +2725,8 @@ mod tests {
             r.events(),
             vec![
                 AgentEvent::ContextUsage { used: 16378, max: 258400, parts: vec![] },
-                AgentEvent::UsageUpdate { window: Some("5h".into()), utilization: 0.25, resets_at: Some(100) },
-                AgentEvent::UsageUpdate { window: Some("week".into()), utilization: 0.1, resets_at: Some(200) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("5h".into()), utilization: 0.25, resets_at: Some(100) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("week".into()), utilization: 0.1, resets_at: Some(200) },
                 AgentEvent::SignInNeeded { message: "Sign in again".into() },
             ]
         );
@@ -2744,13 +2745,13 @@ mod tests {
         assert_eq!(
             all_usage_events(&reply),
             vec![
-                AgentEvent::UsageUpdate { window: Some("month".into()), utilization: 0.09, resets_at: Some(1) },
-                AgentEvent::UsageUpdate { window: Some("Spark 5h".into()), utilization: 0.5, resets_at: Some(2) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("month".into()), utilization: 0.09, resets_at: Some(1) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("Spark 5h".into()), utilization: 0.5, resets_at: Some(2) },
             ]
         );
         // An older answer has only the single bucket.
         let old = json!({ "rateLimits": { "primary": { "usedPercent": 9, "windowDurationMins": 300, "resetsAt": 1 } } });
-        assert_eq!(all_usage_events(&old), vec![AgentEvent::UsageUpdate { window: Some("5h".into()), utilization: 0.09, resets_at: Some(1) }]);
+        assert_eq!(all_usage_events(&old), vec![AgentEvent::UsageUpdate { agent: None, window: Some("5h".into()), utilization: 0.09, resets_at: Some(1) }]);
     }
 
     #[test]
