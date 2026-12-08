@@ -56,12 +56,14 @@
     }
   }
 
-  // Again when a turn ends, the pull requests change, or the worktree comes or goes.
+  // Again when a turn starts or ends, the pull requests change, or the
+  // worktree comes or goes. Mid-turn too: only the buttons wait for the agent.
   $effect(() => {
     void chat.prs;
     void chat.workPath;
     void chat.wtStatus;
-    if (!chat.busy) void refresh();
+    void chat.busy;
+    void refresh();
   });
   onMount(() => {
     const back = () => void refresh();

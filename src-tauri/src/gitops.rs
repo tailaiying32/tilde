@@ -97,7 +97,8 @@ fn clashes(dir: &Path) -> Vec<String> {
 pub fn state(dir: &Path, base_hint: Option<&str>, github: bool) -> Result<GitState, String> {
     let branch = git(dir, ["symbolic-ref", "--short", "-q", "HEAD"]).ok().filter(|b| !b.is_empty());
     let base = base_of(dir, base_hint);
-    let changed = git(dir, ["status", "--porcelain"])?.lines().filter(|l| !l.is_empty()).count() as u32;
+    // No index lock: this also runs while the agent works in the folder.
+    let changed = git(dir, ["--no-optional-locks", "status", "--porcelain"])?.lines().filter(|l| !l.is_empty()).count() as u32;
     let has_remote = git(dir, ["remote"])?.lines().any(|r| r == "origin");
     let upstream = exists(dir, "@{u}");
     let ahead = if upstream {
