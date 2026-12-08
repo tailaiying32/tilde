@@ -536,6 +536,8 @@ export const clipboardFiles = () => invoke<string[]>("clipboard_files");
 export const readDoc = (path: string) => invoke<string>("read_doc", { path });
 /** Saves the user's edit to a markdown file the panel has read. */
 export const writeDoc = (path: string, text: string) => invoke<void>("write_doc", { path, text });
+/** Writes a pasted image beside a doc, before the edit that links to it is saved. */
+export const saveDocImage = (path: string, src: string, data: string) => invoke<void>("save_doc_image", { path, src, data });
 
 /** The user's working preferences file, for every agent; "" when there is none yet. */
 export const readPreferences = () => invoke<string>("read_preferences");

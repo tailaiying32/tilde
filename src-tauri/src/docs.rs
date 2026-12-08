@@ -10,7 +10,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
@@ -78,6 +78,76 @@ impl Docs {
     pub fn forget(&self, path: &Path) {
         self.readable.lock().unwrap().remove(path);
     }
+
+    pub fn save_image(&self, doc: &Path, src: &str, bytes: &[u8]) -> Result<(), String> {
+        if !self.readable.lock().unwrap().contains(doc) || !doc.is_file() {
+            return Err("This document can't be saved from the panel.".into());
+        }
+        let name = src.strip_prefix("assets/").filter(|s| is_paste_name(s)).ok_or("Invalid pasted image name.")?;
+        write_asset(doc.parent().ok_or("No document folder.")?, name, bytes)
+    }
+}
+
+// Only files named by the paste handler travel with a doc. User-written image links stay as written.
+fn is_paste_name(name: &str) -> bool {
+    let Some((id, ext)) = name.strip_prefix("paste-").and_then(|s| s.split_once('.')) else { return false };
+    matches!(ext, "png" | "jpg" | "gif" | "webp" | "svg")
+        && uuid::Uuid::try_parse(id).is_ok_and(|uuid| uuid.to_string() == id)
+}
+
+fn asset_dir(folder: &Path, create: bool) -> Result<PathBuf, String> {
+    let dir = folder.join("assets");
+    if create {
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e.to_string()),
+            _ => {}
+        }
+    }
+    if !fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return Err("The document's assets folder is missing or isn't a directory.".into());
+    }
+    Ok(dir)
+}
+
+fn write_asset(folder: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 > crate::MAX_IMAGE_FILE {
+        return Err("That image is too large.".into());
+    }
+    let dir = asset_dir(folder, true)?;
+    let target = dir.join(name);
+    let mut tmp = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    match tmp.persist_noclobber(&target) {
+        Ok(_) => Ok(()),
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Moving back, or retrying after a failed doc save: never overwrite a different file.
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                && fs::read(&target).is_ok_and(|b| b == bytes) {
+                Ok(())
+            } else {
+                Err(format!("A different file already exists at {}.", target.display()))
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn copy_pasted_images(text: &[u8], source: &Path, to: &Path) -> Result<(), String> {
+    let text = String::from_utf8_lossy(text);
+    let mut copied = HashSet::new();
+    for (i, _) in text.match_indices("(assets/paste-") {
+        let rest = &text[i + "(assets/".len()..];
+        let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.').next().unwrap_or("");
+        if !is_paste_name(name) || !copied.insert(name) { continue; }
+        // A pre-existing doc can quote a link or have a broken one. Moving it doesn't fix it.
+        if !source.join("assets").join(name).try_exists().map_err(|e| e.to_string())? { continue; }
+        let file = asset_dir(source, false)?.join(name);
+        if !fs::symlink_metadata(&file).is_ok_and(|m| m.is_file()) {
+            return Err(format!("Couldn't move the pasted image {name}."));
+        }
+        write_asset(to, name, &crate::read_image_at(&file, &crate::SHOWN_IMAGE_EXTENSIONS)?)?;
+    }
+    Ok(())
 }
 
 /// The two folders the docs menu shows.
@@ -417,6 +487,7 @@ pub fn move_to_chat(path: &Path, places: &Places) -> Result<PathBuf, String> {
 /// isn't there. Copied then removed, since a rename can't cross disks.
 fn move_into(bytes: &[u8], source: &Path, folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    copy_pasted_images(bytes, source.parent().ok_or("No document folder.")?, folder)?;
     for n in 1..1000 {
         let file = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
         let target = folder.join(file);
@@ -553,6 +624,57 @@ mod tests {
 
         fs::remove_dir_all(&chat).unwrap();
         fs::remove_dir_all(&project).unwrap();
+    }
+
+    #[test]
+    fn pasted_image_links_survive_naming_promotion_and_moving_back() {
+        let (root, places) = places("paste-move");
+        let docs = Docs::default();
+        let src = format!("assets/paste-{}.png", uuid::Uuid::new_v4());
+        let other = format!("assets/paste-{}.jpg", uuid::Uuid::new_v4());
+        let doc = create(&places.chat).unwrap();
+        assert!(docs.save_image(&doc, &src, b"png").is_err(), "only a shown file");
+        docs.read(&doc).unwrap();
+        docs.save_image(&doc, &src, b"png").unwrap();
+        docs.save_image(&doc, &other, b"jpg").unwrap();
+        let text = format!("# Pictures\n![First]({src})\n![Second]({other})");
+        docs.write(&doc, &text).unwrap();
+        let named = name_once(&doc, "Pictures", &places).unwrap().unwrap();
+        let moved = save_to_project(&places.chat, &named, &places.project).unwrap();
+        assert_eq!(docs.read(&moved).unwrap(), text);
+        assert_eq!(fs::read(places.project.join(&src)).unwrap(), b"png");
+        assert_eq!(fs::read(places.project.join(&other)).unwrap(), b"jpg");
+        // A collision doesn't replace a different picture or remove the source doc.
+        fs::write(places.chat.join(&src), b"bad").unwrap();
+        assert!(move_to_chat(&moved, &places).is_err());
+        assert!(moved.exists());
+        assert_eq!(fs::read(places.chat.join(&src)).unwrap(), b"bad");
+        fs::remove_file(places.chat.join(&src)).unwrap();
+        let back = move_to_chat(&moved, &places).unwrap();
+        assert_eq!(docs.read(&back).unwrap(), text);
+        assert_eq!(fs::read(places.chat.join(&src)).unwrap(), b"png");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn pasted_images_can_only_create_generated_asset_names() {
+        let (root, places) = places("paste-name");
+        let docs = Docs::default();
+        let doc = create(&places.chat).unwrap();
+        docs.read(&doc).unwrap();
+        for src in ["../other.png", "assets/../../other.png", "assets/existing.png", "assets/paste-123.png",
+            "assets/paste-00000000-0000-0000-0000-000000000000.exe"] {
+            assert!(docs.save_image(&doc, src, b"img").is_err(), "{src}");
+        }
+        assert!(!places.chat.join("assets").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&places.project, places.chat.join("assets")).unwrap();
+            let src = format!("assets/paste-{}.png", uuid::Uuid::new_v4());
+            assert!(docs.save_image(&doc, &src, b"img").is_err());
+            assert_eq!(fs::read_dir(&places.project).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

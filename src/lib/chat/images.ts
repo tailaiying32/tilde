@@ -14,7 +14,7 @@ const MAX_ORIGINAL = 60 * 1024 * 1024;
 
 const base64Size = (bytes: number) => Math.ceil(bytes / 3) * 4;
 
-function toBase64(blob: Blob): Promise<string> {
+export function toBase64(blob: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result).replace(/^data:[^,]*,/, ""));

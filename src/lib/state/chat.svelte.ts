@@ -86,6 +86,7 @@ import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
 import { pins } from "./pins.svelte";
 import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./docTitle";
+import { saveStagedImages } from "../chat/docImages";
 
 /** What the side panel shows. */
 export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
@@ -1818,6 +1819,7 @@ export class Chat {
       if (!this.docs.includes(doc)) return;
       const at = doc.path;
       try {
+        await saveStagedImages(doc, text);
         await writeDoc(at, text);
       } catch (e) {
         this.showError(`Couldn't save ${at}: ${e}`);
