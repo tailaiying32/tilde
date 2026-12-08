@@ -898,6 +898,19 @@ async fn write_doc(state: State<'_, AppState>, path: String, text: String) -> Re
         .map_err(|e| e.to_string())?
 }
 
+#[tauri::command]
+async fn save_doc_image(state: State<'_, AppState>, path: String, src: String, data: String) -> Result<(), String> {
+    let docs = state.docs.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if data.len() as u64 > MAX_IMAGE_FILE.div_ceil(3) * 4 {
+            return Err("That image is too large.".into());
+        }
+        docs.save_image(Path::new(&path), &src, &images::decode_base64(&data)?)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// The user's working preferences file as it is, for Settings; "" when there
 /// is none yet.
 #[tauri::command]
@@ -2033,6 +2046,7 @@ pub fn run() {
             close_session,
             read_doc,
             write_doc,
+            save_doc_image,
             read_preferences,
             write_preferences,
             save_doc_to_project,

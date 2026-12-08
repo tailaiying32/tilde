@@ -389,6 +389,8 @@
           bind:this={editor}
           {text}
           onchange={(t) => typeIn(doc, t)}
+          {doc}
+          onpasteerror={(message) => chat.showError(message)}
           ondone={() => done(doc)}
           onfirstlineleft={() => void chat.nameDoc(doc.path)}
           autofocus={started}

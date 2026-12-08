@@ -28,6 +28,7 @@ portable-pty = "0.9.0"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 trash = "5.4.0"
+tempfile = "3"
 tauri-plugin-updater = "2"
 
 [target.'cfg(unix)'.dependencies]

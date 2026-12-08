@@ -6,6 +6,7 @@ import { mount } from "svelte";
 import { dropFiles, type AgentEvent, type AgentId, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
 import App from "./App.svelte";
 import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./lib/state/docTitle";
+import { folderOf } from "./lib/paths";
 
 type Callback = (message: unknown) => void;
 const callbacks = new Map<number, Callback>();
@@ -573,6 +574,7 @@ const imagesChat: AgentEvent[] = [
 
 /** Images pasted in the preview, by chat, numbered from 1 like the core does. */
 const pasted = new Map<string, ArrayBuffer[]>();
+const docImages = new Map<string, ArrayBuffer>();
 
 /** A stand-in screenshot for the sample chat's images. */
 async function sampleImage(n: number): Promise<ArrayBuffer> {
@@ -1197,7 +1199,12 @@ const commands: Record<string, (args: Args) => unknown> = {
   read_image_file: () => {
     throw "The preview can't read files.";
   },
-  read_shown_image: () => {
+  save_doc_image: (args: Args) => {
+    docImages.set(`${folderOf(args.path)}/${args.src}`, Uint8Array.from(atob(args.data), c => c.charCodeAt(0)).buffer);
+  },
+  read_shown_image: (args: Args) => {
+    const bytes = docImages.get(args.path);
+    if (bytes) return bytes;
     throw "The preview can't read files.";
   },
   save_image: (args: Args) => {
@@ -1317,8 +1324,7 @@ const commands: Record<string, (args: Args) => unknown> = {
   save_doc_to_project: (args: Args) => {
     const from = String(args.path);
     const to = `${projectHome(String(args.project))}/docs/${from.split("/").pop()}`;
-    docsByPath.set(to, docsByPath.get(from) ?? "");
-    docsByPath.delete(from);
+    moveDoc(from, to);
     emit(String(args.chatId), { kind: "doc_saved", from, to });
     return to;
   },
@@ -1457,7 +1463,12 @@ function seedDocs(project: string, chatId: string) {
 }
 
 function moveDoc(from: string, to: string) {
-  docsByPath.set(to, docsByPath.get(from) ?? "");
+  const text = docsByPath.get(from) ?? "";
+  for (const [, src] of text.matchAll(/\((assets\/paste-[\w.-]+)\)/g)) {
+    const image = docImages.get(`${folderOf(from)}/${src}`);
+    if (image) docImages.set(`${folderOf(to)}/${src}`, image);
+  }
+  docsByPath.set(to, text);
   docsByPath.delete(from);
   goneDocs.add(from);
   goneDocs.delete(to);

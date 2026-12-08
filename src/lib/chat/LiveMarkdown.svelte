@@ -15,6 +15,8 @@
   import { onDestroy, onMount } from "svelte";
   import type { EditorView } from "@codemirror/view";
   import Markdown from "./Markdown.svelte";
+  import { releaseDocImages, stageImages, stagedImage } from "./docImages";
+  import type { DocTab } from "../state/chat.svelte";
   import { sameComments, type DocComment } from "./comments";
   import type { Searcher } from "../find";
 
@@ -29,6 +31,8 @@
     comments,
     oncomments,
     base,
+    doc,
+    onpasteerror,
   }: {
     text: string;
     /** Every edit's text. */
@@ -48,6 +52,9 @@
     oncomments?: (list: DocComment[]) => void;
     /** The folder relative image paths start from; leave out to draw none of them. */
     base?: () => string;
+    /** A file-backed doc can keep pasted image files alongside its Markdown. */
+    doc?: DocTab;
+    onpasteerror?: (message: string) => void;
   } = $props();
 
   let marks: typeof import("./commentMarks") | undefined;
@@ -72,6 +79,15 @@
       comments: comments ? $state.snapshot(comments) : undefined,
       oncomments,
       base,
+      pasteImages: doc ? (files) => {
+        try {
+          return stageImages(doc!, files);
+        } catch (e) {
+          onpasteerror?.(e instanceof Error ? e.message : String(e));
+          return [];
+        }
+      } : undefined,
+      pendingImage: doc ? (src) => stagedImage(doc!, src) : undefined,
     });
   }
 
@@ -154,6 +170,7 @@
   onDestroy(() => {
     gone = true;
     view?.destroy();
+    if (doc) releaseDocImages(doc);
   });
 </script>
 

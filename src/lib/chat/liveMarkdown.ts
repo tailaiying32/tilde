@@ -18,6 +18,7 @@ import { readShownImage } from "../ipc";
 import { imageHtml, renderMarkdown } from "../markdown";
 import { imageType, localPath, SHOWN_IMAGE } from "../paths";
 import { commentsExtension } from "./commentMarks";
+import { clipboardImages } from "./docImages";
 import type { DocComment } from "./comments";
 import { EditorState, Facet, MapMode, type Range, StateEffect, StateField } from "@codemirror/state";
 import { findExtension } from "./findMarks";
@@ -44,6 +45,9 @@ export type LiveOptions = {
   oncomments?: (list: DocComment[]) => void;
   /** The folder relative image paths start from (the doc's); leave out to draw none of them. */
   base?: () => string;
+  /** Only document tabs accept clipboard images. Returns one Markdown image per file. */
+  pasteImages?: (files: File[]) => string[];
+  pendingImage?: (src: string) => Blob | undefined;
 };
 
 /** Markdown with GitHub's additions (tables, strikethrough, task lists). Made
@@ -393,6 +397,9 @@ const tables = StateField.define<DecorationSet>({
 
 /** The folder relative image paths start from; none (an empty string) leaves them as source. */
 const imageBase = Facet.define<() => string, () => string>({ combine: (all) => all[0] ?? (() => "") });
+const pendingImage = Facet.define<NonNullable<LiveOptions["pendingImage"]>, LiveOptions["pendingImage"]>({
+  combine: (all) => all[0],
+});
 
 /** What an image's address is, as drawn: null for anything else, which stays as source. */
 function imageKind(src: string): "inline" | "file" | null {
@@ -466,12 +473,15 @@ class ImageWidget extends WidgetType {
   /** Draws an image file; one that can't be read shows as a link, which says why when clicked. */
   private async readFile(view: EditorView, box: HTMLElement, img: HTMLImageElement) {
     try {
-      const home = this.src.startsWith("~") ? await homeDir() : "";
-      const path = localPath(this.src, view.state.facet(imageBase)(), home);
-      if (!path) throw new Error("no folder");
-      const bytes = await readShownImage(path);
+      let blob = view.state.facet(pendingImage)?.(this.src);
+      if (!blob) {
+        const home = this.src.startsWith("~") ? await homeDir() : "";
+        const path = localPath(this.src, view.state.facet(imageBase)(), home);
+        if (!path) throw new Error("no folder");
+        blob = new Blob([await readShownImage(path)], { type: imageType(path) });
+      }
       if (removed.has(box)) return;
-      const url = URL.createObjectURL(new Blob([bytes], { type: imageType(path) }));
+      const url = URL.createObjectURL(blob);
       fileUrls.set(box, url);
       img.src = url;
     } catch {
@@ -763,6 +773,26 @@ const pasteLinks = EditorView.domEventHandlers({
   },
 });
 
+function pastePictures(stage: NonNullable<LiveOptions["pasteImages"]>) {
+  return EditorView.domEventHandlers({
+    paste(event, view) {
+      const files = event.clipboardData && clipboardImages(event.clipboardData);
+      if (!files?.length) return false;
+      event.preventDefault();
+      const pictures = stage(files);
+      if (pictures.length) {
+        const { from, to } = view.state.selection.main;
+        // Put the caret after the pictures so they render as soon as they're pasted.
+        const lead = from > view.state.doc.lineAt(from).from ? "\n" : "";
+        const insert = lead + pictures.join("\n") + "\n";
+        view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length },
+          scrollIntoView: true, userEvent: "input.paste" });
+      }
+      return true;
+    },
+  });
+}
+
 /**
  * The message box's list editing (editing.ts), so notes and plans behave the
  * same: Enter in a list starts the next item (an empty one steps back or ends
@@ -820,6 +850,8 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
           { key: "Mod-z", run: undo, preventDefault: true },
           { key: "Mod-y", run: redo, preventDefault: true },
           { key: "Mod-Shift-z", run: redo, preventDefault: true },
+          // On Mac, Mod is Command. Accept the physical Control key in the editor too.
+          { mac: "Ctrl-z", run: undo, shift: redo, preventDefault: true },
           ...historyKeymap,
           ...defaultKeymap,
         ]),
@@ -840,9 +872,11 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
         livePreview,
         blockPreview,
         imageBase.of(options.base ?? (() => "")),
+        options.pendingImage ? pendingImage.of(options.pendingImage) : [],
         closers,
         starAt,
         pairTyping,
+        options.pasteImages ? pastePictures(options.pasteImages) : [],
         pasteLinks,
         look,
         findExtension,
