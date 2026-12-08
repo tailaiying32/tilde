@@ -82,7 +82,8 @@ enum Waiting {
     /// More access for the sandbox.
     Permissions { rpc_id: Value, permissions: Value },
     /// A call on an MCP server that asks first (not the app's own).
-    Elicitation { rpc_id: Value },
+    /// `persist` = how long Codex can remember a yes ("session", "always").
+    Elicitation { rpc_id: Value, persist: Vec<String> },
     /// Questions; each one's id and text.
     Question { rpc_id: Value, questions: Vec<(String, String)> },
     /// A plan written in plan mode, shown once its turn ended. Not a request
@@ -98,7 +99,7 @@ impl Waiting {
             Waiting::Permissions { rpc_id, .. } => {
                 rpc.respond(rpc_id, json!({ "permissions": {}, "scope": "turn" }))
             }
-            Waiting::Elicitation { rpc_id } => {
+            Waiting::Elicitation { rpc_id, .. } => {
                 rpc.respond(rpc_id, json!({ "action": "cancel", "content": null, "_meta": null }))
             }
             Waiting::Question { rpc_id, .. } => rpc.respond(rpc_id, json!({ "answers": {} })),
@@ -1412,7 +1413,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 let (name, input) = command_tool(&command, &params["commandActions"]);
                 events.extend(show(&mut state, &item_id, &name, input.clone(), parent));
                 let decisions = decisions(params);
-                let always_label = always_label(&decisions);
+                let (always_label, forever_label) = remember_labels(&decisions);
                 let request_id = wait(&mut state, Waiting::Approval { rpc_id: rpc_id.clone(), decisions });
                 let mut input = input;
                 if let Some(reason) = params["reason"].as_str() {
@@ -1426,11 +1427,12 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     input,
                     tool_id: Some(item_id),
                     always_label,
+                    forever_label,
                 });
             }
             "item/fileChange/requestApproval" => {
                 let decisions = decisions(params);
-                let always_label = always_label(&decisions);
+                let (always_label, forever_label) = remember_labels(&decisions);
                 let request_id = wait(&mut state, Waiting::Approval { rpc_id: rpc_id.clone(), decisions });
                 let mut input = json!({});
                 if let Some(reason) = params["reason"].as_str() {
@@ -1444,6 +1446,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     input,
                     tool_id: state.shown.contains(&change_id(&item_id, 0)).then(|| change_id(&item_id, 0)),
                     always_label,
+                    forever_label,
                 });
             }
             "item/permissions/requestApproval" => {
@@ -1460,6 +1463,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     input: json!({ "permissions": params["permissions"] }),
                     tool_id: None,
                     always_label: Some("Allow for this chat".to_string()),
+                    forever_label: None,
                 });
             }
             "mcpServer/elicitation/request" => {
@@ -1471,7 +1475,10 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 }
                 let meta = &params["_meta"];
                 let tool = meta["tool_name"].as_str().unwrap_or_default();
-                let request_id = wait(&mut state, Waiting::Elicitation { rpc_id: rpc_id.clone() });
+                let persist: Vec<String> =
+                    meta["persist"].as_array().into_iter().flatten().filter_map(|p| p.as_str().map(str::to_owned)).collect();
+                let (always_label, forever_label) = persist_labels(&persist);
+                let request_id = wait(&mut state, Waiting::Elicitation { rpc_id: rpc_id.clone(), persist });
                 events.push(AgentEvent::ApprovalRequest {
                     request_id,
                     approval: ApprovalKind::Tool,
@@ -1479,7 +1486,8 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     title: params["message"].as_str().unwrap_or("Allow this tool call?").to_string(),
                     input: meta["tool_params"].clone(),
                     tool_id: None,
-                    always_label: None,
+                    always_label,
+                    forever_label,
                 });
             }
             "item/tool/requestUserInput" => {
@@ -1510,6 +1518,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     input: json!({ "questions": shown }),
                     tool_id: None,
                     always_label: None,
+                    forever_label: None,
                 });
             }
             _ => {
@@ -1534,38 +1543,62 @@ fn decisions(params: &Value) -> Vec<Value> {
     }
 }
 
-/// What "always allow" would do, if Codex offers a way to remember.
-fn always_label(decisions: &[Value]) -> Option<String> {
-    if decisions.iter().any(|d| d == "acceptForSession") {
-        return Some("Allow for this chat".to_string());
+/// The remembered choices Codex offers for a command or file change, as
+/// button text: for this chat, and a rule kept for good. With only one of
+/// them, it takes the first place.
+fn remember_labels(decisions: &[Value]) -> (Option<String>, Option<String>) {
+    let session = decisions.iter().any(|d| d == "acceptForSession").then(|| "Allow for this chat".to_string());
+    let rule = decisions
+        .iter()
+        .find_map(|d| d["acceptWithExecpolicyAmendment"]["execpolicy_amendment"].as_array())
+        .map(|rule| {
+            let words: Vec<&str> = rule.iter().filter_map(Value::as_str).collect();
+            // `["/bin/zsh", "-lc", "<command>"]`: the command is what's remembered.
+            let command = match words.as_slice() {
+                [_, flag, command] if flag.starts_with('-') => command.to_string(),
+                words => words.join(" "),
+            };
+            format!("Always allow {command}")
+        });
+    match session {
+        Some(session) => (Some(session), rule),
+        None => (rule, None),
     }
-    let rule = decisions.iter().find_map(|d| d["acceptWithExecpolicyAmendment"]["execpolicy_amendment"].as_array())?;
-    let words: Vec<&str> = rule.iter().filter_map(Value::as_str).collect();
-    // `["/bin/zsh", "-lc", "<command>"]`: the command is what's remembered.
-    let command = match words.as_slice() {
-        [_, flag, command] if flag.starts_with('-') => command.to_string(),
-        words => words.join(" "),
-    };
-    Some(format!("Always allow {command}"))
 }
 
 /// The answer to send for the user's decision, from what Codex offers.
 fn pick_decision(decisions: &[Value], decision: Decision) -> Value {
     let has = |name: &str| decisions.iter().any(|d| d == name);
+    let rule = || decisions.iter().find(|d| d.get("acceptWithExecpolicyAmendment").is_some()).cloned();
+    let session = || has("acceptForSession").then(|| json!("acceptForSession"));
     match decision {
         Decision::Allow => json!("accept"),
-        Decision::AlwaysAllow => {
-            if has("acceptForSession") {
-                json!("acceptForSession")
-            } else {
-                decisions
-                    .iter()
-                    .find(|d| d.get("acceptWithExecpolicyAmendment").is_some())
-                    .cloned()
-                    .unwrap_or_else(|| json!("accept"))
-            }
-        }
+        Decision::AlwaysAllow => session().or_else(rule).unwrap_or_else(|| json!("accept")),
+        Decision::AllowForever => rule().or_else(session).unwrap_or_else(|| json!("accept")),
         Decision::Deny => json!(if has("decline") { "decline" } else { "cancel" }),
+    }
+}
+
+/// The remembered choices Codex offers for an MCP tool, as button text
+/// (read live on codex 0.169.1: `_meta.persist: ["session", "always"]`;
+/// "always" saves the tool as approved in Codex's own config).
+fn persist_labels(persist: &[String]) -> (Option<String>, Option<String>) {
+    let has = |how: &str| persist.iter().any(|p| p == how);
+    match (has("session"), has("always")) {
+        (true, always) => (Some("Allow for this chat".to_string()), always.then(|| "Always allow".to_string())),
+        (false, true) => (Some("Always allow".to_string()), None),
+        (false, false) => (None, None),
+    }
+}
+
+/// How long Codex should remember this yes, from what it offered.
+fn persist_for(persist: &[String], decision: &Decision) -> Option<&'static str> {
+    let has = |how: &str| persist.iter().any(|p| p == how);
+    let (session, always) = (has("session").then_some("session"), has("always").then_some("always"));
+    match decision {
+        Decision::AlwaysAllow => session.or(always),
+        Decision::AllowForever => always.or(session),
+        Decision::Allow | Decision::Deny => None,
     }
 }
 
@@ -2083,6 +2116,7 @@ fn notification(shared: &Shared, method: &str, params: &Value) -> Vec<AgentEvent
                     input: json!({ "plan": plan }),
                     tool_id: Some(tool_id),
                     always_label: None,
+                    forever_label: None,
                 });
                 out.push(AgentEvent::Status {
                     state: SessionState::WaitingApproval,
@@ -2181,15 +2215,21 @@ impl RunningAgent for CodexProcess {
             Waiting::Permissions { rpc_id, permissions } => {
                 let answer = match decision {
                     Decision::Allow => json!({ "permissions": permissions, "scope": "turn" }),
-                    Decision::AlwaysAllow => json!({ "permissions": permissions, "scope": "session" }),
+                    Decision::AlwaysAllow | Decision::AllowForever => {
+                        json!({ "permissions": permissions, "scope": "session" })
+                    }
                     Decision::Deny => json!({ "permissions": {}, "scope": "turn" }),
                 };
                 rpc.respond(&rpc_id, answer);
                 notes.extend(message.filter(|_| !allow));
             }
-            Waiting::Elicitation { rpc_id } => {
+            Waiting::Elicitation { rpc_id, persist } => {
                 let action = if allow { "accept" } else { "decline" };
-                rpc.respond(&rpc_id, json!({ "action": action, "content": if allow { json!({}) } else { Value::Null }, "_meta": null }));
+                let meta = match persist_for(&persist, &decision) {
+                    Some(how) => json!({ "persist": how }),
+                    None => Value::Null,
+                };
+                rpc.respond(&rpc_id, json!({ "action": action, "content": if allow { json!({}) } else { Value::Null }, "_meta": meta }));
                 notes.extend(message.filter(|_| !allow));
             }
             Waiting::Question { rpc_id, questions } => {
@@ -2534,6 +2574,45 @@ mod tests {
         // An unknown request is refused, so Codex never waits on it.
         r.feed(json!({ "id": 5, "method": "attestation/generate", "params": {} }));
         assert_eq!(r.sent().last().unwrap()["error"]["code"], -32601);
+    }
+
+    /// As codex 0.169.1 asks for another server's tool (read live).
+    fn tool_ask(id: u64, persist: Value) -> Value {
+        json!({ "id": id, "method": "mcpServer/elicitation/request", "params": { "threadId": "t1", "serverName": "github", "mode": "form", "message": "Allow the github MCP server to run tool \"merge\"?", "_meta": { "codex_approval_kind": "mcp_tool_call", "persist": persist, "tool_name": "merge", "tool_params": { "pr": 1 } } } })
+    }
+
+    #[test]
+    fn another_servers_tool_offers_codexs_own_ways_to_remember() {
+        let mut r = rig();
+        for (id, decision, persist) in [
+            (1, Decision::Allow, Value::Null),
+            (2, Decision::AlwaysAllow, json!({ "persist": "session" })),
+            (3, Decision::AllowForever, json!({ "persist": "always" })),
+        ] {
+            r.feed(tool_ask(id, json!(["session", "always"])));
+            let events = r.events();
+            assert!(events.iter().any(|e| matches!(e, AgentEvent::ApprovalRequest { always_label: Some(chat), forever_label: Some(always), .. }
+                if chat == "Allow for this chat" && always == "Always allow")), "{events:?}");
+            let request = r.request_id(&events);
+            r.process().answer_approval(&request, decision, None, None, None).unwrap();
+            let sent = r.sent();
+            assert_eq!(sent[0]["result"]["action"], "accept");
+            assert_eq!(sent[0]["result"]["_meta"], persist);
+        }
+        // Nothing offered: only allow and deny.
+        r.feed(tool_ask(4, Value::Null));
+        assert!(r.events().iter().any(|e| matches!(e, AgentEvent::ApprovalRequest { always_label: None, forever_label: None, .. })));
+    }
+
+    #[test]
+    fn a_command_with_both_ways_to_remember_offers_both() {
+        let rule = json!({ "acceptWithExecpolicyAmendment": { "execpolicy_amendment": ["git", "push"] } });
+        let both = [json!("accept"), json!("acceptForSession"), rule.clone(), json!("cancel")];
+        assert_eq!(remember_labels(&both), (Some("Allow for this chat".into()), Some("Always allow git push".into())));
+        assert_eq!(pick_decision(&both, Decision::AlwaysAllow), json!("acceptForSession"));
+        assert_eq!(pick_decision(&both, Decision::AllowForever), rule);
+        assert_eq!(remember_labels(&both[2..]), (Some("Always allow git push".into()), None));
+        assert_eq!(pick_decision(&both[2..], Decision::AlwaysAllow), rule);
     }
 
     #[test]

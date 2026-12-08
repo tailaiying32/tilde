@@ -1099,7 +1099,7 @@ impl RunningAgent for ClaudeCodeProcess {
         apply_plan_edit(&mut approval.input, plan);
         let response = match decision {
             Decision::Allow => json!({ "behavior": "allow", "updatedInput": approval.input }),
-            Decision::AlwaysAllow => {
+            Decision::AlwaysAllow | Decision::AllowForever => {
                 let mut r = json!({ "behavior": "allow", "updatedInput": approval.input });
                 if let Some(scoped) = session_scoped(&approval.suggestions) {
                     r["updatedPermissions"] = scoped;
@@ -1623,6 +1623,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                     input: request["input"].clone(),
                     tool_id: request["tool_use_id"].as_str().map(str::to_owned),
                     always_label,
+                    forever_label: None,
                 });
                 out.events.push(AgentEvent::Status {
                     state: SessionState::WaitingApproval,

@@ -82,6 +82,9 @@ pub enum ApprovalKind {
 pub enum Decision {
     Allow,
     AlwaysAllow,
+    /// The agent's longer-lasting way to remember, where it offers two (for
+    /// this chat, and for good).
+    AllowForever,
     Deny,
 }
 
@@ -134,6 +137,9 @@ pub enum AgentEvent {
         /// What "always allow" would do here, as button text. None = nothing
         /// to remember, so the choice isn't offered.
         always_label: Option<String>,
+        /// A second, longer-lasting choice ("allow forever"), as button text.
+        #[serde(default)]
+        forever_label: Option<String>,
     },
     /// The agent withdrew a request, e.g. because the turn was stopped.
     ApprovalCancelled {

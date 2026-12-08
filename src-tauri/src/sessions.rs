@@ -231,8 +231,11 @@ struct Inner {
     store: Arc<Store>,
     out: Out,
     sessions: Mutex<HashMap<String, Session>>,
-    /// Starting a process is not instant; two sends must not both start one.
-    start_lock: tokio::sync::Mutex<()>,
+    /// Starting a process is not instant; two sends must not both start one,
+    /// and the sweep must not put a chat's folder away while it starts. One
+    /// lock per chat: slow work on one chat (putting a big worktree away)
+    /// doesn't hold up messages to the others.
+    start_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     timings: Timings,
     /// The app's data folder; worktrees are kept in it.
     data_dir: PathBuf,
@@ -292,7 +295,7 @@ impl SessionManager {
             store,
             out,
             sessions: Mutex::default(),
-            start_lock: tokio::sync::Mutex::default(),
+            start_locks: Mutex::default(),
             timings,
             images: Images::new(data_dir.join("images")),
             skills: Skills::new(data_dir.join("skills")),
@@ -567,7 +570,8 @@ impl SessionManager {
             self.switch_agent(session_id, from, &agent_id, model.as_deref(), plan_answer).await?;
         }
 
-        let _starting = inner.start_lock.lock().await;
+        let start_lock = self.start_lock(session_id);
+        let _starting = start_lock.lock().await;
 
         // Save the chat first, so its events have somewhere to go.
         let created = inner.store.touch_session(
@@ -1318,6 +1322,11 @@ impl SessionManager {
                 agent.stop();
             }
         });
+    }
+
+    /// The lock held while a chat starts (see `Inner::start_locks`).
+    fn start_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.0.start_locks.lock().unwrap().entry(session_id.to_string()).or_default().clone()
     }
 
     /// The chat's live process. Returned as its own handle so no lock is held
@@ -2222,6 +2231,7 @@ are there now, so use the new paths.)\n\ncarry on",
             input: serde_json::json!({ "plan": "do it" }),
             tool_id: None,
             always_label: None,
+            forever_label: None,
         });
         rig.send("smaller, please").await;
         let told = rig.told();
@@ -2307,6 +2317,18 @@ are there now, so use the new paths.)\n\ncarry on",
         let spawns = rig.fake.spawns.lock().unwrap();
         assert_eq!(spawns.len(), 2);
         assert_eq!(spawns[1].0.as_deref(), Some("agent-7"));
+    }
+
+    /// The cleanup sweep holds a chat's start lock while it puts that chat's
+    /// folder away, which can take a minute. Another chat's message, or the
+    /// note that restarts it in a new worktree, must not wait for that.
+    #[tokio::test]
+    async fn slow_work_on_one_chat_doesnt_hold_up_a_message_to_another() {
+        let rig = rig(LONG);
+        let other = rig.manager.start_lock("another chat");
+        let _held = other.lock().await;
+        tokio::time::timeout(Duration::from_secs(5), rig.send("one")).await.expect("the message waited");
+        assert_eq!(rig.told(), vec!["say one"]);
     }
 
     #[tokio::test]
@@ -3040,6 +3062,7 @@ are there now, so use the new paths.)\n\ncarry on",
             input: serde_json::json!({ "plan": "do it" }),
             tool_id: None,
             always_label: None,
+            forever_label: None,
         });
         rig.agent_says(AgentEvent::Status {
             state: SessionState::WaitingApproval,
@@ -3113,6 +3136,7 @@ are there now, so use the new paths.)\n\ncarry on",
             input: serde_json::json!({}),
             tool_id: None,
             always_label: None,
+            forever_label: None,
         });
         let err = rig
             .manager

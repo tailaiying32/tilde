@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Stdio;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -503,6 +504,9 @@ struct Shared {
     items: mpsc::UnboundedSender<Item>,
     /// Taken by the first `stop()`.
     stop_tx: Mutex<Option<oneshot::Sender<()>>>,
+    /// The app asked for the stop (a closed chat, a move to a worktree, a
+    /// switch of agent): the turn it cuts short didn't fail.
+    stop_asked: AtomicBool,
     /// The app's tool server names, whose calls are allowed without a card.
     own_tools: Vec<String>,
     label: &'static str,
@@ -590,6 +594,7 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
         sink,
         items: items_tx,
         stop_tx: Mutex::new(Some(stop_tx)),
+        stop_asked: AtomicBool::new(false),
         own_tools: opts.tools.iter().map(|t| t.server.to_string()).collect(),
         label,
         dialect: cfg.dialect,
@@ -970,8 +975,13 @@ async fn drive(
                 shared.emit(AgentEvent::ApprovalCancelled { request_id });
             }
             let written_plan = shared.state.lock().unwrap().written_plan.take();
-            let stopped = reply.as_ref().is_ok_and(|r| r["stopReason"] == "cancelled");
+            // Stopped by the app mid-turn: the turn was cut short, as a
+            // cancelled one is. It didn't fail, and nothing follows it.
+            let cut = reply.is_err() && shared.stop_asked.load(Ordering::SeqCst);
+            let closing = closing || cut;
+            let stopped = cut || reply.as_ref().is_ok_and(|r| r["stopReason"] == "cancelled");
             let ok = match reply {
+                Err(_) if cut => true,
                 Ok(reply) => {
                     if reply["stopReason"] == "refusal" {
                         shared.emit(AgentEvent::Error {
@@ -1072,6 +1082,7 @@ fn offer_plan(shared: &Shared, tool_id: String, plan: String, path: String) {
         input: json!({ "plan": plan, "planFilePath": path }),
         tool_id: Some(tool_id),
         always_label: None,
+        forever_label: None,
     });
     shared.emit(AgentEvent::Status {
         state: SessionState::WaitingApproval,
@@ -1230,6 +1241,10 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                     tool.title = title.to_string();
                 }
                 fill_tool(tool, call);
+                // The request carries the input too, if no update brought it.
+                if tool.raw_input.is_null() && call["rawInput"].is_object() {
+                    tool.raw_input = call["rawInput"].clone();
+                }
                 let d = shared.dialect;
                 let (name, input) = (d.name_tool)(tool, &shared.own_tools);
                 let own = (d.own_tool)(tool, &shared.own_tools);
@@ -1283,6 +1298,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 input,
                 tool_id: Some(tool_id),
                 always_label,
+                forever_label: None,
             });
             shared.emit(AgentEvent::Status {
                 state: SessionState::WaitingApproval,
@@ -1317,6 +1333,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 input: json!({ "plan": plan }),
                 tool_id: Some(tool_id),
                 always_label: None,
+                forever_label: None,
             });
             shared.emit(AgentEvent::Status {
                 state: SessionState::WaitingApproval,
@@ -1357,6 +1374,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 input: json!({ "questions": shown }),
                 tool_id,
                 always_label: None,
+                forever_label: None,
             });
             shared.emit(AgentEvent::Status {
                 state: SessionState::WaitingApproval,
@@ -1397,6 +1415,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
                 input: json!({ "questions": shown }),
                 tool_id,
                 always_label: None,
+                forever_label: None,
             });
             shared.emit(AgentEvent::Status {
                 state: SessionState::WaitingApproval,
@@ -1865,7 +1884,7 @@ impl RunningAgent for AcpProcess {
             Waiting::Permission { rpc_id, options } => {
                 let kind = match decision {
                     Decision::Allow => "allow_once",
-                    Decision::AlwaysAllow => "allow_always",
+                    Decision::AlwaysAllow | Decision::AllowForever => "allow_always",
                     Decision::Deny => "reject_once",
                 };
                 let option = options
@@ -2025,6 +2044,7 @@ not your original:\n\n{plan}"
     }
 
     fn stop(&self) {
+        self.shared.stop_asked.store(true, Ordering::SeqCst);
         self.shared.stop();
     }
 }
@@ -2132,6 +2152,7 @@ mod tests {
             sink,
             items,
             stop_tx: Mutex::new(None),
+            stop_asked: AtomicBool::new(false),
             own_tools: vec!["tilde_browser".into()],
             label: "Cursor",
             dialect,

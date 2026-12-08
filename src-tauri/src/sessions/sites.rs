@@ -190,7 +190,7 @@ impl SessionManager {
                 }
                 format!("The user allowed {site} in the browser for this turn. Carry on.")
             }
-            Decision::AlwaysAllow => {
+            Decision::AlwaysAllow | Decision::AllowForever => {
                 let saved = self.0.store.session(session_id)?.ok_or("That chat no longer exists")?;
                 self.0.store.add_browser_site(&saved.project_path, &site)?;
                 format!("The user added {site} to this project's allowed sites. Carry on.")

@@ -129,6 +129,8 @@ export type ApprovalItem = {
   toolId: string | null;
   /** Button text for "always allow". Null when there is nothing to remember. */
   alwaysLabel: string | null;
+  /** Button text for a second, longer-lasting choice, where the agent offers one. */
+  foreverLabel?: string | null;
   answered?: Decision;
   /** For a question: what was picked, by question text. */
   answers?: Record<string, string>;
@@ -1841,6 +1843,7 @@ export class Chat {
           input: event.input,
           toolId: event.tool_id,
           alwaysLabel: event.always_label,
+          foreverLabel: event.forever_label ?? null,
         });
         if (event.approval === "plan") {
           this.plan = item;

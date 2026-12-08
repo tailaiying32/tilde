@@ -695,7 +695,8 @@ impl SessionManager {
                 continue;
             }
             // Not while a message is starting this chat (it may be restoring).
-            let _starting = self.0.start_lock.lock().await;
+            let start_lock = self.start_lock(&id);
+            let _starting = start_lock.lock().await;
             if self.is_live(&id) {
                 continue;
             }
@@ -801,7 +802,8 @@ impl SessionManager {
         // No sweep, no emptying the trash, and no message starting this chat
         // while its folder goes. A restore and message wait, then bring it back.
         let _sweeping = self.0.sweep_lock.lock().await;
-        let _starting = self.0.start_lock.lock().await;
+        let start_lock = self.start_lock(session_id);
+        let _starting = start_lock.lock().await;
         if !self.is_trashed(session_id) {
             return;
         }
