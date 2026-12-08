@@ -639,6 +639,23 @@ export class Chat {
   /** Where Claude Code keeps the plan. It is the plan's tab, not a document. */
   private planPath = "";
 
+  /** The oldest question still waiting for the user's answer, a plan included. */
+  get openAsk(): ApprovalItem | null {
+    return (
+      this.items.find((i): i is ApprovalItem => i.type === "approval" && !i.answered && !i.cancelled) ?? null
+    );
+  }
+
+  /** The last thing the agent wrote: what led to its question, or its closing message. */
+  get lastSaid(): string {
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const item = this.items[i];
+      if (item.type === "text") return item.text;
+      if (item.type === "user") break;
+    }
+    return "";
+  }
+
   get planPending(): boolean {
     return this.plan !== null && !this.plan.answered && !this.plan.cancelled;
   }
