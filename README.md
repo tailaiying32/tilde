@@ -14,12 +14,12 @@ https://github.com/user-attachments/assets/9fc43054-52ff-42cc-94f3-959f1f8f3c0a
 
 
 ## Why Tilde?
-Most desktop wrappers are heavy Electron shells that trap chat history, plans, and notes inside a single vendor, while gobbling up disk space and memory. Tilde puts a single UI in front of the CLIs already installed on your machine and owns the local context layer, so chats, docs, memory and preferences stay portable across every agent. Beyond that, it pairs a beautiful, terminal-inspired UI with thoughtful design choices and small quality-of-life features so your agents work with you, not against you.
+Most agent tools either wrap heavy Electron shells around a single vendor or optimize for running large parallel agent fleets hands-off. Tilde is built for staying hands-on with normal setups and finite token budgets. It puts one lightweight native UI in front of the CLIs already installed on your machine and owns the local context layer, so chats, docs, memory, and preferences stay portable across every agent—paired with a quiet, terminal-inspired interface and everyday quality-of-life tools.
 
 ## Features
 
 ### Agents & sessions
-- **Four CLIs, existing logins:** Run **Claude Code**, **Codex**, **Antigravity**, and **Cursor** using the CLI subscriptions already signed in on your machine.
+- **Four CLIs, existing logins:** Connect **Claude Code**, **Codex**, **Antigravity**, and **Cursor** in Settings using the CLI subscriptions already signed in on your machine.
 - **Mid-chat agent switching:** Switch to any agent from the model menu mid-thread. Tilde carries the conversation history forward so the next agent picks up where the previous one left off.
 - **Model, effort, and native plan approval:** Per-chat model and effort controls plus native plan mode and plan approval cards (`Approve` / `Keep planning`) across all agents.
 - **Message queueing and automatic idle pause:** Send follow-ups while an agent is still working (`queued`), and step away without wasting RAM. Idle sessions shut down their background process automatically and resume transparently on your next message.
@@ -32,19 +32,25 @@ Most desktop wrappers are heavy Electron shells that trap chat history, plans, a
 - **Agent-native composer menus:** Commands and skill triggers adapt to the active chat's agent, showing built-in commands alongside Tilde's own commands and imported skills.
 
 ### Inline comments
-- **Comment directly on plans, docs, and replies:** Highlight any passage in a plan, side-panel markdown doc, or the latest agent reply (or press `Cmd+Enter` on a selection) to attach a comment right on the text.
-- **Batched delivery with exact quotes:** Comments collect in a collapsible dock above the composer or plan approval bar and are sent together on your next turn with their exact quoted passages. No more copy-pasting and losing your train of thought while replying to your agent.
+- **Comment directly on plans, docs, replies, and diffs:** Highlight any passage in a plan, side-panel markdown doc, the latest agent reply, or uncommitted diff lines (or press `Cmd+Enter` on a selection) to attach a comment right on the text.
+- **Batched delivery with exact quotes:** Comments collect in a collapsible dock at the foot of the composer, plan bar, or Changes view and send together on your next turn with their exact quoted passages.
+
+### Changes view (diff viewer & editor)
+- **Side panel or full screen:** Review changes beside the chat (stacked or one file at a time, chosen per size in Settings) or expand to full screen with a resizable file tree and unified/split toggle.
+- **Uncommitted, branch, or by prompt:** Compare uncommitted edits, the full branch against its base, or what a single prompt changed (each turn is snapshotted as a hidden git tree).
+- **Fast navigation and inline context:** Step between changes, expand or fold unchanged-line gaps in place (remembered per chat), and handle large diffs cleanly without freezing.
+- **Read-only diffs, full-file editing:** Keep diffs safe from accidental edits and switch to **edit file** whenever you want to make direct changes in the built-in editor.
 
 ### Git worktrees & PRs
 - **Isolated worktrees on demand:** When a task warrants its own branch, agents prompt via an in-app approval card to spin up a worktree instead of editing your main checkout.
 - **Instant setup without disk bloat:** New and restored worktrees clone git-ignored build folders, packages, and local secrets from the main repo using copy-on-write, so builds stay fast without duplicating gigabytes on disk.
-- **In-app git actions:** Commit, push, open a PR, merge, and pull main directly from Chat Info with a next-step button and action menu. Tilde runs git and `gh` itself while you write the commit messages and PR details.
+- **In-app git actions:** Commit, sync (fetch, merge upstream, push), open a PR, merge, and pull main directly from Chat Info with a next-step button and action menu. Tilde runs git and `gh` itself while you write the commit messages and PR details.
 - **Live PR tracking:** Branch status glyphs in the sidebar and PR badges in the footer track open, draft, merged, and closed GitHub pull requests, even on tasks split across multiple PRs.
 - **Automatic cleanup and 30-day trash:** Idle worktrees stow uncommitted changes into a hidden git ref after 14 days and restore cleanly on the next message. Merged PRs remove the worktree and branch automatically, keeping your disk clean and Tilde's footprint small.
 
 ### Embedded terminal & side-panel browser
 - **Project-scoped terminal:** Real login shell tabs shared across the project, with options to open tabs in the main checkout or the active chat's worktree. Agents can open new tabs (e.g., for dev servers) and read terminal output directly.
-- **Side-panel browser:** Preview localhost apps or browse any website right beside the chat, with viewport resizing, an "open in default browser" button, sign-in popups, and built-in agent inspection tools (navigate, read DOM, click, type, check console logs, run JS, and capture screenshots). Agent browser access works on localhost and a per-project allow list, prompting with an approval card for other sites.
+- **Side-panel browser:** Preview localhost apps or browse any website right beside the chat, with viewport sizing (**Fit**, **Screen**, device presets, rotate, and mobile emulation), persistent sign-in storage, sign-in popups, an "open in default browser" button, and built-in agent inspection tools (navigate, read DOM, click, type, check console logs, run JS, and capture screenshots). Agent browser access works on localhost and a per-project allow list, prompting with an approval card for other sites.
 
 ### Long runs & multitasking
 - **Chat info view:** Dedicated side-panel view tracking context window usage, active task lists, background commands, and subagents.
@@ -54,15 +60,16 @@ Most desktop wrappers are heavy Electron shells that trap chat history, plans, a
 
 ### Workspace & UI
 - **Light native footprint:** Built with Tauri 2 instead of Electron so the app stays small on memory and responsive across long sessions.
-- **Quiet Terminal interface:** A beautiful, terminal-inspired UI folds low frequency controls away so your workspace stays uncluttered.
+- **Quiet terminal interface:** A calm, terminal-inspired UI organizes settings by category (Appearance, Providers, Usage, Workspace, Trash) and folds low-frequency controls away so your workspace stays uncluttered.
+- **Fast in-page search:** `Cmd+F` searches across chat threads, docs, diffs, and the file editor.
 - **Images as text tokens:** Pasted, dropped, or tool-returned images stay clean as `[image N]` tokens in chat and open in a full-space viewer (fit-to-window or actual pixels) on click.
-- **Themes, icon, and layout controls:** 20 built-in themes, 3 font sizes, a customizable app icon, and a resizable side panel that drags smoothly into full-screen or collapses cleanly.
+- **Themes, persistent icon, and layout controls:** 20 built-in themes, 3 font sizes, a customizable app icon (kept in the macOS Dock even while closed), and a resizable side panel that drags smoothly into full-screen or collapses cleanly.
 
 ## Architecture
 
 ### Stack
-- **Backend (`src-tauri/`):** Rust + Tauri 2, Tokio async runtime, bundled SQLite (`rusqlite`) for chat history and session state, `portable-pty` for terminal tabs, and Tauri child WebViews (`browser.rs`) for the localhost browser.
-- **Frontend (`src/`):** Svelte 5 + TypeScript, CodeMirror 6 for live markdown docs/plans, `xterm.js` for embedded terminals, `markdown-it` + `highlight.js` for chat rendering.
+- **Backend (`src-tauri/`):** Rust + Tauri 2, Tokio async runtime, bundled SQLite (`rusqlite`) for chat history and session state, `portable-pty` for terminal tabs, git diffing and per-prompt tree snapshots (`diff.rs`), and Tauri child WebViews (`browser.rs`) for the side-panel browser.
+- **Frontend (`src/`):** Svelte 5 + TypeScript, CodeMirror 6 for live markdown docs/plans and the Changes file editor, `xterm.js` for embedded terminals, `markdown-it` + `highlight.js` for chat rendering and diff syntax highlighting.
 - **Landing page (`site/`):** Standalone Vite + Svelte build (`vite.site.config.ts`) sharing only `src/app.css`, `src/lib/themeData.ts`, and `src/lib/appIcon.ts`.
 
 ### Agent drivers (`src-tauri/src/agent/`)
