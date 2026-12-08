@@ -8,6 +8,7 @@
   import type { SessionRow } from "./ipc";
   import ApprovalCard from "./chat/ApprovalCard.svelte";
   import Markdown from "./chat/Markdown.svelte";
+  import { contentClick } from "./clicks";
 
   let {
     app,
@@ -85,30 +86,46 @@
   let windowHeight = $state(window.innerHeight);
   const y = $derived(Math.max(8, Math.min(top, windowHeight - height - 8)));
 
-  function openPlan() {
+  function openInChat(then: (c: Chat) => void) {
     // Closing clears what `session` reads from, so the id is taken first.
-    const id = session.id;
-    // The plan shows as the chat opens, even if its side panel was shut.
-    chat?.openPanel(PLAN_TAB);
+    const c = chat;
+    const id = c?.sessionId ?? session.id;
+    if (c) then(c);
     onclose();
     void app.open(id);
   }
+
+  function openPlan() {
+    // The plan shows as the chat opens, even if its side panel was shut.
+    openInChat((c) => c.openPanel(PLAN_TAB));
+  }
+
+  const onClick = contentClick({
+    base: () => chat?.root ?? "",
+    openDoc: (path) => openInChat((c) => void c.openFile(path)),
+    openImage: (path) => openInChat((c) => c.openImage({ path })),
+    showError: (text) => app.current.showError(text),
+  });
 
   function markRead() {
     app.markRead(session.id);
     onclose();
   }
 
-  /** A press on the card leaves the typing cursor where it was, except in the card's own text box. */
+  /** A press on the card leaves the typing cursor where it was, except in its own text box or scrollable text. */
   function keepFocus(e: MouseEvent) {
-    if (!(e.target instanceof HTMLInputElement)) e.preventDefault();
+    const target = e.target;
+    if (target instanceof HTMLInputElement) return;
+    if (target instanceof Element && target.closest(".said")) return;
+    if (target instanceof HTMLElement && e.offsetX >= target.clientWidth) return;
+    e.preventDefault();
   }
 </script>
 
 <svelte:window onresize={() => (windowHeight = window.innerHeight)} />
 
 <!-- In a folder the row under the pointer names the chat; only an inbox row's card is headed. -->
-<!-- svelte-ignore a11y_no_static_element_interactions -->
+<!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   class="peek"
   class:blank
@@ -119,6 +136,7 @@
   onpointerenter={onenter}
   onpointerleave={onleave}
   onmousedown={keepFocus}
+  onclick={onClick}
 >
   {#if projectName !== undefined}
     <div class="head"><span class="bright">{session.title || "untitled"}</span> · {projectName}</div>
@@ -127,14 +145,16 @@
     <div class="faint">couldn't read this chat</div>
   {:else if chat}
     {#if said}
-      <div class="said" class:long={!ask}><Markdown text={said} /></div>
+      {#key session.id}
+        <div class="said" class:long={!ask || isPlan}><Markdown text={said} /></div>
+      {/key}
     {/if}
     {#if ask && isPlan}
       <!-- A plan is too long to judge here: it opens with its chat. -->
       <div class="actions"><button class="primary" onclick={openPlan}>Open plan</button></div>
     {:else if ask}
       {#key ask.requestId}
-        <div class="ask" class:guarded><ApprovalCard item={ask} {chat} bare /></div>
+        <div class="ask" class:guarded><ApprovalCard item={ask} {chat} bare onanswer={onclose} /></div>
       {/key}
     {:else if finished}
       <div class="actions"><button class="primary" onclick={markRead}>Mark read</button></div>
@@ -148,7 +168,7 @@
     z-index: 50;
     width: 56ch;
     max-height: 70vh;
-    overflow-y: auto;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     gap: 0.6em;
@@ -173,21 +193,35 @@
   .faint {
     color: var(--faint);
   }
-  /* What the agent said, cut short: a few lines before a question, more for a closing message. */
+  /* What the agent said: scrolls inside the card when long, capped before a question so its buttons stay in view. */
   .said {
     flex-shrink: 0;
-    max-height: 6lh;
-    overflow: hidden;
+    max-height: min(10lh, 35vh);
+    overflow-y: auto;
+    overflow-x: hidden;
+    margin-right: -1.25em;
+    padding-right: 1.25em;
     color: var(--dim);
   }
   .said.long {
-    max-height: 14lh;
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: none;
     color: var(--fg);
+  }
+  .ask {
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    margin-right: -1.25em;
+    padding-right: 1.25em;
   }
   .ask.guarded {
     pointer-events: none;
   }
   .actions {
+    flex-shrink: 0;
     display: flex;
     gap: 0 3ch;
   }

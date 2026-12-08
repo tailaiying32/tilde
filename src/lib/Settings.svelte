@@ -761,6 +761,17 @@
                 </div>
               </section>
 
+              <section>
+                <div class="label">Hover preview</div>
+                <div class="choices">
+                  {#each [true, false] as on (on)}
+                    <button class:on={on === app.hoverPreview} onclick={() => app.setHoverPreview(on)}>
+                      <span class="mark">{on === app.hoverPreview ? "(•)" : "( )"}</span>{on ? "on" : "off"}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
               {#if project}
                 <section>
                   <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>
