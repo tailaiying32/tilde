@@ -172,10 +172,15 @@ export class AppState {
     // A process that ended took its background agents with it.
     if (event.kind === "status" && event.state === "exited") delete this.helpers[id];
     if (event.kind === "usage_update" && event.window) {
-      const agent = this.chats.get(id)?.agent ?? CLAUDE;
-      const reading = { utilization: event.utilization, resetsAt: event.resets_at };
-      this.limits = { ...this.limits, [agent]: { ...this.limits[agent], [event.window]: reading } };
-      localStorage.setItem(LIMITS_KEY, JSON.stringify(this.limits));
+      const agent =
+        event.agent ??
+        this.chats.get(id)?.ranOn ??
+        this.projects.flatMap((p) => p.sessions).find((s) => s.id === id)?.agent;
+      if (agent) {
+        const reading = { utilization: event.utilization, resetsAt: event.resets_at };
+        this.limits = { ...this.limits, [agent]: { ...this.limits[agent], [event.window]: reading } };
+        localStorage.setItem(LIMITS_KEY, JSON.stringify(this.limits));
+      }
     }
     // These change the chat's row (title, worktree, pull request).
     if (
@@ -397,9 +402,24 @@ export type Limits = Partial<Record<AgentId, Record<string, Limit>>>;
 
 const LIMITS_KEY = "tilde.limits";
 
+// Other agents' window names that an older build could misfile under Claude Code.
+const NON_CLAUDE_LIMIT = /\b(gemini|gpt|5h|week|month|day)\b/i;
+
 function loadLimits(): Limits {
   try {
-    return JSON.parse(localStorage.getItem(LIMITS_KEY) ?? "{}") as Limits;
+    const limits = JSON.parse(localStorage.getItem(LIMITS_KEY) ?? "{}") as Limits;
+    const claude = limits[CLAUDE];
+    if (claude) {
+      let cleaned = false;
+      for (const key of Object.keys(claude)) {
+        if (NON_CLAUDE_LIMIT.test(key)) {
+          delete claude[key];
+          cleaned = true;
+        }
+      }
+      if (cleaned) localStorage.setItem(LIMITS_KEY, JSON.stringify(limits));
+    }
+    return limits;
   } catch {
     return {};
   }

@@ -64,7 +64,7 @@ export type AgentEvent =
   /** A message taken back to edit; `ok` is false when the agent had read it already. */
   | { kind: "message_withdrawn"; id: string; ok: boolean }
   | { kind: "turn_ended"; ok: boolean; duration_ms: number | null }
-  | { kind: "usage_update"; window: string | null; utilization: number; resets_at: number | null }
+  | { kind: "usage_update"; agent?: AgentId | null; window: string | null; utilization: number; resets_at: number | null }
   | { kind: "background_work"; running: number; agents: number; tasks?: BackgroundTask[] }
   | {
       kind: "task_started";

@@ -182,6 +182,8 @@ pub enum AgentEvent {
     /// How much of a usage limit is spent. `window` names the limit, e.g.
     /// "seven_day". One event per limit the agent reported.
     UsageUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<String>,
         window: Option<String>,
         /// 0.0 to 1.0.
         utilization: f64,

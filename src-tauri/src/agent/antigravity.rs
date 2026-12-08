@@ -433,6 +433,7 @@ fn usage_events(text: &str) -> Vec<AgentEvent> {
             index,
             rank,
             AgentEvent::UsageUpdate {
+                agent: None,
                 window: Some(format!("{group} {period}")),
                 utilization: (1.0 - left / 100.0).clamp(0.0, 1.0),
                 resets_at,
@@ -700,7 +701,7 @@ mod tests {
         let got: Vec<(String, f64, Option<u64>)> = usage_events(text)
             .into_iter()
             .map(|e| match e {
-                AgentEvent::UsageUpdate { window, utilization, resets_at } => {
+                AgentEvent::UsageUpdate { window, utilization, resets_at, .. } => {
                     (window.unwrap(), (utilization * 100.0).round(), resets_at)
                 }
                 other => panic!("{other:?}"),

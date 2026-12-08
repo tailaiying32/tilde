@@ -97,8 +97,8 @@ export class ChatInfo {
 
   /** The subagent on show, full size, by tool ID; null shows the overview page. */
   shown = $state<string | null>(null);
-  /** The subagent picked last, kept while the overview shows. */
-  picked = $state<string | null>(null);
+  /** Open subagent tabs in bar order, by tool ID. */
+  open = $state<string[]>([]);
   /** Written batch labels, by the batch's first subagent. */
   titles = $state<Record<string, string>>({});
   /** Batches folded to their label on the overview page, by batch number. */
@@ -135,9 +135,9 @@ export class ChatInfo {
     return this.shown ? this.agent(this.shown) : undefined;
   }
 
-  /** The subagent picked last, on show or not: the top bar's name for it, one click away. */
-  get pickedAgent(): Agent | undefined {
-    return this.picked ? this.agent(this.picked) : undefined;
+  /** Open subagent tabs, in bar order. */
+  get openAgents(): Agent[] {
+    return this.open.map((id) => this.agent(id)).filter((a): a is Agent => !!a);
   }
 
   /** The subagents by batch, newest batch first; each in the order started. */
@@ -159,15 +159,34 @@ export class ChatInfo {
     this.folded = this.folded.includes(batch) ? this.folded.filter((b) => b !== batch) : [...this.folded, batch];
   }
 
-  /** Shows a subagent full size, or the overview (null). */
+  /** Shows a subagent full size (opening a tab if not already open), or the overview (null). */
   show(toolId: string | null): void {
+    if (toolId && !this.open.includes(toolId)) this.open = [...this.open, toolId];
     this.shown = toolId;
-    if (toolId) this.picked = toolId;
   }
 
-  /** The overview, then each subagent in the overview's order: the one before or after, wrapping round. */
+  /** Closes one subagent tab; if it was on show, switches to a neighbor or the overview. */
+  close(toolId: string): void {
+    const at = this.open.indexOf(toolId);
+    if (at < 0) return;
+    this.open = this.open.filter((id) => id !== toolId);
+    if (this.shown === toolId) {
+      this.shown = this.open[at] ?? this.open[at - 1] ?? null;
+    }
+  }
+
+  /** Moves an open subagent tab to index `to` in the row. */
+  move(toolId: string, to: number): void {
+    const at = this.open.indexOf(toolId);
+    if (at < 0) return;
+    const next = this.open.filter((id) => id !== toolId);
+    next.splice(Math.max(0, Math.min(to, next.length)), 0, toolId);
+    this.open = next;
+  }
+
+  /** The overview, then each open subagent tab in bar order, wrapping round. */
   step(by: number): void {
-    const stops = [null, ...this.batches.flatMap((b) => b.agents.map((a) => a.toolId))];
+    const stops = [null, ...this.openAgents.map((a) => a.toolId)];
     const at = Math.max(0, stops.indexOf(this.shownAgent ? this.shown : null));
     this.show(stops[(at + by + stops.length) % stops.length]);
   }
