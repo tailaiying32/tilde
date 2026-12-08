@@ -1,10 +1,12 @@
 //! Markdown files shown as side panel tabs: ones the chat wrote and ones a
-//! link opened. The user edits them in the tab, saved as they type. A doc an
-//! agent wrote in the chat's own folder, and the chat's notes, can be saved
-//! to the project, which moves the file into the project's docs folder in the
-//! app's home folder (`home.rs`): outside the repo, shared by all the
-//! project's chats. The panel's docs menu lists both folders, and renames or
-//! deletes (to the Trash) the docs in them.
+//! link opened. The user edits them in the tab, saved as they type, and can
+//! start one (`create`). A doc in the chat's own folder can be saved to the
+//! project, which moves the file into the project's docs folder in the app's
+//! home folder (`home.rs`): outside the repo, shared by all the project's
+//! chats. The panel's docs menu lists both folders, and renames or deletes
+//! (to the Trash) the docs in them. A doc's name in the app is its first
+//! heading (`title_of`); a doc the user started is `untitled` until its file
+//! takes that heading as its name, once (`name_once`).
 
 use std::collections::HashSet;
 use std::fs;
@@ -78,12 +80,10 @@ impl Docs {
     }
 }
 
-/// The two folders the docs menu shows, and the chat's notes, which it never
-/// renames or deletes.
+/// The two folders the docs menu shows.
 pub struct Places {
-    /// The chat's own folder: its notes and the docs it wrote.
+    /// The chat's own folder: the docs written for it.
     pub chat: PathBuf,
-    pub notes: PathBuf,
     /// The project's docs folder, shared by all its chats.
     pub project: PathBuf,
 }
@@ -93,8 +93,12 @@ pub struct Places {
 pub struct DocEntry {
     pub path: String,
     pub name: String,
+    /// Its first heading, which the app shows as its name.
+    pub title: Option<String>,
     /// When it last changed, in milliseconds since 1970.
     pub modified: u64,
+    /// Pinned: it has a tab in every chat of the project. Set by the caller.
+    pub pinned: bool,
 }
 
 /// The docs menu's two groups.
@@ -104,38 +108,159 @@ pub struct DocLists {
     pub project: Vec<DocEntry>,
 }
 
-/// The chat's docs (not its notes, which the menu shows on their own) and
-/// the project's, each newest first. Read fresh each time the menu opens.
+/// The chat's docs and the project's, each newest first. Read fresh each
+/// time the menu opens.
 pub fn lists(places: &Places) -> DocLists {
-    DocLists { chat: list(&places.chat, Some(&places.notes)), project: list(&places.project, None) }
+    DocLists { chat: list(&places.chat), project: list(&places.project) }
 }
 
-/// The markdown files right in `folder`, newest first, leaving out `skip`,
-/// hidden files (like a save's side file) and links. A missing folder has none.
-fn list(folder: &Path, skip: Option<&Path>) -> Vec<DocEntry> {
+/// How much of a file is read to find its title.
+const HEAD: u64 = 4096;
+
+/// The markdown files right in `folder`, newest first, leaving out hidden
+/// files (like a save's side file), links, and leftovers with nothing in
+/// them (an untitled doc never written in, old empty notes). A missing
+/// folder has none.
+fn list(folder: &Path) -> Vec<DocEntry> {
     let Ok(entries) = fs::read_dir(folder) else {
         return Vec::new();
     };
-    let skip = skip.and_then(|p| p.file_name());
     let mut docs: Vec<DocEntry> = entries
         .flatten()
         .filter_map(|entry| {
-            let name = entry.file_name();
             let path = entry.path();
-            if name.to_string_lossy().starts_with('.') || !is_markdown(&path) || Some(name.as_os_str()) == skip {
+            let head = head_of(&path)?;
+            let leftover = is_untitled(&path) || entry.file_name().eq_ignore_ascii_case("notes.md");
+            if leftover && is_blank(&head) {
                 return None;
             }
-            let meta = fs::symlink_metadata(&path).ok().filter(|m| m.is_file())?;
-            let modified = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as u64);
-            Some(DocEntry { path: path.display().to_string(), name: name.to_string_lossy().into_owned(), modified })
+            entry_with(&path, &head)
         })
         .collect();
     docs.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.name.cmp(&b.name)));
     docs
+}
+
+/// One doc as the menu shows it, or `None` if it isn't a doc there (hidden,
+/// not markdown, a link, or gone).
+pub fn entry(path: &Path) -> Option<DocEntry> {
+    entry_with(path, &head_of(path)?)
+}
+
+/// The start of a doc's text. `None` for what the menu never shows.
+fn head_of(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    if name.starts_with('.') || !is_markdown(path) || !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.take(HEAD).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn entry_with(path: &Path, head: &str) -> Option<DocEntry> {
+    let modified = fs::symlink_metadata(path)
+        .ok()?
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64);
+    Some(DocEntry {
+        path: path.display().to_string(),
+        name: path.file_name()?.to_string_lossy().into_owned(),
+        title: title_of(head),
+        modified,
+        pinned: false,
+    })
+}
+
+/// A doc's name in the app: its first line with text, if that is a heading
+/// (`# Title`, any level). The window has the same rule (`docTitle.ts`).
+pub fn title_of(text: &str) -> Option<String> {
+    let line = text.lines().find(|l| !l.trim().is_empty())?.trim();
+    let marks = line.chars().take_while(|c| *c == '#').count();
+    let rest = &line[marks..];
+    if marks == 0 || marks > 6 || !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let title = rest.trim();
+    // A closing run of #s (`# Title ##`) isn't part of it; `C#` is.
+    let open = title.trim_end_matches('#');
+    let title = if open.len() < title.len() && (open.is_empty() || open.ends_with([' ', '\t'])) { open.trim_end() } else { title };
+    (!title.is_empty()).then(|| title.to_string())
+}
+
+/// Nothing written yet: no text besides heading marks.
+fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| c == '#' || c.is_whitespace())
+}
+
+/// A doc the user started whose file hasn't taken a name yet: `untitled.md`,
+/// `untitled-2.md`...
+pub fn is_untitled(path: &Path) -> bool {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match stem.strip_prefix("untitled") {
+        Some("") => true,
+        Some(rest) => rest.strip_prefix('-').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())),
+        None => false,
+    }
+}
+
+/// What a new doc holds: a heading waiting for its title.
+pub const NEW_DOC: &str = "# ";
+
+/// Starts a doc in `folder` (made if missing): `untitled.md`, or
+/// `untitled-2.md`... when that is taken. Returns its path.
+pub fn create(folder: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    for n in 1..1000 {
+        let target = folder.join(if n == 1 { "untitled.md".to_string() } else { format!("untitled-{n}.md") });
+        match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
+            Ok(mut out) => {
+                use std::io::Write;
+                out.write_all(NEW_DOC.as_bytes()).map_err(|e| e.to_string())?;
+                return Ok(target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("Too many untitled docs there.".into())
+}
+
+/// Names an untitled doc's file after its title, once: `My plan` makes
+/// `my-plan.md`, or `my-plan-2.md`... when a doc there has that name (in any
+/// case). Any other doc keeps its name, and so does one whose title leaves
+/// no words. Returns the new path, or `None` if nothing changed.
+pub fn name_once(path: &Path, title: &str, places: &Places) -> Result<Option<PathBuf>, String> {
+    let source = managed(path, places)?;
+    let stem = file_stem_for(title);
+    if !is_untitled(&source) || stem.is_empty() || is_untitled(Path::new(&stem)) {
+        return Ok(None);
+    }
+    let folder = source.parent().ok_or("That isn't a file.")?;
+    let taken: HashSet<String> = fs::read_dir(folder)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    let file = (1..1000)
+        .map(|n| if n == 1 { format!("{stem}.md") } else { format!("{stem}-{n}.md") })
+        .find(|file| !taken.contains(file))
+        .ok_or("Too many docs with that name there.")?;
+    fs::rename(&source, folder.join(&file)).map_err(|e| e.to_string())?;
+    Ok(Some(path.with_file_name(&file)))
+}
+
+/// Removes, for good, an untitled doc nothing was written in: what closing
+/// its tab does. Any other doc is left alone. Whether it was removed.
+pub fn discard_empty(path: &Path, places: &Places) -> Result<bool, String> {
+    let source = managed(path, places)?;
+    if !is_untitled(&source) || !is_blank(&String::from_utf8_lossy(&read_bytes(&source)?)) {
+        return Ok(false);
+    }
+    fs::remove_file(&source).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 /// Renames a doc in the chat's folder or the project's, keeping it in its
@@ -199,9 +324,16 @@ fn to_trash(file: &Path) -> Result<(), String> {
     trash.delete(file).map_err(|e| format!("Couldn't move it to the Trash: {e}"))
 }
 
+/// Whether a doc is one of the project's (not the chat's): only those are
+/// pinned. An error for a path that is neither.
+pub fn in_project(path: &Path, places: &Places) -> Result<bool, String> {
+    let file = managed(path, places)?;
+    Ok(fs::canonicalize(&places.project).is_ok_and(|folder| file.parent() == Some(folder.as_path())))
+}
+
 /// A doc the menu may rename or delete: a markdown file (not a link) right
-/// inside the chat's folder or the project's docs folder, and not the
-/// notes. Returns it with its folder resolved.
+/// inside the chat's folder or the project's docs folder. Returns it with
+/// its folder resolved.
 fn managed(path: &Path, places: &Places) -> Result<PathBuf, String> {
     if !path.is_absolute() || !is_markdown(path) {
         return Err("Only markdown docs can be changed here.".into());
@@ -222,9 +354,6 @@ fn managed(path: &Path, places: &Places) -> Result<PathBuf, String> {
     if !fs::symlink_metadata(&file).map_err(gone)?.is_file() {
         return Err("That isn't a file.".into());
     }
-    if fs::canonicalize(&places.notes).is_ok_and(|n| n == file) {
-        return Err("The chat's notes can't be renamed or deleted.".into());
-    }
     Ok(file)
 }
 
@@ -237,36 +366,19 @@ fn is_markdown(path: &Path) -> bool {
 /// Moves a doc from the chat's folder into the project's docs folder (`docs`),
 /// keeping its name, or adding `-2`, `-3`... when that is taken: nothing is
 /// overwritten. Copied then removed, since a rename can't cross disks. Only a
-/// markdown file inside the chat's folder, and never the chat's notes by this
-/// way. Returns the new path.
-pub fn save_to_project(chat_folder: &Path, notes: &Path, from: &Path, docs: &Path) -> Result<PathBuf, String> {
+/// markdown file inside the chat's folder. Returns the new path.
+pub fn save_to_project(chat_folder: &Path, from: &Path, docs: &Path) -> Result<PathBuf, String> {
     let bytes = read_bytes(from)?;
     let folder = fs::canonicalize(chat_folder).map_err(|e| e.to_string())?;
     let source = fs::canonicalize(from).map_err(|e| e.to_string())?;
     if !source.starts_with(&folder) || source == folder {
         return Err("Only a doc from this chat's folder can be saved to the project.".into());
     }
-    if fs::canonicalize(notes).is_ok_and(|n| n == source) {
-        return Err("The notes stay with the chat.".into());
-    }
     let name = source.file_name().ok_or("That isn't a file.")?;
     let as_path = Path::new(name);
     let stem = as_path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = as_path.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    move_into(&bytes, &source, docs, &stem, &ext, None)
-}
-
-/// Moves the chat's notes into the project's docs folder (`docs`), named
-/// after the chat (`notes.md` if the title leaves nothing), so the notes
-/// start empty again. The same rules as a doc: nothing is overwritten.
-/// Returns the new path.
-pub fn save_notes_to_project(notes: &Path, title: &str, docs: &Path) -> Result<PathBuf, String> {
-    let bytes = read_bytes(notes)?;
-    if String::from_utf8_lossy(&bytes).trim().is_empty() {
-        return Err("The notes are empty.".into());
-    }
-    let stem = file_stem_for(title);
-    move_into(&bytes, notes, docs, if stem.is_empty() { "notes" } else { &stem }, "md", None)
+    move_into(&bytes, &source, docs, &stem, &ext)
 }
 
 /// A title as a file name: lower case words joined by dashes, at most 60 characters.
@@ -286,8 +398,8 @@ fn file_stem_for(title: &str) -> String {
 }
 
 /// Moves a project doc into the chat's folder, the way back from
-/// `save_to_project`: same name, or `-2`, `-3`... when taken, and never the
-/// notes' name, so it can't become the chat's notes. Returns the new path.
+/// `save_to_project`: same name, or `-2`, `-3`... when taken. Returns the
+/// new path.
 pub fn move_to_chat(path: &Path, places: &Places) -> Result<PathBuf, String> {
     let source = managed(path, places)?;
     let project = fs::canonicalize(&places.project).map_err(|e| e.to_string())?;
@@ -297,26 +409,16 @@ pub fn move_to_chat(path: &Path, places: &Places) -> Result<PathBuf, String> {
     let bytes = read_bytes(&source)?;
     let stem = source.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = source.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
-    move_into(&bytes, &source, &places.chat, &stem, &ext, places.notes.file_name())
+    move_into(&bytes, &source, &places.chat, &stem, &ext)
 }
 
 /// Writes `bytes` to `<folder>/<stem>.<ext>`, or `-2`, `-3`... when that is
-/// taken (or is `avoid`), then removes `source`. The folder is made if it
+/// taken, then removes `source`. The folder is made if it
 /// isn't there. Copied then removed, since a rename can't cross disks.
-fn move_into(
-    bytes: &[u8],
-    source: &Path,
-    folder: &Path,
-    stem: &str,
-    ext: &str,
-    avoid: Option<&std::ffi::OsStr>,
-) -> Result<PathBuf, String> {
+fn move_into(bytes: &[u8], source: &Path, folder: &Path, stem: &str, ext: &str) -> Result<PathBuf, String> {
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     for n in 1..1000 {
         let file = if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") };
-        if avoid.is_some_and(|a| a.to_string_lossy().eq_ignore_ascii_case(&file)) {
-            continue;
-        }
         let target = folder.join(file);
         // `create_new` fails if the file is there, so a race can't overwrite.
         match fs::OpenOptions::new().write(true).create_new(true).open(&target) {
@@ -337,7 +439,7 @@ fn move_into(
 }
 
 /// A markdown file's bytes. Only absolute paths ending in `.md` or
-/// `.markdown`: the panel shows plans and notes, not whatever a link names.
+/// `.markdown`: the panel shows plans and docs, not whatever a link names.
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
     if !is_markdown(path) || !path.is_absolute() {
         return Err("Only markdown files open in the panel.".into());
@@ -432,47 +534,22 @@ mod tests {
     fn a_chat_doc_moves_into_the_project() {
         let chat = folder("chat");
         let project = folder("project");
-        let notes = chat.join("notes.md");
-        fs::write(&notes, "mine").unwrap();
         let doc = chat.join("ideas.md");
         fs::write(&doc, "# Ideas").unwrap();
         fs::create_dir_all(project.join("docs")).unwrap();
         fs::write(project.join("docs/ideas.md"), "older").unwrap();
 
-        let saved = save_to_project(&chat, &notes, &doc, &project.join("docs")).unwrap();
+        let saved = save_to_project(&chat, &doc, &project.join("docs")).unwrap();
         assert_eq!(saved, project.join("docs/ideas-2.md"), "an existing doc isn't overwritten");
         assert_eq!(fs::read_to_string(&saved).unwrap(), "# Ideas");
         assert_eq!(fs::read_to_string(project.join("docs/ideas.md")).unwrap(), "older");
         assert!(!doc.exists());
 
-        assert!(save_to_project(&chat, &notes, &notes, &project.join("docs")).is_err(), "notes stay");
         let txt = chat.join("a.txt");
         fs::write(&txt, "x").unwrap();
-        assert!(save_to_project(&chat, &notes, &txt, &project.join("docs")).is_err(), "markdown only");
+        assert!(save_to_project(&chat, &txt, &project.join("docs")).is_err(), "markdown only");
         let outside = project.join("docs/ideas.md");
-        assert!(save_to_project(&chat, &notes, &outside, &project.join("docs")).is_err(), "only from the chat folder");
-
-        fs::remove_dir_all(&chat).unwrap();
-        fs::remove_dir_all(&project).unwrap();
-    }
-
-    #[test]
-    fn the_notes_move_into_the_project_named_after_the_chat() {
-        let chat = folder("notes-chat");
-        let project = folder("notes-project");
-        let notes = chat.join("notes.md");
-        fs::write(&notes, "  \n").unwrap();
-        assert!(save_notes_to_project(&notes, "Plan", &project.join("docs")).is_err(), "empty notes stay");
-
-        fs::write(&notes, "- [ ] ship it").unwrap();
-        let saved = save_notes_to_project(&notes, "Fix: the sidebar's (scroll) bug!", &project.join("docs")).unwrap();
-        assert_eq!(saved, project.join("docs/fix-the-sidebar-s-scroll-bug.md"));
-        assert_eq!(fs::read_to_string(&saved).unwrap(), "- [ ] ship it");
-        assert!(!notes.exists(), "the notes start empty again");
-
-        fs::write(&notes, "more").unwrap();
-        let saved = save_notes_to_project(&notes, "?!", &project.join("docs")).unwrap();
-        assert_eq!(saved, project.join("docs/notes.md"), "a title with no words names it notes");
+        assert!(save_to_project(&chat, &outside, &project.join("docs")).is_err(), "only from the chat folder");
 
         fs::remove_dir_all(&chat).unwrap();
         fs::remove_dir_all(&project).unwrap();
@@ -489,16 +566,14 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// A chat folder with notes and a project docs folder, under one root.
+    /// A chat folder and a project docs folder, under one root.
     fn places(name: &str) -> (PathBuf, Places) {
         let root = folder(name);
         let chat = root.join("chat");
         let project = root.join("docs");
         fs::create_dir_all(&chat).unwrap();
         fs::create_dir_all(&project).unwrap();
-        fs::write(chat.join("notes.md"), "mine").unwrap();
-        let notes = chat.join("notes.md");
-        (root, Places { chat, notes, project })
+        (root, Places { chat, project })
     }
 
     fn names(docs: &[DocEntry]) -> Vec<&str> {
@@ -506,7 +581,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_lists_markdown_newest_first_without_the_notes() {
+    fn the_menu_lists_markdown_newest_first() {
         let (root, places) = places("list");
         let old = places.chat.join("old.md");
         fs::write(&old, "a").unwrap();
@@ -517,14 +592,24 @@ mod tests {
         fs::write(places.chat.join(".new.md.tilde-save"), "d").unwrap();
         fs::write(places.chat.join(".hidden.md"), "d").unwrap();
         fs::create_dir_all(places.chat.join("folder.md")).unwrap();
-        fs::write(places.project.join("TODO.md"), "e").unwrap();
+        fs::write(places.project.join("TODO.md"), "intro\n# Not the title").unwrap();
+        // Leftovers with nothing in them aren't listed; ones with text are.
+        fs::write(places.chat.join("untitled.md"), "# ").unwrap();
+        fs::write(places.chat.join("notes.md"), " \n").unwrap();
+        fs::write(places.project.join("untitled-2.md"), "# Draft\nx").unwrap();
+        fs::File::options().write(true).open(places.project.join("untitled-2.md")).unwrap().set_modified(past).unwrap();
 
         let lists = lists(&places);
         assert_eq!(names(&lists.chat), ["new.markdown", "old.md"]);
+        assert_eq!(names(&lists.project), ["TODO.md", "untitled-2.md"]);
+        assert_eq!(lists.project[0].title, None, "only a heading on the first line with text names a doc");
+        assert_eq!(lists.project[1].title.as_deref(), Some("Draft"));
+        fs::remove_file(places.project.join("untitled-2.md")).unwrap();
+        let lists = super::lists(&places);
         assert_eq!(names(&lists.project), ["TODO.md"]);
         assert_eq!(lists.project[0].path, places.project.join("TODO.md").display().to_string());
 
-        let missing = Places { chat: root.join("nope"), notes: root.join("nope/notes.md"), project: root.join("none") };
+        let missing = Places { chat: root.join("nope"), project: root.join("none") };
         let empty = super::lists(&missing);
         assert!(empty.chat.is_empty() && empty.project.is_empty());
         fs::remove_dir_all(&root).unwrap();
@@ -557,14 +642,12 @@ mod tests {
         fs::write(places.chat.join("B.md"), "b").unwrap();
 
         assert!(rename(&doc, "b", &places).unwrap_err().contains("already"), "taken in another case");
-        assert!(rename(&doc, "notes", &places).is_err(), "not over the notes");
         for bad in ["", "  ", "../x", "x/y", "x\\y", ".x", "a:b"] {
             assert!(rename(&doc, bad, &places).is_err(), "{bad:?}");
         }
         assert_eq!(fs::read_to_string(&doc).unwrap(), "a");
         assert_eq!(fs::read_to_string(places.chat.join("B.md")).unwrap(), "b");
 
-        assert!(rename(&places.notes, "kept", &places).is_err(), "the notes stay");
         let outside = root.join("outside.md");
         fs::write(&outside, "o").unwrap();
         assert!(rename(&outside, "moved", &places).is_err());
@@ -607,7 +690,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(removed, [fs::canonicalize(&doc).unwrap()]);
-        assert!(delete_with(&places.notes, &places, |_| Ok(())).is_err());
         assert!(delete_with(&outside, &places, |_| Ok(())).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
@@ -640,14 +722,83 @@ mod tests {
         assert_eq!(fs::read_to_string(&moved).unwrap(), "t");
         assert!(!todo.exists());
 
-        let named_notes = places.project.join("notes.md");
-        fs::write(&named_notes, "n").unwrap();
-        assert_eq!(move_to_chat(&named_notes, &places).unwrap(), places.chat.join("notes-2.md"), "never becomes the notes");
-        assert_eq!(fs::read_to_string(&places.notes).unwrap(), "mine");
-
         let chat_doc = places.chat.join("a.md");
         fs::write(&chat_doc, "a").unwrap();
         assert!(move_to_chat(&chat_doc, &places).is_err(), "only from the project");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_docs_title_is_its_first_heading() {
+        // The window has the same rule (`docTitle.ts`): keep the two in step.
+        for (text, title) in [
+            ("# Plan", Some("Plan")),
+            ("\n\n  ## Second level  \nbody", Some("Second level")),
+            ("###### Six", Some("Six")),
+            ("# Closed ##", Some("Closed")),
+            ("# C#", Some("C#")),
+            ("# ", None),
+            ("#", None),
+            ("#Tag", None),
+            ("####### Seven", None),
+            ("intro\n# Later", None),
+            ("", None),
+        ] {
+            assert_eq!(title_of(text).as_deref(), title, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_doc_is_untitled_and_numbered() {
+        let (root, places) = places("create");
+        let first = create(&places.chat).unwrap();
+        assert_eq!(first, places.chat.join("untitled.md"));
+        assert_eq!(fs::read_to_string(&first).unwrap(), NEW_DOC);
+        assert_eq!(create(&places.chat).unwrap(), places.chat.join("untitled-2.md"));
+        assert_eq!(create(&root.join("not/there/yet")).unwrap(), root.join("not/there/yet/untitled.md"));
+        for (name, untitled) in [("untitled.md", true), ("Untitled-12.md", true), ("untitled-.md", false), ("untitled-a.md", false), ("untitled2.md", false), ("plan.md", false)] {
+            assert_eq!(is_untitled(Path::new(name)), untitled, "{name}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_untitled_doc_takes_its_title_as_its_name_once() {
+        let (root, places) = places("name-once");
+        let doc = create(&places.chat).unwrap();
+        assert_eq!(name_once(&doc, "?!", &places).unwrap(), None, "a title with no words names nothing");
+        assert_eq!(name_once(&doc, "Untitled 2", &places).unwrap(), None, "still untitled");
+        fs::write(places.chat.join("My-Plan.md"), "older").unwrap();
+        let named = name_once(&doc, "My plan!", &places).unwrap().unwrap();
+        assert_eq!(named, places.chat.join("my-plan-2.md"), "a doc with that name, in any case, is kept");
+        assert_eq!(fs::read_to_string(&named).unwrap(), NEW_DOC);
+        assert!(!doc.exists());
+        assert_eq!(name_once(&named, "Other", &places).unwrap(), None, "a named doc keeps its name");
+
+        let outside = root.join("untitled.md");
+        fs::write(&outside, "o").unwrap();
+        assert!(name_once(&outside, "Moved", &places).is_err(), "only the menu's docs");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn only_an_untitled_doc_with_nothing_in_it_is_discarded() {
+        let (root, places) = places("discard");
+        let blank = create(&places.project).unwrap();
+        assert!(discard_empty(&blank, &places).unwrap());
+        assert!(!blank.exists());
+
+        let written = create(&places.chat).unwrap();
+        fs::write(&written, "# \n- milk").unwrap();
+        assert!(!discard_empty(&written, &places).unwrap(), "it has text");
+        let named = places.chat.join("plan.md");
+        fs::write(&named, "").unwrap();
+        assert!(!discard_empty(&named, &places).unwrap(), "it has a name");
+        assert!(written.exists() && named.exists());
+        let outside = root.join("untitled.md");
+        fs::write(&outside, "").unwrap();
+        assert!(discard_empty(&outside, &places).is_err());
+        assert!(outside.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 }

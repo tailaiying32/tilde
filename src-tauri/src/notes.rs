@@ -1,13 +1,17 @@
-//! Each chat's own folder: its notes (a markdown file the user writes in the
-//! side panel) and the docs agents write for it (see `docs_rule`). It is
+//! Each chat's own folder: the docs written for it, by agents (see
+//! `docs_rule`) and by the user in the side panel (`docs::create`). It is
 //! under the chat's project in the app's home folder (`home.rs`), never in
-//! the repo. The agent is told where it is (see `SpawnOptions::notes`). The
-//! folder goes to the trash with its chat and is deleted with it for good; a
-//! doc saved to the project (`docs::save_to_project`) outlives the chat.
+//! the repo. The agent is told where it is (see `SpawnOptions::chat_folder`).
+//! The folder goes to the trash with its chat and is deleted with it for
+//! good; a doc saved to the project (`docs::save_to_project`) outlives the
+//! chat.
 //!
-//! A chat has no project until its first message makes it, so notes typed
+//! A chat has no project until its first message makes it, so docs started
 //! before then wait in `unsent/<chat>` and move in when the chat is made
 //! (`adopt`).
+//!
+//! (The name is from when each chat had one notes file; a `notes.md` left
+//! from then is a doc like any other.)
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -16,10 +20,6 @@ use std::sync::Arc;
 use crate::home::Home;
 use crate::images::check_session;
 use crate::store::Store;
-
-/// Largest notes file the window may save.
-const MAX_BYTES: usize = 1024 * 1024;
-const FILE: &str = "notes.md";
 
 /// A chat's project (its main folder), once the chat exists.
 pub type ProjectOf = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -68,38 +68,12 @@ impl Notes {
         self.home.preferences()
     }
 
-    /// The chat's notes file. It may not exist yet.
-    pub fn path(&self, chat: &str) -> Result<PathBuf, String> {
-        Ok(self.folder(chat)?.join(FILE))
-    }
-
     /// Makes the chat's folder, so the agent can be pointed at it before the
     /// user has written anything.
     pub fn ensure_folder(&self, chat: &str) -> Result<PathBuf, String> {
         let folder = self.folder(chat)?;
         std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         Ok(folder)
-    }
-
-    /// The chat's notes; empty if there are none yet.
-    pub fn read(&self, chat: &str) -> Result<String, String> {
-        match std::fs::read_to_string(self.path(chat)?) {
-            Ok(text) => Ok(text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    /// Saves the chat's notes. Written to a side file first and moved into
-    /// place, so a crash mid-save never leaves half a file.
-    pub fn write(&self, chat: &str, text: &str) -> Result<(), String> {
-        if text.len() > MAX_BYTES {
-            return Err("These notes are too long to save (over 1 MB).".to_string());
-        }
-        let folder = self.ensure_folder(chat)?;
-        let tmp = folder.join(format!("{FILE}.tmp"));
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, folder.join(FILE)).map_err(|e| e.to_string())
     }
 
     /// Brings in what was written before the chat existed. Called once the
@@ -205,7 +179,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
-    /// Notes in a scratch home, and the chats that exist (chat → project).
+    /// Chat folders in a scratch home, and the chats that exist (chat → project).
     struct Rig {
         notes: Notes,
         root: PathBuf,
@@ -234,44 +208,49 @@ mod tests {
         Rig { notes: Notes::new(Home::new(root.join("home")), project_of), root, chats }
     }
 
+    /// Writes a doc in the chat's folder, as it is now.
+    fn write(notes: &Notes, chat: &str, text: &str) {
+        std::fs::write(notes.ensure_folder(chat).unwrap().join("doc.md"), text).unwrap();
+    }
+
+    /// That doc's text; "" if the chat's folder has none.
+    fn read(notes: &Notes, chat: &str) -> String {
+        std::fs::read_to_string(notes.folder(chat).unwrap().join("doc.md")).unwrap_or_default()
+    }
+
     #[test]
-    fn notes_are_saved_and_read_back() {
+    fn a_chats_folder_is_under_its_project() {
         let rig = rig();
         rig.made("chat-1", "/w/app");
-        let notes = &rig.notes;
-        assert_eq!(notes.read("chat-1").unwrap(), "");
-        notes.write("chat-1", "# Ideas\n\n- one").unwrap();
-        assert_eq!(notes.read("chat-1").unwrap(), "# Ideas\n\n- one");
-        notes.write("chat-1", "changed").unwrap();
-        assert_eq!(notes.read("chat-1").unwrap(), "changed");
-        assert!(!notes.folder("chat-1").unwrap().join("notes.md.tmp").exists());
-        assert_eq!(notes.path("chat-1").unwrap(), rig.root.join("home/projects/-w-app/chats/chat-1/notes.md"));
+        let folder = rig.notes.ensure_folder("chat-1").unwrap();
+        assert_eq!(folder, rig.root.join("home/projects/-w-app/chats/chat-1"));
+        assert!(folder.is_dir());
     }
 
     #[test]
     fn a_bad_chat_id_is_refused() {
         let rig = rig();
-        assert!(rig.notes.write("../escape", "x").is_err());
-        assert!(rig.notes.read("a/b").is_err());
-        assert!(rig.notes.path("").is_err());
+        assert!(rig.notes.ensure_folder("../escape").is_err());
+        assert!(rig.notes.folder("a/b").is_err());
+        assert!(rig.notes.folder("").is_err());
     }
 
     #[test]
-    fn notes_typed_before_the_first_message_move_in_when_the_chat_is_made() {
+    fn docs_started_before_the_first_message_move_in_when_the_chat_is_made() {
         let rig = rig();
         let notes = &rig.notes;
-        notes.write("new", "typed early").unwrap();
-        assert_eq!(notes.path("new").unwrap(), rig.root.join("home/unsent/new/notes.md"));
+        write(notes, "new", "typed early");
+        assert_eq!(notes.folder("new").unwrap(), rig.root.join("home/unsent/new"));
         rig.made("new", "/w/app");
         // Not there until it is brought in.
-        assert_eq!(notes.read("new").unwrap(), "");
+        assert_eq!(read(notes, "new"), "");
         notes.adopt("new");
-        assert_eq!(notes.read("new").unwrap(), "typed early");
+        assert_eq!(read(notes, "new"), "typed early");
         assert!(!rig.root.join("home/unsent/new").exists());
         // Nothing waiting: nothing happens.
         notes.adopt("new");
         notes.adopt("other");
-        assert_eq!(notes.read("new").unwrap(), "typed early");
+        assert_eq!(read(notes, "new"), "typed early");
     }
 
     #[test]
@@ -280,15 +259,15 @@ mod tests {
         let notes = &rig.notes;
         for chat in ["keep", "gone", "trashed"] {
             rig.made(chat, "/w/app");
-            notes.write(chat, chat).unwrap();
+            write(notes, chat, chat);
         }
-        notes.write("draft", "never sent").unwrap();
+        write(notes, "draft", "never sent");
         let docs = rig.root.join("home/projects/-w-app/docs");
         std::fs::create_dir_all(&docs).unwrap();
         std::fs::write(docs.join("kept.md"), "x").unwrap();
 
         notes.sweep(&HashSet::from(["keep".to_string(), "trashed".to_string()]));
-        assert_eq!(notes.read("keep").unwrap(), "keep");
+        assert_eq!(read(notes, "keep"), "keep");
         assert!(!notes.folder("gone").unwrap().exists());
         assert!(!rig.root.join("home/unsent/draft").exists());
         assert!(docs.join("kept.md").exists());
@@ -305,7 +284,7 @@ mod tests {
         let old = rig.root.join("data/notes");
         for chat in ["a", "b", "nobody"] {
             std::fs::create_dir_all(old.join(chat)).unwrap();
-            std::fs::write(old.join(chat).join("notes.md"), chat).unwrap();
+            std::fs::write(old.join(chat).join("doc.md"), chat).unwrap();
         }
         std::fs::write(old.join("a/report.md"), "a doc").unwrap();
         rig.made("a", "/w/app");
@@ -320,9 +299,9 @@ mod tests {
                 ("b".to_string(), old.join("b"), rig.root.join("home/projects/-w-other/chats/b")),
             ]
         );
-        assert_eq!(notes.read("a").unwrap(), "a");
+        assert_eq!(read(notes, "a"), "a");
         assert_eq!(std::fs::read_to_string(notes.folder("a").unwrap().join("report.md")).unwrap(), "a doc");
-        assert_eq!(notes.read("b").unwrap(), "b");
+        assert_eq!(read(notes, "b"), "b");
         // The old place is gone, the folder of no chat with it.
         assert!(!old.exists());
         // A second start finds nothing to do.
@@ -341,11 +320,5 @@ mod tests {
         assert_eq!(notes.current("c1", &now), now);
         assert_eq!(notes.current("c1", "/data/notes/c2/report.md"), "/data/notes/c2/report.md");
         assert_eq!(notes.current("c1", "/w/app/PLAN.md"), "/w/app/PLAN.md");
-    }
-
-    #[test]
-    fn very_long_notes_are_refused() {
-        let rig = rig();
-        assert!(rig.notes.write("chat-1", &"x".repeat(MAX_BYTES + 1)).is_err());
     }
 }

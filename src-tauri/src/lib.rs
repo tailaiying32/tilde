@@ -632,22 +632,6 @@ fn answer_approval(
         .answer_approval(&session_id, &request_id, decision, message, answers, plan)
 }
 
-/// The chat's notes, written in the side panel; empty if there are none yet.
-#[tauri::command]
-async fn read_notes(state: State<'_, AppState>, chat_id: String) -> Result<String, String> {
-    let sessions = state.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || sessions.notes().read(&chat_id))
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-async fn write_notes(state: State<'_, AppState>, chat_id: String, text: String) -> Result<(), String> {
-    let sessions = state.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || sessions.notes().write(&chat_id, &text))
-        .await
-        .map_err(|e| e.to_string())?
-}
 
 /// The app's own skills, for Settings.
 #[tauri::command]
@@ -933,64 +917,185 @@ async fn write_preferences(state: State<'_, AppState>, text: String) -> Result<(
         .map_err(|e| e.to_string())?
 }
 
+/// The chat's folder and the project's docs folder: the places the docs menu
+/// shows. `project` is the project's main folder, never a worktree, so every
+/// chat of it shares the docs, and a chat not sent yet still sees them.
+fn doc_places(sessions: &SessionManager, chat_id: &str, project: &str) -> Result<docs::Places, String> {
+    Ok(docs::Places { chat: sessions.notes().folder(chat_id)?, project: sessions.home().project_docs(project) })
+}
+
+/// A doc's file name, as its pin is kept.
+fn doc_name(path: &str) -> String {
+    Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// A doc moved or was renamed: noted in the chat's history (once the chat
+/// exists), so its tab and old tool calls follow, and the panel may save to
+/// the new path, not the old one.
+fn doc_moved(state: &DocState, chat_id: &str, from: &str, to: &str) -> Result<(), String> {
+    if state.store.session(chat_id)?.is_some() {
+        state.sessions.doc_saved(chat_id, from, to);
+    }
+    state.docs.forget(Path::new(from));
+    state.docs.read(Path::new(to)).map(|_| ())
+}
+
+/// What the doc commands use, off the main thread.
+struct DocState {
+    sessions: SessionManager,
+    store: Arc<Store>,
+    docs: Arc<docs::Docs>,
+}
+
+impl DocState {
+    fn of(state: &AppState) -> Self {
+        Self { sessions: state.sessions.clone(), store: state.store.clone(), docs: state.docs.clone() }
+    }
+}
+
 /// Moves a doc from the chat's folder into the project's docs folder, which
-/// is in the app's home folder, not the repo (`project` is the project's
-/// main folder, never a worktree, so every chat of it shares the docs).
-/// Returns the new path, which the panel may then save to like any doc it
-/// shows.
+/// is in the app's home folder, not the repo. Returns the new path, which the
+/// panel may then save to like any doc it shows.
 #[tauri::command]
 async fn save_doc_to_project(state: State<'_, AppState>, chat_id: String, path: String, project: String) -> Result<String, String> {
-    let sessions = state.sessions.clone();
-    let docs = state.docs.clone();
+    let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let notes = sessions.notes();
-        let target = sessions.home().project_docs(&project);
-        let saved = docs::save_to_project(&notes.folder(&chat_id)?, &notes.path(&chat_id)?, Path::new(&path), &target)?;
-        let saved = saved.display().to_string();
-        sessions.doc_saved(&chat_id, &path, &saved);
-        docs.read(Path::new(&saved))?;
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let saved = docs::save_to_project(&places.chat, Path::new(&path), &places.project)?.display().to_string();
+        doc_moved(&state, &chat_id, &path, &saved)?;
         Ok(saved)
     })
     .await
     .map_err(|e| e.to_string())?
-}
-
-/// Moves the chat's notes into the project's docs folder (see
-/// `save_doc_to_project`), named after the chat, so its notes start empty
-/// again. Returns the new path, a doc like any other from then on.
-#[tauri::command]
-async fn save_notes_to_project(state: State<'_, AppState>, chat_id: String, project: String) -> Result<String, String> {
-    let sessions = state.sessions.clone();
-    let docs = state.docs.clone();
-    let store = state.store.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let notes = sessions.notes().path(&chat_id)?;
-        let title = store.session(&chat_id)?.map(|row| row.title).unwrap_or_default();
-        let saved = docs::save_notes_to_project(&notes, &title, &sessions.home().project_docs(&project))?;
-        let saved = saved.display().to_string();
-        sessions.doc_saved(&chat_id, &notes.display().to_string(), &saved);
-        docs.read(Path::new(&saved))?;
-        Ok(saved)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-/// The chat's folder, its notes, and the project's docs folder: the places
-/// the docs menu shows. `project` is the project's main folder, as for
-/// `save_doc_to_project`, so a chat not sent yet still sees the project's docs.
-fn doc_places(sessions: &SessionManager, chat_id: &str, project: &str) -> Result<docs::Places, String> {
-    let notes = sessions.notes();
-    Ok(docs::Places { chat: notes.folder(chat_id)?, notes: notes.path(chat_id)?, project: sessions.home().project_docs(project) })
 }
 
 /// The docs menu's lists: the chat's docs and the project's, newest first.
 #[tauri::command]
 async fn list_docs(state: State<'_, AppState>, chat_id: String, project: String) -> Result<docs::DocLists, String> {
-    let sessions = state.sessions.clone();
-    tauri::async_runtime::spawn_blocking(move || Ok(docs::lists(&doc_places(&sessions, &chat_id, &project)?)))
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut lists = docs::lists(&doc_places(&state.sessions, &chat_id, &project)?);
+        let pinned = state.store.pinned_docs(&project)?;
+        for doc in &mut lists.project {
+            doc.pinned = pinned.contains(&doc.name);
+        }
+        Ok(lists)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Starts a doc for the user: `untitled.md` in the chat's folder, or in the
+/// project's docs folder when `group` is "project". Returns its path.
+#[tauri::command]
+async fn create_doc(state: State<'_, AppState>, chat_id: String, project: String, group: String) -> Result<String, String> {
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let made = docs::create(if group == "project" { &places.project } else { &places.chat })?;
+        state.docs.read(&made)?;
+        Ok(made.display().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Names an untitled doc's file after its title, once (`docs::name_once`),
+/// noted like a rename. Returns the path now (the same one if unchanged).
+#[tauri::command]
+async fn name_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String, title: String) -> Result<String, String> {
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let shared = docs::in_project(Path::new(&path), &places)?;
+        let Some(named) = docs::name_once(Path::new(&path), &title, &places)? else {
+            return Ok(path);
+        };
+        let named = named.display().to_string();
+        if shared {
+            state.store.rename_pinned_doc(&project, &doc_name(&path), &doc_name(&named))?;
+        }
+        doc_moved(&state, &chat_id, &path, &named)?;
+        Ok(named)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Removes an untitled doc nothing was written in, when its tab closes.
+/// Whether it was removed; any other doc is left as it is.
+#[tauri::command]
+async fn discard_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String) -> Result<bool, String> {
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let shared = docs::in_project(Path::new(&path), &places)?;
+        let gone = docs::discard_empty(Path::new(&path), &places)?;
+        if gone {
+            state.docs.forget(Path::new(&path));
+            if shared {
+                state.store.unpin_doc(&project, &doc_name(&path))?;
+            }
+        }
+        Ok(gone)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Pins a doc: it gets a tab in every chat of the project. A doc of the
+/// chat's is saved to the project first. Returns its path now.
+#[tauri::command]
+async fn pin_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String) -> Result<String, String> {
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let mut at = path.clone();
+        if !docs::in_project(Path::new(&path), &places)? {
+            at = docs::save_to_project(&places.chat, Path::new(&path), &places.project)?.display().to_string();
+            doc_moved(&state, &chat_id, &path, &at)?;
+        }
+        state.store.pin_doc(&project, &doc_name(&at))?;
+        Ok(at)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Unpins a project doc. The doc itself stays.
+#[tauri::command]
+async fn unpin_doc(state: State<'_, AppState>, project: String, path: String) -> Result<(), String> {
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || store.unpin_doc(&project, &doc_name(&path)))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// A project's pinned docs, in the order pinned. A pin whose doc is gone
+/// (deleted outside the app, say) is dropped.
+#[tauri::command]
+async fn pinned_docs(state: State<'_, AppState>, project: String) -> Result<Vec<docs::DocEntry>, String> {
+    let state = DocState::of(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = state.sessions.home().project_docs(&project);
+        let mut pinned = Vec::new();
+        for name in state.store.pinned_docs(&project)? {
+            match docs::entry(&folder.join(&name)) {
+                Some(doc) => pinned.push(docs::DocEntry { pinned: true, ..doc }),
+                None => state.store.unpin_doc(&project, &name)?,
+            }
+        }
+        Ok(pinned)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// The chat's own folder as it is now. It moves under the project when the
+/// chat's first message makes the chat, and docs started before go with it.
+#[tauri::command]
+async fn chat_folder(state: State<'_, AppState>, chat_id: String) -> Result<String, String> {
+    Ok(state.sessions.notes().folder(&chat_id)?.display().to_string())
 }
 
 /// Renames a doc in the chat's folder or the project's docs folder. Noted in
@@ -998,17 +1103,18 @@ async fn list_docs(state: State<'_, AppState>, chat_id: String, project: String)
 /// old tool calls follow. Returns the new path (the same one if unchanged).
 #[tauri::command]
 async fn rename_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String, name: String) -> Result<String, String> {
-    let sessions = state.sessions.clone();
-    let docs = state.docs.clone();
+    let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let places = doc_places(&sessions, &chat_id, &project)?;
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let shared = docs::in_project(Path::new(&path), &places)?;
         let Some(renamed) = docs::rename(Path::new(&path), &name, &places)? else {
             return Ok(path);
         };
         let renamed = renamed.display().to_string();
-        sessions.doc_saved(&chat_id, &path, &renamed);
-        docs.forget(Path::new(&path));
-        docs.read(Path::new(&renamed))?;
+        if shared {
+            state.store.rename_pinned_doc(&project, &doc_name(&path), &doc_name(&renamed))?;
+        }
+        doc_moved(&state, &chat_id, &path, &renamed)?;
         Ok(renamed)
     })
     .await
@@ -1016,32 +1122,35 @@ async fn rename_doc(state: State<'_, AppState>, chat_id: String, project: String
 }
 
 /// Moves a project doc into the chat's folder: the way back from
-/// `save_doc_to_project`, noted in the chat's history the same way. Returns
-/// the new path.
+/// `save_doc_to_project`, noted in the chat's history the same way. A pinned
+/// doc is unpinned. Returns the new path.
 #[tauri::command]
 async fn move_doc_to_chat(state: State<'_, AppState>, chat_id: String, project: String, path: String) -> Result<String, String> {
-    let sessions = state.sessions.clone();
-    let docs = state.docs.clone();
+    let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let moved = docs::move_to_chat(Path::new(&path), &doc_places(&sessions, &chat_id, &project)?)?;
+        let moved = docs::move_to_chat(Path::new(&path), &doc_places(&state.sessions, &chat_id, &project)?)?;
         let moved = moved.display().to_string();
-        sessions.doc_saved(&chat_id, &path, &moved);
-        docs.forget(Path::new(&path));
-        docs.read(Path::new(&moved))?;
+        state.store.unpin_doc(&project, &doc_name(&path))?;
+        doc_moved(&state, &chat_id, &path, &moved)?;
         Ok(moved)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Moves a doc in the chat's folder or the project's docs folder to the Trash.
+/// Moves a doc in the chat's folder or the project's docs folder to the
+/// Trash. A pinned doc is unpinned.
 #[tauri::command]
 async fn delete_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String) -> Result<(), String> {
-    let sessions = state.sessions.clone();
-    let docs = state.docs.clone();
+    let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        docs::delete(Path::new(&path), &doc_places(&sessions, &chat_id, &project)?)?;
-        docs.forget(Path::new(&path));
+        let places = doc_places(&state.sessions, &chat_id, &project)?;
+        let shared = docs::in_project(Path::new(&path), &places)?;
+        docs::delete(Path::new(&path), &places)?;
+        state.docs.forget(Path::new(&path));
+        if shared {
+            state.store.unpin_doc(&project, &doc_name(&path))?;
+        }
         Ok(())
     })
     .await
@@ -1928,12 +2037,16 @@ pub fn run() {
             write_preferences,
             save_doc_to_project,
             list_docs,
+            create_doc,
+            name_doc,
+            discard_doc,
+            pin_doc,
+            unpin_doc,
+            pinned_docs,
+            chat_folder,
             rename_doc,
             move_doc_to_chat,
             delete_doc,
-            save_notes_to_project,
-            read_notes,
-            write_notes,
             browser_navigate,
             browser_reload,
             browser_resize,

@@ -3,7 +3,7 @@
 // middles; letting go leaves it there, and Escape puts it back. A drag never
 // counts as a click on the tab.
 //
-// Tabs that move carry `data-tab` with their id; ones that stay put (notes,
+// Tabs that move carry `data-tab` with their id; ones that stay put (pinned docs,
 // plan) don't, so nothing lands before them.
 
 /** How far the pointer goes before a press becomes a drag. */

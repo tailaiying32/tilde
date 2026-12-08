@@ -127,7 +127,7 @@ export type AgentEvent =
       added: number;
       removed: number;
     }
-  | { kind: "show_panel"; path: string | null; view: "notes" | "plan" | "browser" | "terminal" | "info" | "changes" | null; tab?: string | null };
+  | { kind: "show_panel"; path: string | null; view: "plan" | "browser" | "terminal" | "info" | "changes" | null; tab?: string | null };
 
 /** One command or agent running in the background. `kind` is the agent's own word, e.g. "local_bash". */
 export type BackgroundTask = { id: string; kind: string; description: string };
@@ -246,7 +246,7 @@ export const sidebar = () => invoke<ProjectRow[]>("sidebar");
 
 /**
  * A saved chat's details and history. `live` says whether its process is
- * running; `chat_folder` is the chat's own folder (its notes and docs) today.
+ * running; `chat_folder` is the chat's own folder (its docs) today.
  */
 export const loadSession = (sessionId: string) =>
   invoke<{ session: SessionRow; events: AgentEvent[]; live: boolean; chat_folder?: string }>("load_session", { sessionId });
@@ -358,9 +358,6 @@ export const answerApproval = (
   plan?: string,
 ) => invoke<void>("answer_approval", { sessionId, requestId, decision, message, answers, plan });
 
-/** The chat's notes, written in the side panel; "" if there are none yet. */
-export const readNotes = (chatId: string) => invoke<string>("read_notes", { chatId });
-export const writeNotes = (chatId: string, text: string) => invoke<void>("write_notes", { chatId, text });
 
 export const interrupt = (sessionId: string) => invoke<void>("interrupt", { sessionId });
 /** Take back a message the agent hasn't read yet. The answer comes as `message_withdrawn`. */
@@ -548,15 +545,35 @@ export const writePreferences = (text: string) => invoke<void>("write_preference
 /** Moves a doc from the chat's folder into `<project>/docs/`; the new path. */
 export const saveDocToProject = (chatId: string, path: string, project: string) =>
   invoke<string>("save_doc_to_project", { chatId, path, project });
-/** Moves the chat's notes into `<project>/docs/`, named after the chat; the new path. */
-export const saveNotesToProject = (chatId: string, project: string) =>
-  invoke<string>("save_notes_to_project", { chatId, project });
 
-/** A doc in the docs menu; `modified` is milliseconds since 1970. */
-export type DocEntry = { path: string; name: string; modified: number };
-/** The docs menu's two groups: the chat's docs (not its notes) and the project's, newest first. */
+/**
+ * A doc in the docs menu. `title` is its first heading, which the app shows
+ * as its name; `modified` is milliseconds since 1970; `pinned`: it has a tab
+ * in every chat of the project.
+ */
+export type DocEntry = { path: string; name: string; title: string | null; modified: number; pinned: boolean };
+/** Which of the docs menu's groups: this chat's docs or the project's. */
+export type DocGroup = "chat" | "project";
+/** The docs menu's two groups: the chat's docs and the project's, newest first. */
 export const listDocs = (chatId: string, project: string) =>
   invoke<{ chat: DocEntry[]; project: DocEntry[] }>("list_docs", { chatId, project });
+/** Starts an untitled doc in the chat's folder or the project's docs; its path. */
+export const createDoc = (chatId: string, project: string, group: DocGroup) =>
+  invoke<string>("create_doc", { chatId, project, group });
+/** Names an untitled doc's file after its title, once; the path now (the same if unchanged). */
+export const nameDoc = (chatId: string, project: string, path: string, title: string) =>
+  invoke<string>("name_doc", { chatId, project, path, title });
+/** Removes an untitled doc nothing was written in; whether it was removed. */
+export const discardDoc = (chatId: string, project: string, path: string) =>
+  invoke<boolean>("discard_doc", { chatId, project, path });
+/** Pins a doc to every chat of the project, saving a chat's doc to the project first; its path now. */
+export const pinDoc = (chatId: string, project: string, path: string) =>
+  invoke<string>("pin_doc", { chatId, project, path });
+export const unpinDoc = (project: string, path: string) => invoke<void>("unpin_doc", { project, path });
+/** The project's pinned docs, in the order pinned. */
+export const pinnedDocs = (project: string) => invoke<DocEntry[]>("pinned_docs", { project });
+/** The chat's own folder as it is now (it moves under the project with the first message). */
+export const chatFolder = (chatId: string) => invoke<string>("chat_folder", { chatId });
 /** Renames a chat or project doc in its folder; the new path (the same if unchanged). */
 export const renameDoc = (chatId: string, project: string, path: string, name: string) =>
   invoke<string>("rename_doc", { chatId, project, path, name });

@@ -149,11 +149,10 @@ pub fn project_docs_for(notes: &Notes, chat: &str) -> Option<PathBuf> {
     Some(docs)
 }
 
-/// The chat's notes file, its folder made so the agent can be pointed at it.
-/// None if the folder can't be made: the chat runs without notes.
-pub fn notes_for(notes: &Notes, chat: &str) -> Option<PathBuf> {
-    notes.ensure_folder(chat).ok()?;
-    notes.path(chat).ok()
+/// The chat's own folder, made so the agent can be pointed at it. None if it
+/// can't be made: the chat runs without docs of its own.
+pub fn chat_folder_for(notes: &Notes, chat: &str) -> Option<PathBuf> {
+    notes.ensure_folder(chat).ok()
 }
 
 #[derive(Default)]
@@ -676,7 +675,7 @@ impl SessionManager {
                         tools.push(self.new_chats_tools(session_id));
                         tools
                     },
-                    notes: notes_for(&inner.notes, session_id),
+                    chat_folder: chat_folder_for(&inner.notes, session_id),
                     project_docs: project_docs_for(&inner.notes, session_id),
                     memory: inner.notes.project_memory(session_id),
                     preferences: inner.home.preferences(),
@@ -1884,15 +1883,15 @@ mod tests {
     #[tokio::test]
     async fn a_chats_folder_is_under_its_project_in_the_home_folder() {
         let rig = rig(LONG);
-        // Notes typed before the first message wait outside any project.
-        rig.manager.notes().write("s1", "typed early").unwrap();
-        let waiting = rig.manager.home().unsent("s1");
-        assert!(waiting.join("notes.md").is_file());
+        // A doc started before the first message waits outside any project.
+        let waiting = rig.manager.notes().ensure_folder("s1").unwrap();
+        assert_eq!(waiting, rig.manager.home().unsent("s1"));
+        std::fs::write(waiting.join("untitled.md"), "typed early").unwrap();
 
         rig.send("hello").await;
         let folder = rig.manager.home().chat("/work", "s1");
         assert_eq!(rig.manager.notes().folder("s1").unwrap(), folder);
-        assert_eq!(rig.manager.notes().read("s1").unwrap(), "typed early");
+        assert_eq!(std::fs::read_to_string(folder.join("untitled.md")).unwrap(), "typed early");
         assert!(!waiting.exists());
         // Its project's docs folder is made, for a doc saved to the project.
         assert!(rig.manager.home().project_docs("/work").is_dir());

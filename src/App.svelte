@@ -443,7 +443,9 @@
       //   @info          show chat info's page
       //   @agent <n>     show the nth subagent full size in chat info (from 0)
       //   @agents        wait (up to 5 min) until no subagent is running
-      //   @notes <text>  write the open chat's notes (the rest of the line, spaces and all)
+      //   @newdoc [<text>]  start a doc in the open chat, as its + does; with <text>, holding it (spaces and all)
+      //   @closedoc      close the docs tab on show, as its × does
+      //   @pin           pin the open chat's doc on show (or unpin it, if it is pinned)
       //   @docedit <text>  save <text> as the open chat's first document, as typing in its tab does
       //   @planedit <text>  add a line to the next plan before it is auto-approved
       //   @plancomment <quote>|<text>  comment <text> on <quote> in the next plan, before
@@ -456,11 +458,28 @@
       //                  locked, the page is frozen while nothing happens and this never
       //                  ends; wait for an event (like @exited) instead.
       const [, directive, value = ""] =
-        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments)(?:\s+(\S+))?$/) ??
-        message.match(/^@(notes|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait)\s+(.+)$/s) ??
+        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments|pin|newdoc|closedoc)(?:\s+(\S+))?$/) ??
+        message.match(/^@(newdoc|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait)\s+(.+)$/s) ??
         [];
       const current = app.current;
-      if (directive === "notes") await current.saveNotes(value);
+      if (directive === "newdoc") {
+        await current.newDoc();
+        const made = current.activeTab;
+        const doc = current.docs.find((d) => d.path === made);
+        if (doc && value) {
+          doc.text = value;
+          await current.saveDoc(made, value);
+          await current.nameDoc(made);
+        }
+      }
+      if (directive === "closedoc" && current.activeTab) {
+        current.closeTab(current.activeTab);
+        await pause(300);
+      }
+      if (directive === "pin" && current.activeTab) {
+        if (current.isPinned(current.activeTab)) await current.unpin(current.activeTab);
+        else await current.pin(current.activeTab);
+      }
       if (directive === "docedit" && current.docs[0]) await current.saveDoc(current.docs[0].path, value);
       if (directive === "planedit") current.autoPlanEdit = value;
       if (directive === "plancomment" || directive === "doccomment") {
@@ -654,7 +673,8 @@
             // What the page shows, as text.
             shown: document.querySelector<HTMLElement>(".panel")?.innerText.slice(0, 1500) ?? null,
           },
-          notes: current.notes,
+          docs: current.docs.map((d) => ({ path: d.path, closed: !!d.closed, label: current.docLabel(d.path) })),
+          pinned: current.pinned.map((d) => d.path),
           plans: current.items.filter((item) => item.type === "approval" && item.approval === "plan").map((item) => ({ ...item })),
           terminal: termReport,
           browser: {

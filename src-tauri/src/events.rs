@@ -403,7 +403,7 @@ pub enum AgentEvent {
         removed: u32,
     },
     /// The agent asked the side panel to show something: a markdown file as
-    /// a tab (`path`), or a view (`view`: notes, plan, browser, terminal or
+    /// a tab (`path`), or a view (`view`: plan, browser, terminal or
     /// info), as asked with `tilde_panel` or by opening a terminal tab with
     /// `tilde-tab`. One of `path` and `view` is set. Not saved: a reopened chat doesn't
     /// reopen it.

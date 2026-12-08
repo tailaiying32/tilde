@@ -3,13 +3,13 @@
   // needs no row of its own: docs' tabs, the side chat's name, the browser's
   // address, the terminal's tabs, or chat info's tabs. What it doesn't fill stays empty for
   // dragging the window.
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import BarIcon from "../BarIcon.svelte";
   import DocsMenu from "./DocsMenu.svelte";
   import { MARKS } from "./agentMarks";
   import { batchLabel } from "../state/chatInfo.svelte";
   import { shortBranch } from "../paths";
-  import { NOTES_TAB, PLAN_TAB, type Chat } from "../state/chat.svelte";
+  import { PLAN_TAB, type Chat } from "../state/chat.svelte";
   import { terminals } from "../state/terminals.svelte";
   import { baseName } from "../tools";
   import { TabDrag } from "./tabDrag.svelte";
@@ -204,12 +204,22 @@
     e.preventDefault();
   }
 
-  /** A file's name; with its folder when two tabs share a name. */
+  /**
+   * A doc's name: its first heading. One without a heading shows its file's
+   * name, with its folder when two tabs share that name.
+   */
   function label(path: string): string {
-    const name = baseName(path);
+    const name = chat.docLabel(path);
+    if (name !== baseName(path)) return name;
     if (chat.openDocs.filter((doc) => baseName(doc.path) === name).length < 2) return name;
     return path.split(/[\\/]/).slice(-2).join("/");
   }
+
+  // Pinned docs are read from disk, so their tabs carry their titles.
+  $effect(() => {
+    void chat.pinned;
+    untrack(() => chat.loadPinned());
+  });
 
   // ---- Browser (its address row is in BrowserView) ----
   const page = $derived(chat.browser);
@@ -480,14 +490,16 @@
   {:else}
     <DocsMenu {chat} />
     <!-- Many tabs scroll sideways. A doc dragged from the docs menu onto them opens. -->
-    <div class="tabs" data-doc-tabs>
-      <!-- The chat's notes: always first. Closed, the docs menu brings it back. -->
-      {#if chat.notesTab}
-        <span class="tab" class:on={active === NOTES_TAB}>
-          <button onclick={() => chat.openPanel(NOTES_TAB)}>notes</button>
-          <button class="shut" title="Close" onclick={() => chat.closeTab(NOTES_TAB)}>×</button>
+    <!-- Marked so the tab keys know the docs have the keys (see tabKeys.ts). -->
+    <div class="tabs" class:none={chat.tabCount === 0} data-doc-tabs data-tabs="docs">
+      <!-- The project's pinned docs: first, in every chat. The pin unpins;
+           then the tab closes like any other. -->
+      {#each chat.pinned as doc (doc.path)}
+        <span class="tab" class:on={active === doc.path}>
+          <button title={doc.path} onclick={() => chat.openPanel(doc.path)}>{label(doc.path)}</button>
+          <button class="pin" title="Unpin" onclick={() => chat.unpin(doc.path)}><BarIcon name="pin" /></button>
         </span>
-      {/if}
+      {/each}
       {#if chat.planTab}
         <span class="tab" class:on={active === PLAN_TAB}>
           <button onclick={() => chat.openPanel(PLAN_TAB)}>plan</button>
@@ -497,7 +509,7 @@
           {/if}
         </span>
       {/if}
-      <!-- Documents can be dragged along the row; notes and plan stay first. -->
+      <!-- Documents can be dragged along the row; pinned docs and the plan stay first. -->
       {#each drag.arrange(chat.openDocs, (d) => d.path) as doc (doc.path)}
         <span
           class="tab"
@@ -520,6 +532,7 @@
         </span>
       {/each}
     </div>
+    <button class="plus" title="New doc" data-tabs="docs" onclick={() => chat.newDoc()}>+</button>
     <span class="spacer" data-tauri-drag-region></span>
     {@render corner()}
   {/if}
@@ -551,6 +564,10 @@
     overflow-x: auto;
     scrollbar-width: none;
   }
+  /* No tabs: the row's + sits right after the docs button. */
+  .tabs.none {
+    display: none;
+  }
   .tab {
     flex-shrink: 0;
     display: flex;
@@ -578,8 +595,16 @@
   .tab:hover .shut {
     visibility: visible;
   }
-  .icon {
+  .icon,
+  .pin {
     display: flex;
+  }
+  .pin {
+    align-items: center;
+    color: var(--faint);
+  }
+  .pin:hover {
+    color: var(--bright);
   }
   /* Changes' scope menus sit side by side. */
   .info {
@@ -653,6 +678,13 @@
   }
   .mark.stopped {
     color: var(--faint);
+  }
+  /* A doc's title can be long too. */
+  [data-doc-tabs] .tab button:first-child {
+    max-width: 24ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
   /* A page's title can be long; its tab keeps to a few words. */
   .pages .tab button:first-child {

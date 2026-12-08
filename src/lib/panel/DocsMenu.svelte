@@ -1,15 +1,19 @@
 <script lang="ts">
   // The docs button at the end of the docs view's row, and its menu: this
-  // chat's notes, plan and docs, and the project's docs (shared by all its
-  // chats), read fresh each time it opens. A row opens its doc; the row under
-  // the pointer shows save (chat docs), rename and delete. A doc can be
+  // chat's plan and docs, and the project's docs (shared by all its chats),
+  // read fresh each time it opens. A row opens its doc, named by its first
+  // heading; the row under the pointer shows pin, rename
+  // and delete. Each group's + starts a doc there. A pinned doc has a tab in
+  // every chat of the project, and comes first. A doc can be
   // dragged to the other group (saved to the project, or moved back into the
   // chat), onto the tab row (opened), or into the message box (added like a
   // dropped file).
   import BarIcon from "../BarIcon.svelte";
   import RenameField from "../RenameField.svelte";
   import { dropFiles, type DocEntry } from "../ipc";
-  import { NOTES_TAB, PLAN_TAB, type Chat } from "../state/chat.svelte";
+  import { PLAN_TAB, type Chat } from "../state/chat.svelte";
+  import { isUntitled } from "../state/docTitle";
+  import { pins } from "../state/pins.svelte";
 
   let { chat }: { chat: Chat } = $props();
 
@@ -27,7 +31,25 @@
   let closeAfterRename = false;
 
   async function reload() {
-    lists = await chat.listDocs();
+    void pins.load(chat.projectPath.trim());
+    const { chat: own, project } = await chat.listDocs();
+    // Pinned docs first; the sort keeps the rest newest first.
+    lists = { chat: own, project: [...project].sort((a, b) => Number(b.pinned) - Number(a.pinned)) };
+  }
+
+  /** A doc's name: its first heading, else its file's name. */
+  const label = (doc: DocEntry) => doc.title ?? (isUntitled(doc.path) ? "untitled" : doc.name);
+
+  /** Starts a doc in a group; its tab opens with the cursor on its title. */
+  function start(group: Group) {
+    close();
+    void chat.newDoc(group);
+  }
+
+  async function pin(doc: DocEntry) {
+    if (doc.pinned) await chat.unpin(doc.path);
+    else await chat.pin(doc.path);
+    await reload();
   }
 
   function toggle() {
@@ -67,7 +89,7 @@
   function show(tab: string) {
     if (dragged) return;
     close();
-    if (tab === NOTES_TAB || tab === PLAN_TAB) chat.openPanel(tab);
+    if (tab === PLAN_TAB) chat.openPanel(tab);
     else void chat.openFile(tab);
   }
 
@@ -87,14 +109,7 @@
   }
 
   async function saveToProject(path: string) {
-    await chat.flushTyping?.();
     await chat.saveToProject(path);
-    await reload();
-  }
-
-  async function saveNotes() {
-    await chat.flushTyping?.();
-    await chat.saveNotesToProject();
     await reload();
   }
 
@@ -189,7 +204,7 @@
     </div>
   {:else if deleting === doc.path}
     <div class="row editing" role="alertdialog">
-      <span class="name question">delete {doc.name}?</span>
+      <span class="name question">delete {label(doc)}?</span>
       <span class="actions shown">
         <button class="danger" onclick={() => remove(doc.path)}>yes</button>
         <button onclick={() => (deleting = null)}>no</button>
@@ -202,12 +217,11 @@
         role="menuitem"
         title={doc.path}
         onclick={() => show(doc.path)}
-        onpointerdown={(e) => press(e, doc, from)}>{doc.name}</button
+        onpointerdown={(e) => press(e, doc, from)}
+        >{#if doc.pinned}<span class="pinned"><BarIcon name="pin" /></span>{/if}{label(doc)}</button
       >
       <span class="actions">
-        {#if from === "chat"}
-          <button disabled={chat.busy} onclick={() => saveToProject(doc.path)}>save</button>
-        {/if}
+        <button disabled={chat.busy && from === "chat"} onclick={() => pin(doc)}>{doc.pinned ? "unpin" : "pin"}</button>
         <button onclick={() => (renaming = doc.path)}>rename</button>
         <button class="danger" onclick={() => (deleting = doc.path)}>delete</button>
       </span>
@@ -222,14 +236,9 @@
   {#if open}
     <div class="menu" role="menu" class:dragging={drag}>
       <div class="group" class:target={drag?.over === "chat"} data-doc-group="chat">
-        <div class="heading">this chat</div>
-        <div class="row">
-          <button class="name" role="menuitem" onclick={() => show(NOTES_TAB)}>notes</button>
-          {#if chat.notes?.trim()}
-            <span class="actions">
-              <button disabled={chat.busy} onclick={saveNotes}>save</button>
-            </span>
-          {/if}
+        <div class="heading">
+          <span>this chat</span>
+          <button class="add" title="New doc in this chat" onclick={() => start("chat")}>+</button>
         </div>
         {#if chat.planTab}
           <div class="row">
@@ -240,14 +249,15 @@
           {@render row(doc, "chat")}
         {/each}
       </div>
-      {#if lists.project.length || drag?.from === "chat"}
-        <div class="group" class:target={drag?.over === "project"} data-doc-group="project">
-          <div class="heading">project</div>
-          {#each lists.project as doc (doc.path)}
-            {@render row(doc, "project")}
-          {/each}
+      <div class="group" class:target={drag?.over === "project"} data-doc-group="project">
+        <div class="heading">
+          <span>project</span>
+          <button class="add" title="New doc in the project" onclick={() => start("project")}>+</button>
         </div>
-      {/if}
+        {#each lists.project as doc (doc.path)}
+          {@render row(doc, "project")}
+        {/each}
+      </div>
     </div>
   {/if}
 </span>
@@ -255,7 +265,7 @@
 <!-- The doc being dragged, under the pointer, and what dropping it does. -->
 {#if drag}
   <div class="ghost" style:left="{drag.x + 12}px" style:top="{drag.y + 8}px">
-    {drag.doc.name}{#if drag.over}<span class="hint">· {hints[drag.over]}</span>{/if}
+    {label(drag.doc)}{#if drag.over}<span class="hint">· {hints[drag.over]}</span>{/if}
   </div>
 {/if}
 
@@ -298,7 +308,20 @@
     -webkit-user-select: none;
   }
   .heading {
+    display: flex;
+    justify-content: space-between;
+    gap: 2ch;
     padding: 0 2ch;
+    color: var(--faint);
+  }
+  .add:hover {
+    color: var(--bright);
+  }
+  /* A pinned doc's mark, before its name. */
+  .pinned {
+    display: inline-flex;
+    vertical-align: middle;
+    margin-right: 1ch;
     color: var(--faint);
   }
   /* The group a dragged doc would land in. */
@@ -334,7 +357,7 @@
   .question {
     color: var(--fg);
   }
-  /* Save, rename, delete: on the row under the pointer only. */
+  /* Pin, rename, delete: on the row under the pointer only. */
   .actions {
     flex-shrink: 0;
     display: flex;

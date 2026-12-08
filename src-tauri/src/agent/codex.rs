@@ -551,8 +551,8 @@ fn instructions(opts: &SpawnOptions) -> Option<String> {
             lines.push(TAB_INSTRUCTION.to_string());
         }
     }
-    if let Some(notes) = &opts.notes {
-        lines.push(super::notes_instruction(notes, opts.project_docs.as_deref(), !side));
+    if let Some(folder) = &opts.chat_folder {
+        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side));
     }
     // Codex's own memory isn't shared with the app's other agents, so it is
     // told about the project's.
@@ -571,7 +571,7 @@ fn instructions(opts: &SpawnOptions) -> Option<String> {
 fn writable_roots(opts: &SpawnOptions) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
     let folders = [
-        opts.notes.as_deref().and_then(Path::parent),
+        opts.chat_folder.as_deref(),
         opts.project_docs.as_deref(),
         opts.memory.as_deref(),
     ];
@@ -2949,7 +2949,7 @@ mod tests {
             effort: None,
             side,
             tools: servers.iter().map(|s| tools(s)).collect(),
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,

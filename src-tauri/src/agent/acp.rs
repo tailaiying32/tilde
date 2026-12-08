@@ -1109,8 +1109,8 @@ fn instructions(opts: &SpawnOptions, plan: &str) -> Option<String> {
         lines.push(plan.to_string());
     }
     lines.extend(opts.tools.iter().map(|t| t.instruction.to_string()));
-    if let Some(notes) = &opts.notes {
-        lines.push(super::notes_instruction(notes, opts.project_docs.as_deref(), !side));
+    if let Some(folder) = &opts.chat_folder {
+        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side));
     }
     // Cursor keeps no memory of its own, and Antigravity's own isn't shared
     // with the app's other agents, so each is told about the project's.
@@ -2071,14 +2071,14 @@ mod tests {
             effort: None,
             side: None,
             tools: Vec::new(),
-            notes: Some("/data/notes/chat-1/notes.md".into()),
+            chat_folder: Some("/data/notes/chat-1".into()),
             project_docs: Some("/home/projects/-work/docs".into()),
             memory: None,
             preferences: None,
             env: Vec::new(),
         };
         let told = instructions(&opts, "").unwrap();
-        assert!(told.contains("That folder, /data/notes/chat-1, is this chat's own"));
+        assert!(told.contains("The folder /data/notes/chat-1 is this chat's own"));
         assert!(told.contains("\"put it in the docs\" means write it here"));
         assert!(told.contains("write it into the project's docs folder, /home/projects/-work/docs,"));
         assert!(!told.contains("Claude Docs"), "only Claude has that connector");
@@ -2099,7 +2099,7 @@ mod tests {
             effort: None,
             side: None,
             tools: Vec::new(),
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory,
             preferences: None,
@@ -2699,7 +2699,7 @@ mod tests {
             effort: None,
             side: Some(crate::agent::SideOptions { fork_from: None, first: true }),
             tools: Vec::new(),
-            notes: Some(dir.join("notes.md")),
+            chat_folder: Some(dir.clone()),
             project_docs: None,
             memory: Some(dir.join("memory")),
             preferences: None,
@@ -2707,8 +2707,8 @@ mod tests {
         };
         let told = instructions(&opts, "").unwrap();
         assert!(told.contains(crate::agent::SIDE_INSTRUCTION));
-        assert_eq!(told, told.replace(&crate::agent::notes_instruction(&dir.join("notes.md"), None, true), ""));
-        assert!(told.contains(&crate::agent::notes_instruction(&dir.join("notes.md"), None, false)));
+        assert_eq!(told, told.replace(&crate::agent::docs_instruction(&dir, None, true), ""));
+        assert!(told.contains(&crate::agent::docs_instruction(&dir, None, false)));
         assert!(!told.contains(&crate::agent::memory_instruction(&dir.join("memory"))));
     }
 }

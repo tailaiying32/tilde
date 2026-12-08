@@ -6,7 +6,7 @@
 // a picture until the cursor is on its line. The text itself is never
 // rewritten, so the file holds exactly what was typed. Loaded on demand (see
 // LiveMarkdown.svelte): CodeMirror is the biggest library in the window, and
-// only notes and plans use it.
+// only docs and plans use it.
 
 import { defaultKeymap, history, historyKeymap, insertNewline, redo, undo } from "@codemirror/commands";
 import { defineLanguageFacet, forceParsing, Language, LanguageSupport, syntaxTree } from "@codemirror/language";
@@ -37,7 +37,9 @@ export type LiveOptions = {
   placeholder?: string;
   onchange: (text: string) => void;
   onblur?: () => void;
-  /** Comments on the text, for a doc or a waiting plan (see commentMarks.ts); none for the notes. */
+  /** The cursor moved off the first line with text (a doc's title) to another line. */
+  onfirstlineleft?: () => void;
+  /** Comments on the text, for a doc or a waiting plan (see commentMarks.ts). */
   comments?: DocComment[];
   oncomments?: (list: DocComment[]) => void;
   /** The folder relative image paths start from (the doc's); leave out to draw none of them. */
@@ -50,6 +52,12 @@ export type LiveOptions = {
 const markdownSupport = new LanguageSupport(
   new Language(defineLanguageFacet(), markdownParser.configure([GFM]), [], "markdown"),
 );
+
+/** The number of the first line with text, where a doc's title is; 1 in an empty doc. */
+function titleLine(state: EditorState): number {
+  for (let n = 1; n <= Math.min(state.doc.lines, 50); n++) if (state.doc.line(n).text.trim()) return n;
+  return 1;
+}
 
 const hide = Decoration.replace({});
 const mark = (cls: string) => Decoration.mark({ class: cls });
@@ -842,6 +850,11 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
         EditorView.updateListener.of((u) => {
           if (u.docChanged) options.onchange(u.state.doc.toString());
           if (u.focusChanged && !u.view.hasFocus) options.onblur?.();
+          if (options.onfirstlineleft && (u.selectionSet || u.docChanged)) {
+            const was = titleLine(u.startState);
+            const lineOf = (state: EditorState) => state.doc.lineAt(state.selection.main.head).number;
+            if (lineOf(u.startState) === was && lineOf(u.state) !== titleLine(u.state)) options.onfirstlineleft();
+          }
         }),
       ],
     }),

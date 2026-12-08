@@ -5,7 +5,7 @@
   // the project's shells (see TerminalView). Browser: a web
   // page the agent can drive too (see BrowserView). Docs: one tab for the plan and one for each markdown file
   // the chat wrote or a link opened, edited in place and saved as the user
-  // types, like the notes; the plan's answer buttons live at the foot
+  // types; the plan's answer buttons live at the foot
   // of its tab while Claude waits (mouse only, like every approval: no key
   // approves a plan). Side chat: one tab for the side conversation, its own
   // message box at the foot. Chat info: the chat's context, tasks and
@@ -22,7 +22,7 @@
   import Markdown from "../chat/Markdown.svelte";
   import { focusEnd } from "../chat/editing";
   import { onDestroy, tick, untrack } from "svelte";
-  import { NOTES_TAB, PLAN_TAB, planOutcome, type Chat } from "../state/chat.svelte";
+  import { PLAN_TAB, planOutcome, type Chat, type DocTab } from "../state/chat.svelte";
   import { folderOf } from "../paths";
   import { applyPanelWidth, DEFAULT_PANEL_WIDTH, loadPrefs, savePrefs } from "../themes";
   import { planOf } from "../tools";
@@ -37,8 +37,8 @@
 
   // A relative link in a document starts from that document's folder, as in
   // any markdown viewer; in the plan, from the folder Claude works in.
-  /** Where the tab's relative links and image paths start: the doc's folder, or the agent's for the plan and notes. */
-  const linkBase = () => (!chat.activeTab || chat.activeTab === PLAN_TAB || chat.activeTab === NOTES_TAB ? chat.root : folderOf(chat.activeTab));
+  /** Where the tab's relative links and image paths start: the doc's folder, or the agent's for the plan. */
+  const linkBase = () => (!chat.activeTab || chat.activeTab === PLAN_TAB ? chat.root : folderOf(chat.activeTab));
   const onClick = contentClick({
     base: linkBase,
     openDoc: (path) => void chat.openFile(path),
@@ -46,37 +46,37 @@
     showError: (text) => chat.showError(text),
   });
 
+  /** A click on the empty space under a doc's text puts the cursor at its end. */
+  function bodyClick(e: MouseEvent) {
+    if (e.target === docBody && isDoc) editor?.focusEnd();
+    else onClick(e);
+  }
+
   const active = $derived(chat.activeTab);
+  const activeDoc = $derived(chat.docs.find((d) => d.path === active));
+  /** The doc on show was just started: its editor takes the keys, once. */
+  const started = $derived(!!active && chat.focusDoc === active);
+
   const plan = $derived(chat.planTab ? chat.plan : null);
 
-  // ---- Notes and documents: saved a moment after typing stops, when
+  // ---- Documents: saved a moment after typing stops, when
   // editing ends, and before typing starts in another tab ----
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  let unsaved: { tab: string; text: string } | null = null;
+  let unsaved: { doc: DocTab; text: string } | null = null;
 
   // A tab on show is read from disk, so it is the file as it is now before
   // the user edits it.
   $effect(() => {
-    const tab = active;
+    const doc = activeDoc;
     untrack(() => {
-      if (tab === NOTES_TAB) void chat.loadNotes();
-      else if (tab && tab !== PLAN_TAB) void chat.refreshDoc(tab);
+      if (doc) void chat.refreshDoc(doc.path);
     });
   });
 
-  /** What a tab shows now; null if it is gone. */
-  function shownText(tab: string): string | null {
-    return tab === NOTES_TAB ? chat.notes : (chat.docs.find((doc) => doc.path === tab)?.text ?? null);
-  }
-
-  function typeIn(tab: string, text: string) {
-    if (unsaved && unsaved.tab !== tab) flush();
-    if (tab === NOTES_TAB) chat.notes = text;
-    else {
-      const doc = chat.docs.find((d) => d.path === tab);
-      if (doc) doc.text = text;
-    }
-    unsaved = { tab, text };
+  function typeIn(doc: DocTab, text: string) {
+    if (unsaved && unsaved.doc !== doc) void flush();
+    doc.text = text;
+    unsaved = { doc, text };
     clearTimeout(saveTimer);
     saveTimer = setTimeout(flush, 400);
   }
@@ -87,11 +87,31 @@
     unsaved = null;
     // Claude wrote the file since this was typed: its text is on disk and in
     // the editor now, so saving this would quietly undo it.
-    if (!edit || edit.text !== shownText(edit.tab)) return;
-    return edit.tab === NOTES_TAB ? chat.saveNotes(edit.text) : chat.saveDoc(edit.tab, edit.text);
+    if (!edit || edit.text !== edit.doc.text || !chat.docs.includes(edit.doc)) return;
+    return chat.saveDoc(edit.doc.path, edit.text);
   }
 
-  onDestroy(() => void flush());
+  /** Editing ended in a doc: saved, and an untitled one takes its title as its name. */
+  function done(doc: DocTab) {
+    void flush();
+    if (chat.docs.includes(doc)) void chat.nameDoc(doc.path);
+  }
+
+  // A doc that is left (another tab, another view, the panel hidden) is
+  // named too, if it is still untitled. Not in the effect's teardown: there,
+  // state reads as it was before the change, so a doc that was just named
+  // would look untitled still and be named twice.
+  let shown: DocTab | undefined;
+  $effect(() => {
+    const left = shown;
+    shown = activeDoc;
+    if (left && left !== shown) untrack(() => done(left));
+  });
+
+  onDestroy(() => {
+    if (shown) done(shown);
+    else void flush();
+  });
 
   // The docs menu saves typing first, so a doc is renamed or moved as it stands.
   $effect(() => {
@@ -102,12 +122,9 @@
     };
   });
 
-  /** Typing is saved first, so the doc (or the notes) moves as it stands. */
+  /** Typing is saved first, so the doc moves as it stands. */
   async function saveToProject() {
-    const tab = active;
-    await flush();
-    if (tab === NOTES_TAB) await chat.saveNotesToProject();
-    else await chat.saveToProject(tab);
+    await chat.saveToProject(active);
   }
 
   /** The waiting plan as it stands: the user's edit, or Claude's text. */
@@ -119,10 +136,10 @@
   let editor = $state<LiveMarkdown>();
   /** The tab's text, for finding in a plan that is only shown. */
   let docBody = $state<HTMLElement>();
-  /** The tab's comments not sent yet; the notes take none. */
-  const pending = $derived(active === NOTES_TAB ? [] : chat.pendingComments(active));
-  /** A doc (not the plan or the notes): it takes comments and a note under it. */
-  const isDoc = $derived(!!active && active !== PLAN_TAB && active !== NOTES_TAB);
+  /** The tab's comments not sent yet. */
+  const pending = $derived(chat.pendingComments(active));
+  /** A doc (not the plan): it takes comments and a note under it. */
+  const isDoc = $derived(!!active && active !== PLAN_TAB);
   /** The doc has comments or a typed note waiting to go. */
   const docReady = $derived(isDoc && chat.hasDocFeedback(active));
 
@@ -341,18 +358,18 @@
     {/key}
   {:else}
 
-  <!-- Each tab starts at its top. -->
-  {#key active}
+  <!-- Each tab starts at its top. (Keyed by the tab, not its path, so a doc
+       that is renamed while it is typed in keeps its editor and cursor.)
+       Marked so the tab keys know the docs have the keys (see tabKeys.ts);
+       it takes them on a click even when it is empty. -->
+  <div class="docs" data-tabs="docs">
+  {#key activeDoc ?? active}
     <!-- Find (Cmd+F) in the tab; a new tab starts with it closed. -->
     <FindBar root={panel} searcher={() => (editor ? editor.searcher() : docBody ? domSearcher(docBody) : null)} />
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="body" bind:this={docBody} onclick={onClick}>
+    <div class="body" bind:this={docBody} onclick={bodyClick} tabindex="-1">
       {#if !active}
         <!-- Every tab closed: nothing here; the docs menu opens one. -->
-      {:else if active === NOTES_TAB}
-        {#if chat.notes !== null}
-          <LiveMarkdown bind:this={editor} text={chat.notes} onchange={(t) => typeIn(NOTES_TAB, t)} ondone={flush} placeholder="notes" autofocus={chat.notes === ""} base={linkBase} />
-        {/if}
       {:else if active === PLAN_TAB && plan && chat.planPending}
         <!-- A waiting plan can be edited; Approve sends the edit. -->
         <LiveMarkdown
@@ -365,16 +382,19 @@
         />
       {:else if active === PLAN_TAB}
         <Markdown {text} />
-      {:else}
+      {:else if activeDoc}
         <!-- A document: the file itself, saved as the user types. -->
-        {@const tab = active}
+        {@const doc = activeDoc}
         <LiveMarkdown
           bind:this={editor}
           {text}
-          onchange={(t) => typeIn(tab, t)}
-          ondone={flush}
-          comments={chat.commentsFor(tab)}
-          oncomments={(list) => chat.setComments(tab, list)}
+          onchange={(t) => typeIn(doc, t)}
+          ondone={() => done(doc)}
+          onfirstlineleft={() => void chat.nameDoc(doc.path)}
+          autofocus={started}
+          onautofocused={() => (chat.focusDoc = "")}
+          comments={chat.commentsFor(doc.path)}
+          oncomments={(list) => chat.setComments(doc.path, list)}
           base={linkBase}
         />
       {/if}
@@ -404,13 +424,6 @@
         {/if}
       </div>
     </div>
-  {:else if active === NOTES_TAB && chat.notes?.trim()}
-    <!-- A doc in the chat's folder, and the notes, go with the chat unless saved to the project. -->
-    <div class="foot">
-      <div class="actions">
-        <button class="primary" disabled={chat.busy} onclick={saveToProject}>Save to project</button>
-      </div>
-    </div>
   {/if}
   {#if active === PLAN_TAB && plan}
     <div class="foot">
@@ -438,6 +451,7 @@
       {/if}
     </div>
   {/if}
+  </div>
   {/if}
 </aside>
 
@@ -490,7 +504,8 @@
   }
   /* The side chat: the same view as the main chat, in the panel's space. */
   /* Lays out as if it weren't there. */
-  .tabbed {
+  .tabbed,
+  .docs {
     display: contents;
   }
   .side {
@@ -504,6 +519,7 @@
     min-height: 0;
     overflow-y: auto;
     padding: var(--pad-y) var(--pad-x);
+    outline: none;
   }
   .foot {
     margin: 0 var(--pad-x) var(--foot-y);
