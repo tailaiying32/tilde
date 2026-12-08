@@ -750,7 +750,7 @@ impl SessionManager {
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("tilde: sweep skipped a chat: {e}");
+                    crate::log_warn!("worktree", "sweep skipped a chat: {e}");
                     continue;
                 }
                 Ok(Merged::No) => {}
@@ -772,7 +772,7 @@ impl SessionManager {
                         let _ = self.0.store.set_worktree(&id, &wt, "put_away");
                         changed("put_away");
                     }
-                    Err(e) => eprintln!("tilde: couldn't put a worktree away: {e}"),
+                    Err(e) => crate::log_warn!("worktree", "couldn't put a worktree away: {e}"),
                 }
             } else if status == "put_away" && row.put_away_at.is_some_and(|at| now - at > keep) {
                 let _ = blocking(drop_all).await;
@@ -813,11 +813,11 @@ impl SessionManager {
             match blocking(move || worktree::put_away(&away, &chat)).await {
                 Ok(()) => {
                     if let Err(e) = store.set_worktree(session_id, &wt, "put_away") {
-                        eprintln!("tilde: couldn't save a put-away worktree: {e}");
+                        crate::log_warn!("worktree", "couldn't save a put-away worktree: {e}");
                     }
                     self.terminal_gone(&wt.path, "chat deleted");
                 }
-                Err(e) => eprintln!("tilde: couldn't put a worktree away: {e}"),
+                Err(e) => crate::log_warn!("worktree", "couldn't put a worktree away: {e}"),
             }
         }
         self.terminal_chat_gone(session_id);
@@ -865,7 +865,7 @@ impl SessionManager {
             .await;
         }
         if let Err(e) = self.0.store.delete_session(&row.id) {
-            eprintln!("tilde: couldn't delete a chat: {e}");
+            crate::log_warn!("worktree", "couldn't delete a chat: {e}");
         }
         self.0.images.delete_session(&row.id);
         self.0.notes.delete_session(&row.id, &row.project_path);

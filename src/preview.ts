@@ -1158,6 +1158,12 @@ const commands: Record<string, (args: Args) => unknown> = {
   file_kind: (args: Args) => (String(args.path).endsWith("/") ? "folder" : "file"),
   open_file: () => undefined,
   clipboard_files: () => [],
+  log_ui: () => undefined,
+  bug_report: () =>
+    "Tilde 0.6.0 · macos aarch64 · 2026-12-08 14:03:30 -05:00\n\n## Log (last 2 lines)\n" +
+    "2026-12-08 14:03:22.123 INFO  app: started Tilde 0.6.0 · macos aarch64\n" +
+    "2026-12-08 14:03:25.901 INFO  chat planning: → Working\n",
+  show_logs: () => undefined,
   read_image_file: () => {
     throw "The preview can't read files.";
   },

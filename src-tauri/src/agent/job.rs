@@ -111,7 +111,7 @@ mod platform {
             }
         });
         if let Err(e) = &job {
-            eprintln!("tilde: a process got no job, so what it starts won't end with it: {e}");
+            crate::log_warn!("process", "a process got no job, so what it starts won't end with it: {e}");
         }
         if !resume(pid) {
             return Err(io::Error::other("it stayed suspended"));
