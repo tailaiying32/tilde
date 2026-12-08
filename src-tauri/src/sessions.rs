@@ -363,7 +363,7 @@ impl SessionManager {
                 to.display()
             );
             if let Err(e) = self.0.store.add_pending_note(&chat, &note) {
-                eprintln!("tilde: couldn't note a chat's moved folder: {e}");
+                crate::log_warn!("chat", "couldn't note a chat's moved folder: {e}");
             }
         }
     }
@@ -393,7 +393,7 @@ impl SessionManager {
         );
         let noted = self.0.store.add_pending_note_to_all(&note).and_then(|()| self.0.store.set_setting(DONE, "1"));
         if let Err(e) = noted {
-            eprintln!("tilde: couldn't note the app's new name: {e}");
+            crate::log_warn!("chat", "couldn't note the app's new name: {e}");
         }
     }
 
@@ -409,7 +409,7 @@ impl SessionManager {
                 self.0.images.sweep(&ids);
                 self.0.notes.sweep(&ids);
             }
-            Err(e) => eprintln!("tilde: couldn't list chats to tidy images and notes: {e}"),
+            Err(e) => crate::log_warn!("chat", "couldn't list chats to tidy images and notes: {e}"),
         }
     }
 
@@ -425,9 +425,12 @@ impl SessionManager {
 
     /// Saves an event (if it is the lasting kind) and passes it to the window.
     fn record(&self, session_id: &str, event: AgentEvent) {
+        if let Some((level, line)) = crate::log::trail(&event) {
+            crate::log::write(level, &crate::log::chat_area(session_id), &line);
+        }
         if event.is_saved() {
             if let Err(e) = self.0.store.append_event(session_id, &event) {
-                eprintln!("tilde: could not save an event: {e}");
+                crate::log_warn!("chat", "could not save an event: {e}");
             }
         }
         (self.0.out)(Envelope {
@@ -555,7 +558,7 @@ impl SessionManager {
             if let Some(from) = self.find_moved(&project_path).await {
                 match self.relocate_project(&from, &project).await {
                     Ok(_) => moved_from = Some(from),
-                    Err(e) => eprintln!("tilde: couldn't bring {from} along to {project}: {e}"),
+                    Err(e) => crate::log_warn!("chat", "couldn't bring {from} along to {project}: {e}"),
                 }
             }
         }
@@ -647,6 +650,7 @@ impl SessionManager {
             let env = tab.iter().map(|t| ("TILDE_TAB_URL".to_string(), t.url.clone())).collect();
             // Not under the sessions lock: starting reports "starting" through
             // the sink, which takes that lock.
+            crate::log_info!(&crate::log::chat_area(session_id), "starting {agent_id} in {}", folder.display());
             let agent = adapter.spawn(
                 SpawnOptions {
                     binary,
@@ -679,6 +683,7 @@ impl SessionManager {
             let agent = match agent {
                 Ok(agent) => agent,
                 Err(e) => {
+                    crate::log_error!(&crate::log::chat_area(session_id), "its agent couldn't start: {e}");
                     if let Some(session) = inner.sessions.lock().unwrap().get_mut(session_id) {
                         session.busy = false;
                     }
@@ -785,7 +790,7 @@ impl SessionManager {
         // The chats' worktrees point at the repo where it was.
         if let Some((root, _)) = repo {
             if let Err(e) = blocking(move || worktree::repair(&root)).await {
-                eprintln!("tilde: couldn't link the moved repo's worktrees again: {e}");
+                crate::log_warn!("chat", "couldn't link the moved repo's worktrees again: {e}");
             }
         }
         crate::github::forget_under(Path::new(from));
@@ -1174,7 +1179,7 @@ impl SessionManager {
             *part = match kept {
                 Ok(image) => serde_json::json!({ "type": "image_ref", "n": image.n, "media_type": image.media_type }),
                 Err(e) => {
-                    eprintln!("tilde: couldn't keep an image from a tool: {e}");
+                    crate::log_warn!("chat", "couldn't keep an image from a tool: {e}");
                     serde_json::json!({ "type": "text", "text": "[image could not be saved]" })
                 }
             };

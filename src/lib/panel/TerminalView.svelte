@@ -136,6 +136,9 @@
     min-height: 0;
     padding: calc(var(--gap) * 0.6) calc(var(--pad-x) * 0.6);
     background: var(--bg);
+    /* The xterm's screen is as tall as its rows: until it is fitted again it
+       can be taller than the panel, and must not stick out below it. */
+    overflow: clip;
   }
   .slot :global(.terminal-host) {
     width: 100%;

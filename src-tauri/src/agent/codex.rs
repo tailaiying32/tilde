@@ -284,7 +284,7 @@ impl AgentAdapter for CodexAdapter {
                 rpc.call("thread/delete", json!({ "threadId": id }), deadline)
             });
             if let Err(e) = deleted {
-                eprintln!("tilde: couldn't delete Codex thread {id}: {e}");
+                crate::log_warn!("codex", "couldn't delete Codex thread {id}: {e}");
             }
         });
     }
@@ -635,7 +635,7 @@ fn spawn(opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, S
         match mcp_http::open(opts.tools.clone()) {
             Ok(endpoint) => Some(endpoint),
             Err(e) => {
-                eprintln!("tilde: the app's tools aren't available to Codex: {e}");
+                crate::log_warn!("codex", "the app's tools aren't available to Codex: {e}");
                 None
             }
         }

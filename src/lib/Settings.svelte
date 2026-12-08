@@ -20,12 +20,14 @@
     addBrowserSite,
     agentLabel,
     browserSites,
+    bugReport,
     importSkill,
     listSkills,
     pickFile,
     pickFolder,
     removeBrowserSite,
     removeSkill,
+    showLogs,
     signIn,
     type AgentId,
     type ModelInfo,
@@ -355,6 +357,30 @@
     } catch (e) {
       skillProblem = String(e);
     }
+  }
+
+  // The app's log: a bug report for the clipboard, and the folder of log files.
+  // "copied" stays until the user leaves this tab (or settings).
+  let reportCopied = $state(false);
+  $effect(() => {
+    void tab;
+    reportCopied = false;
+  });
+  let logProblem = $state("");
+
+  async function copyBugReport() {
+    logProblem = "";
+    try {
+      await navigator.clipboard.writeText(await bugReport(app.current.sessionId || null));
+      reportCopied = true;
+    } catch (e) {
+      logProblem = String(e);
+    }
+  }
+
+  function openLogs() {
+    logProblem = "";
+    showLogs().catch((e) => (logProblem = String(e)));
   }
 
   // The sites the browser lets the agent use in the shown chat's project,
@@ -767,6 +793,17 @@
                     </button>
                   {/each}
                 </div>
+              </section>
+
+              <section>
+                <div class="label">Logs</div>
+                <div class="choices">
+                  <button onclick={copyBugReport}>{reportCopied ? "copied" : "copy bug report"}</button>
+                  <button onclick={openLogs}>show logs</button>
+                </div>
+                {#if logProblem}
+                  <div class="sub">{logProblem}</div>
+                {/if}
               </section>
             {:else if tab === "trash"}
               <section>

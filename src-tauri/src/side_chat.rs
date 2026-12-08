@@ -339,7 +339,7 @@ impl SideChats {
                     }
                 }
                 Err(e) => {
-                    eprintln!("tilde: couldn't copy chat {chat_id} for a side chat: {e}");
+                    crate::log_warn!("side-chat", "couldn't copy chat {chat_id} for a side chat: {e}");
                     Ok(Start::Fresh { read: true })
                 }
             },
