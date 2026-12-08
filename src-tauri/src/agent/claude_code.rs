@@ -59,7 +59,7 @@ fn usage_events(reply: &Value) -> Vec<AgentEvent> {
             .as_str()
             .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
             .and_then(|t| u64::try_from(t.timestamp()).ok());
-        Some(AgentEvent::UsageUpdate { window: Some(window), utilization, resets_at })
+        Some(AgentEvent::UsageUpdate { agent: None, window: Some(window), utilization, resets_at })
     };
     if reply["rate_limits_available"] != true {
         return Vec::new();
@@ -1671,6 +1671,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                     for (window, reading) in windows {
                         if let Some(utilization) = reading["utilization"].as_f64() {
                             out.events.push(AgentEvent::UsageUpdate {
+                                agent: None,
                                 window: Some(window.clone()),
                                 utilization,
                                 resets_at: reading["resetsAt"].as_u64(),
@@ -1681,6 +1682,7 @@ fn translate(v: &Value, pending: &Pending) -> Translated {
                 None => {
                     if let Some(utilization) = info["utilization"].as_f64() {
                         out.events.push(AgentEvent::UsageUpdate {
+                            agent: None,
                             window: info["rateLimitType"].as_str().map(str::to_owned),
                             utilization,
                             resets_at: info["resetsAt"].as_u64(),
@@ -2592,8 +2594,9 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
         assert_eq!(
             got,
             vec![
-                AgentEvent::UsageUpdate { window: Some("seven_day".into()), utilization: 0.63, resets_at: Some(1794866400) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("seven_day".into()), utilization: 0.63, resets_at: Some(1794866400) },
                 AgentEvent::UsageUpdate {
+                    agent: None,
                     window: Some("seven_day_overage_included".into()),
                     utilization: 0.94,
                     resets_at: Some(1794866401),
@@ -2605,7 +2608,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
             r#"{"type":"rate_limit_event","rate_limit_info":{"rateLimitType":"five_hour","utilization":0.1}}"#,
             &Pending::default(),
         );
-        assert_eq!(got, vec![AgentEvent::UsageUpdate { window: Some("five_hour".into()), utilization: 0.1, resets_at: None }]);
+        assert_eq!(got, vec![AgentEvent::UsageUpdate { agent: None, window: Some("five_hour".into()), utilization: 0.1, resets_at: None }]);
     }
 
     #[test]
@@ -2616,8 +2619,9 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
         assert_eq!(
             got,
             vec![
-                AgentEvent::UsageUpdate { window: Some("seven_day".into()), utilization: 0.37, resets_at: Some(1795471199) },
+                AgentEvent::UsageUpdate { agent: None, window: Some("seven_day".into()), utilization: 0.37, resets_at: Some(1795471199) },
                 AgentEvent::UsageUpdate {
+                    agent: None,
                     window: Some("seven_day_overage_included".into()),
                     utilization: 0.3,
                     resets_at: Some(1795471199),

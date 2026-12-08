@@ -1,7 +1,7 @@
 // Typed wrappers over the core's commands and its one event channel.
 // These types mirror src-tauri/src/events.rs.
 
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke as rawInvoke, type InvokeArgs } from "@tauri-apps/api/core";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import type { AgentId } from "./agents";
@@ -64,7 +64,7 @@ export type AgentEvent =
   /** A message taken back to edit; `ok` is false when the agent had read it already. */
   | { kind: "message_withdrawn"; id: string; ok: boolean }
   | { kind: "turn_ended"; ok: boolean; duration_ms: number | null }
-  | { kind: "usage_update"; window: string | null; utilization: number; resets_at: number | null }
+  | { kind: "usage_update"; agent?: AgentId | null; window: string | null; utilization: number; resets_at: number | null }
   | { kind: "background_work"; running: number; agents: number; tasks?: BackgroundTask[] }
   | {
       kind: "task_started";
@@ -169,6 +169,24 @@ export type SetupInfo = {
   agents: AgentId[];
   problem: string | null;
 };
+
+/** The most of one message the window writes to the log, in characters. */
+const LOG_CHARS = 2000;
+
+/** Writes a line to the app's log file (see src-tauri/src/log.rs). Never fails. */
+export function logUi(level: "info" | "warn" | "error", message: string): void {
+  rawInvoke("log_ui", { level, message: message.slice(0, LOG_CHARS) }).catch(() => {});
+}
+
+/** Calls a command in the core. One that fails is noted in the log before the caller hears of it. */
+async function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  try {
+    return await rawInvoke<T>(cmd, args);
+  } catch (e) {
+    logUi("error", `${cmd} failed: ${String(e)}`);
+    throw e;
+  }
+}
 
 export async function subscribe(onEvent: (e: Envelope) => void): Promise<void> {
   const channel = new Channel<Envelope>();
@@ -508,6 +526,10 @@ export const readShownImage = (path: string) => invoke<ArrayBuffer>("read_shown_
 export const fileKind = (path: string) => invoke<"file" | "folder">("file_kind", { path });
 /** Opens a dropped file in its own app. Folders, apps and runnable files are shown in their folder instead. */
 export const openFile = (path: string) => invoke<void>("open_file", { path });
+/** A bug report as text: the app's details, the end of the log, and the end of the given chat. */
+export const bugReport = (sessionId: string | null) => invoke<string>("bug_report", { sessionId });
+/** Opens the folder the app's log files are in. */
+export const showLogs = () => invoke<void>("show_logs");
 /** Paths of the files on the system clipboard (copied in Finder or Explorer); none when it holds something else. */
 export const clipboardFiles = () => invoke<string[]>("clipboard_files");
 

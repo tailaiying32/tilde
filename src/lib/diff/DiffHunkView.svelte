@@ -264,6 +264,30 @@
     if (c) return markCommentInHtml(entry.html, entry.text, c, entry.newLine);
     return entry.html || "&nbsp;";
   }
+
+  /**
+   * WebKit has a layout bug where `overflow-x: auto` adds a custom scrollbar
+   * to a hunk without expanding its parent `.hunk`, letting the scrollbar
+   * paint over the next gap row or card border. Measuring overflow and
+   * switching to `overflow-x: scroll` keeps the scrollbar inside the hunk
+   * without adding an empty 10px strip to hunks that don't overflow.
+   */
+  function fitScrollX(el: HTMLElement, _key: unknown) {
+    const sync = () => {
+      el.classList.toggle("scroll-x", el.scrollWidth > el.clientWidth + 1);
+    };
+    const ro = new ResizeObserver(sync);
+    ro.observe(el);
+    sync();
+    return {
+      update(_next: unknown) {
+        sync();
+      },
+      destroy() {
+        ro.disconnect();
+      },
+    };
+  }
 </script>
 
 <div class="hunk">
@@ -276,7 +300,7 @@
 
   {#if layout === "split"}
     <div class="split">
-      <div class="split-left" data-diff-side="old">
+      <div class="split-left" use:fitScrollX={prepared} data-diff-side="old">
         {#each prepared.splitOldRows as row, idx (idx)}
           {#if row.kind === "pad"}
             <div
@@ -299,7 +323,7 @@
           {/if}
         {/each}
       </div>
-      <div class="split-right" data-diff-side="new" data-start-line={hunk.new_start || 1}>
+      <div class="split-right" use:fitScrollX={prepared} data-diff-side="new" data-start-line={hunk.new_start || 1}>
         {#if prepared.hasNewLines}
           {#each prepared.splitNewRows as row, idx (idx)}
             {#if row.kind === "pad"}
@@ -340,7 +364,7 @@
     </div>
   {:else if !prepared.hasNewLines}
     <!-- Pure deletion hunk: render all removed lines directly. -->
-    <div class="diff-del-block pure" data-diff-side="old">
+    <div class="diff-del-block pure" use:fitScrollX={prepared} data-diff-side="old">
       {#each prepared.unified as seg, segIdx (segIdx)}
         {#if seg.kind === "del"}
           {#each seg.entries as entry, idx (idx)}
@@ -360,7 +384,7 @@
       {/each}
     </div>
   {:else}
-    <div class="unified" data-diff-side="new" data-start-line={hunk.new_start || 1}>
+    <div class="unified" use:fitScrollX={prepared} data-diff-side="new" data-start-line={hunk.new_start || 1}>
       {#each prepared.unified as seg, segIdx (segIdx)}
         {#if seg.kind === "del"}
           <div class="diff-del-block" data-diff-side="old">
@@ -442,7 +466,14 @@
   .unified {
     width: 100%;
     min-width: 0;
-    overflow-x: auto;
+    overflow-x: hidden;
+    overflow-y: hidden;
+  }
+  .unified:global(.scroll-x),
+  :global(.diff-del-block.pure.scroll-x),
+  .split-left:global(.scroll-x),
+  .split-right:global(.scroll-x) {
+    overflow-x: scroll;
   }
   .diff-row {
     display: flex;
@@ -500,7 +531,8 @@
   }
   :global(.diff-del-block.pure) {
     width: 100%;
-    overflow-x: auto;
+    overflow-x: hidden;
+    overflow-y: hidden;
   }
   :global(.diff-del-row) {
     display: flex;
@@ -524,12 +556,14 @@
   }
   .split-left {
     min-width: 0;
-    overflow-x: auto;
+    overflow-x: hidden;
+    overflow-y: hidden;
     border-right: 1px solid var(--line);
   }
   .split-right {
     min-width: 0;
-    overflow-x: auto;
+    overflow-x: hidden;
+    overflow-y: hidden;
   }
   .split-old-row {
     display: flex;

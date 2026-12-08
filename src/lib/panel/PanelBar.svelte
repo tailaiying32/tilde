@@ -191,9 +191,18 @@
   // A tab opened or picked while the row overflows is scrolled into sight,
   // in every view. "nearest" leaves a tab that is already in sight alone.
   $effect(() => {
-    void [chat.panelView, chat.panelOpen, active, chat.side?.sessionId, page?.id, termShown?.id];
+    void [chat.panelView, chat.panelOpen, active, chat.side?.sessionId, page?.id, termShown?.id, chat.info.shown];
     void tick().then(() => row?.querySelector(".tabs .tab.on")?.scrollIntoView({ block: "nearest", inline: "nearest" }));
   });
+
+  /** A mouse wheel over an overflowing tab row scrolls it sideways (a trackpad already can). */
+  function wheelTabs(e: WheelEvent) {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    const tabs = (e.target as HTMLElement).closest<HTMLElement>(".tabs");
+    if (!tabs || tabs.scrollWidth <= tabs.clientWidth) return;
+    tabs.scrollLeft += e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY;
+    e.preventDefault();
+  }
 
   /** A file's name; with its folder when two tabs share a name. */
   function label(path: string): string {
@@ -233,7 +242,7 @@
   </button>
 {/snippet}
 
-<div class="row" data-tauri-drag-region bind:this={row}>
+<div class="row" data-tauri-drag-region bind:this={row} onwheel={wheelTabs}>
   {#if chat.panelView === "terminal"}
     <div class="tabs">
       {#each drag.arrange(termTabs, (t) => t.id) as tab (tab.id)}
@@ -317,43 +326,61 @@
     <span class="spacer" data-tauri-drag-region></span>
     {@render corner()}
   {:else if chat.panelView === "info"}
-    <!-- The overview, then the subagent picked last, with a menu of them all
-         by batch, as the overview has them. -->
-    <div class="info" data-tabs="info">
+    <!-- The overview, then each open subagent tab (closable and draggable,
+         like docs), with a + menu of all subagents by batch. -->
+    <div class="tabs info-tabs" data-tabs="info">
       <span class="tab" class:on={!chat.info.shownAgent}>
         <button onclick={() => chat.info.show(null)}>chat info</button>
       </span>
-      {#if chat.info.agents.length}
-        {@const picked = chat.info.pickedAgent}
-        <span class="picker agents" bind:this={agentPicker}>
-          <!-- Like a tab: from the overview the name goes to that agent; on it
-               (or before any is picked), the name opens the menu. -->
+      {#each drag.arrange(chat.info.openAgents, (a) => a.toolId) as agent (agent.toolId)}
+        <span
+          class="tab"
+          class:on={agent.toolId === chat.info.shown}
+          class:held={agent.toolId === drag.id}
+          data-tab={agent.toolId}
+        >
           <button
-            class="picked"
-            class:on={!!chat.info.shownAgent}
-            class:open={agentMenu}
-            aria-haspopup="menu"
-            aria-expanded={agentMenu}
-            onclick={() => (picked && !chat.info.shownAgent ? chat.info.show(picked.toolId) : (agentMenu = !agentMenu))}
+            title={agent.name}
+            onclick={() => chat.info.show(agent.toolId)}
+            onpointerdown={(e) =>
+              drag.start(
+                e,
+                agent.toolId,
+                () => chat.info.openAgents.map((a) => a.toolId),
+                (id, to) => chat.info.move(id, to),
+              )}
           >
-            <span class="who">{picked?.name ?? "subagents"}</span>
+            <span class="who">{agent.name}</span>
           </button>
-          {#if agentMenu}
-            <div class="menu agent-menu" role="menu">
-              {#each chat.info.batches as batch (batch.batch)}
-                <div class="batch">{batchLabel(batch)}</div>
-                {#each batch.agents as agent (agent.toolId)}
-                  <button role="menuitem" class:on={agent === chat.info.shownAgent} onclick={() => pickAgent(agent.toolId)}>
-                    <span class="mark {agent.state}">{MARKS[agent.state]}</span>
-                    <span class="who">{agent.name}</span>
-                  </button>
-                {/each}
-              {/each}
-            </div>
-          {/if}
+          <button class="shut" title="Close" onclick={() => chat.info.close(agent.toolId)}>×</button>
         </span>
-      {/if}
+      {/each}
     </div>
+    {#if chat.info.agents.length}
+      <span class="picker agents" bind:this={agentPicker}>
+        <button
+          class="plus"
+          class:open={agentMenu}
+          title="Subagents"
+          aria-haspopup="menu"
+          aria-expanded={agentMenu}
+          onclick={() => (agentMenu = !agentMenu)}>+</button
+        >
+        {#if agentMenu}
+          <div class="menu agent-menu" role="menu">
+            {#each chat.info.batches as batch (batch.batch)}
+              <div class="batch">{batchLabel(batch)}</div>
+              {#each batch.agents as agent (agent.toolId)}
+                <button role="menuitem" class:on={agent === chat.info.shownAgent} onclick={() => pickAgent(agent.toolId)}>
+                  <span class="mark {agent.state}">{MARKS[agent.state]}</span>
+                  <span class="who">{agent.name}</span>
+                </button>
+              {/each}
+            {/each}
+          </div>
+        {/if}
+      </span>
+    {/if}
     <span class="spacer" data-tauri-drag-region></span>
     {@render corner()}
   {:else if chat.panelView === "changes"}
@@ -554,23 +581,25 @@
   .icon {
     display: flex;
   }
-  /* Chat info's subagents: a mark each, coloured by how it is doing; the
-     one on show at full strength, the rest faded until pointed at. */
+  /* Changes' scope menus sit side by side. */
   .info {
     display: flex;
     align-items: center;
     gap: 3ch;
     min-width: 0;
   }
-  .info .tab {
-    flex-shrink: 0;
+  /* Open subagent tabs: a truncated name, like browser tabs. */
+  .info-tabs .tab button:first-child {
+    display: flex;
+    align-items: baseline;
+    max-width: 22ch;
+    white-space: nowrap;
   }
-  /* The picked subagent's name gives way before anything else in the row. */
+  .info-tabs .who {
+    white-space: nowrap;
+  }
+  /* Placed against the whole row, so the subagents menu stays inside the panel. */
   .picker.agents {
-    flex-shrink: 1;
-    min-width: 0;
-    gap: 1ch;
-    /* Its menu is placed against the whole row, so it stays inside the panel. */
     position: static;
   }
   .picked {

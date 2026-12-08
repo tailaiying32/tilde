@@ -481,7 +481,7 @@
        of the branch marks; the gutter is kept so rows don't shift when the
        list starts to scroll. */
     margin-right: calc(var(--pad-x) * -0.6);
-    padding-right: max(0px, calc(var(--pad-x) * 0.6 - 10px));
+    padding-right: calc(var(--pad-x) * 0.6 - 4px);
     scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;

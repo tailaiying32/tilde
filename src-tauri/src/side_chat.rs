@@ -109,8 +109,10 @@ struct Side {
     run: u64,
     /// Counts turns started; an idle timer only acts if none started since.
     round: u64,
-    /// A title has been asked for (from the first question).
+    /// The side chat got a written title.
     titled: bool,
+    /// A title request is running in the background.
+    titling: bool,
 }
 
 struct Inner {
@@ -196,7 +198,7 @@ impl SideChats {
             .or_else(|| agent.filter(|a| crate::agent::ALL.contains(a)).map(str::to_string))
             .unwrap_or_else(|| CLAUDE.to_string());
         let (adapter, binary) = self.0.agents.get(&agent_id)?;
-        let (live, run, own_id, first) = {
+        let (live, run, own_id, start_title) = {
             let mut sides = self.0.sides.lock().unwrap();
             let side = sides.entry(side_id.to_string()).or_default();
             side.agent_id.get_or_insert_with(|| agent_id.clone());
@@ -204,11 +206,13 @@ impl SideChats {
             if side.agent.is_none() {
                 side.run = self.0.next_run.fetch_add(1, Ordering::Relaxed);
             }
-            let first = !side.titled;
-            side.titled = true;
-            (side.agent.clone(), side.run, side.agent_session_id.clone(), first)
+            let start_title = !side.titled && !side.titling;
+            if start_title {
+                side.titling = true;
+            }
+            (side.agent.clone(), side.run, side.agent_session_id.clone(), start_title)
         };
-        if first {
+        if start_title {
             self.write_title(side_id, adapter.clone(), binary.clone(), text);
         }
 
@@ -335,7 +339,7 @@ impl SideChats {
                     }
                 }
                 Err(e) => {
-                    eprintln!("tilde: couldn't copy chat {chat_id} for a side chat: {e}");
+                    crate::log_warn!("side-chat", "couldn't copy chat {chat_id} for a side chat: {e}");
                     Ok(Start::Fresh { read: true })
                 }
             },
@@ -350,17 +354,29 @@ impl SideChats {
         let question = question.to_string();
         tokio::spawn(async move {
             let title = tokio::task::spawn_blocking(move || adapter.make_title(&binary, &question)).await;
-            let Ok(Ok(title)) = title else {
-                return;
+            let emit = {
+                let mut sides = chats.0.sides.lock().unwrap();
+                match sides.get_mut(&id) {
+                    Some(side) => {
+                        side.titling = false;
+                        match title {
+                            Ok(Ok(title)) => {
+                                side.titled = true;
+                                Some(title)
+                            }
+                            _ => None,
+                        }
+                    }
+                    // Ended meanwhile: nothing to name.
+                    None => None,
+                }
             };
-            // Ended meanwhile: nothing to name.
-            if !chats.0.sides.lock().unwrap().contains_key(&id) {
-                return;
+            if let Some(title) = emit {
+                (chats.0.out)(Envelope {
+                    session_id: id,
+                    event: AgentEvent::TitleChanged { title },
+                });
             }
-            (chats.0.out)(Envelope {
-                session_id: id,
-                event: AgentEvent::TitleChanged { title },
-            });
         });
     }
 
@@ -385,6 +401,37 @@ impl SideChats {
         match agent {
             Some(agent) => agent.interrupt(),
             None => Ok(()),
+        }
+    }
+
+    /// Stop the side chat's process so the next question starts a fresh one
+    /// (for example after signing in). Keeps the side chat and any valid copy.
+    pub fn close(&self, side_id: &str) {
+        let (agent, drop_copy) = {
+            let mut sides = self.0.sides.lock().unwrap();
+            let Some(side) = sides.get_mut(side_id) else {
+                return;
+            };
+            // Bump `run` so the dying process's exit event won't clear a
+            // fresh process started right after.
+            if side.agent.is_some() {
+                side.run = self.0.next_run.fetch_add(1, Ordering::Relaxed);
+            }
+            let drop_copy = match (&side.agent_id, &side.agent_session_id) {
+                (Some(aid), Some(sid))
+                    if self.0.agents.adapter(aid).is_some_and(|a| !a.has_session(sid)) =>
+                {
+                    side.agent_session_id.take().map(|id| (aid.clone(), id))
+                }
+                _ => None,
+            };
+            (side.agent.take(), drop_copy)
+        };
+        if let Some((aid, sid)) = drop_copy {
+            self.forget(&aid, &sid);
+        }
+        if let Some(agent) = agent {
+            agent.stop();
         }
     }
 
@@ -556,6 +603,9 @@ impl SideChats {
                         drop(sides);
                         chats.remember_copy(&agent, &copy);
                     }
+                    AgentEvent::TitleChanged { .. } => {
+                        side.titled = true;
+                    }
                     AgentEvent::Status {
                         state: SessionState::Exited,
                     } => side.agent = None,
@@ -664,6 +714,8 @@ mod tests {
         forgotten: Mutex<Vec<String>>,
         /// Sessions deleted behind Tilde's back.
         missing: Mutex<Vec<String>>,
+        /// Makes `make_title` fail (e.g. while signed out).
+        fail_title: std::sync::atomic::AtomicBool,
     }
 
     impl Default for Fake {
@@ -683,6 +735,7 @@ mod tests {
                 told: Arc::default(),
                 forgotten: Mutex::default(),
                 missing: Mutex::default(),
+                fail_title: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -753,6 +806,9 @@ mod tests {
             Ok(Vec::new())
         }
         fn make_title(&self, _: &Path, first: &str) -> Result<String, String> {
+            if self.fail_title.load(Ordering::SeqCst) {
+                return Err("not signed in".into());
+            }
             Ok(format!("About {first}"))
         }
         fn sign_in(&self, _: &Path) -> Result<(), String> {
@@ -920,6 +976,32 @@ mod tests {
         rig.answers("side-1");
         rig.ask("and then?");
         tokio::time::sleep(Duration::from_millis(50)).await;
+        let titles: Vec<String> = rig
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.event {
+                AgentEvent::TitleChanged { title } => Some(title.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(titles, vec!["About why?".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn close_stops_the_process_and_retries_fresh_and_titles_after_sign_in() {
+        let rig = rig(None);
+        rig.fake.fail_title.store(true, Ordering::SeqCst);
+        rig.ask("why?");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        // Signed out: closing drops the stale process without ending the side chat.
+        rig.chats.close("c1#side-a");
+        rig.fake.fail_title.store(false, Ordering::SeqCst);
+        rig.ask("why?");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(rig.told(), vec!["say why?", "stop", "say why?"]);
+        assert_eq!(rig.fake.spawns.lock().unwrap().len(), 2);
         let titles: Vec<String> = rig
             .seen
             .lock()

@@ -347,7 +347,10 @@
   function selectFile(path: string) {
     if (single) {
       // The file on show is about to be replaced; it saves itself on the way out.
-      if (path !== chat.diffActiveFile) dirtyFiles.clear();
+      if (path !== chat.diffActiveFile) {
+        dirtyFiles.clear();
+        activeChange = null;
+      }
       pickerOpen = false;
       chat.diffActiveFile = path;
       void tick().then(() => reveal(path));
@@ -363,10 +366,10 @@
     if (next) selectFile(next.path);
   }
 
-  // Jump between changes, across every file. The stepper counts the changes
-  // of files whose diff is loaded; one waiting to load joins once it does.
+  // Jump between changes: the file on show in one-file mode, or across every
+  // file when stacked. Counts loaded diffs; deferred files join once loaded.
   const changes = $derived(
-    (result?.files ?? []).flatMap((f) => (f.binary ? [] : changeIds(f).map((id) => ({ id, path: f.path })))),
+    shownFiles.flatMap((f) => (f.binary ? [] : changeIds(f).map((id) => ({ id, path: f.path })))),
   );
   let activeChange = $state<string | null>(null);
   const changeIndex = $derived(activeChange ? changes.findIndex((c) => c.id === activeChange) : -1);

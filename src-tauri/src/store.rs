@@ -614,6 +614,18 @@ impl Store {
         Ok(())
     }
 
+    /// Whether the chat still has the cut title from its first message (neither
+    /// written by the agent nor renamed by the user).
+    pub fn needs_title(&self, session_id: &str) -> Result<bool, String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT title_source = 'auto' FROM sessions WHERE id = ?1", [session_id], |r| r.get(0))
+            .optional()
+            .map(|v| v.unwrap_or(false))
+            .map_err(err)
+    }
+
     /// Replaces the title cut from the first message with a written one. A chat
     /// the user renamed keeps its name. Returns whether the title changed.
     pub fn set_generated_title(&self, session_id: &str, title: &str) -> Result<bool, String> {
@@ -1312,6 +1324,21 @@ impl Store {
             .collect())
     }
 
+    /// A chat's last `limit` saved events, oldest first: when each was saved
+    /// (ms since 1970) and the event as saved. For a bug report.
+    pub fn recent_events(&self, session_id: &str, limit: usize) -> Result<Vec<(i64, String)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut rows: Vec<(i64, String)> = conn
+            .prepare("SELECT created_at, payload FROM events WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2")
+            .map_err(err)?
+            .query_map(params![session_id, limit as i64], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        rows.reverse();
+        Ok(rows)
+    }
+
     /// The ID of every chat, the trash included.
     pub fn session_ids(&self) -> Result<std::collections::HashSet<String>, String> {
         let conn = self.conn.lock().unwrap();
@@ -1528,14 +1555,18 @@ mod tests {
     fn a_written_title_replaces_the_cut_one_but_never_a_rename() {
         let store = Store::in_memory();
         assert!(store.touch_session("a", "/p", "fix the thing please", "default", "default").unwrap());
+        assert!(store.needs_title("a").unwrap());
         assert!(!store.touch_session("a", "/p", "again", "default", "default").unwrap());
         assert!(store.set_generated_title("a", " Fix the thing ").unwrap());
+        assert!(!store.needs_title("a").unwrap());
         assert_eq!(store.session("a").unwrap().unwrap().title, "Fix the thing");
         // Only once: a second written title doesn't replace the first.
         assert!(!store.set_generated_title("a", "Other").unwrap());
 
         store.touch_session("b", "/p", "hello", "default", "default").unwrap();
+        assert!(store.needs_title("b").unwrap());
         store.rename_session("b", "Mine").unwrap();
+        assert!(!store.needs_title("b").unwrap());
         assert!(!store.set_generated_title("b", "Written").unwrap());
         assert_eq!(store.session("b").unwrap().unwrap().title, "Mine");
         assert!(!store.set_generated_title("b", "  ").unwrap());

@@ -154,7 +154,7 @@ impl Notes {
             if move_folder(&from, &to) {
                 moved.push((chat, from, to));
             } else {
-                eprintln!("tilde: couldn't move {} to {}", from.display(), to.display());
+                crate::log_warn!("notes", "couldn't move {} to {}", from.display(), to.display());
                 left = true;
             }
         }

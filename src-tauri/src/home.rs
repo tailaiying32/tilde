@@ -60,7 +60,7 @@ pub fn move_old_home(user_home: &Path) -> PathBuf {
         return new;
     }
     if let Err(e) = std::fs::rename(&old, &new) {
-        eprintln!("tilde: couldn't move {} to {}: {e}", old.display(), new.display());
+        crate::log_warn!("home", "couldn't move {} to {}: {e}", old.display(), new.display());
         return old;
     }
     #[cfg(unix)]
@@ -68,7 +68,7 @@ pub fn move_old_home(user_home: &Path) -> PathBuf {
     #[cfg(windows)]
     let linked = junction(&old, &new);
     if let Err(e) = linked {
-        eprintln!("tilde: couldn't leave a link at {}: {e}", old.display());
+        crate::log_warn!("home", "couldn't leave a link at {}: {e}", old.display());
     }
     new
 }
@@ -179,6 +179,11 @@ impl Home {
     pub fn key(project_path: &str) -> String {
         let path = project_path.trim().trim_end_matches(['/', '\\']);
         path.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    }
+
+    /// Where the app's log files are kept (`logs/`, see log.rs).
+    pub fn logs_dir(&self) -> PathBuf {
+        self.root.join("logs")
     }
 
     /// Where the app's own small commands for agents live (`bin/`).
@@ -338,7 +343,7 @@ fi
             let from = self.claude_projects.as_ref().map(|dir| dir.join(Self::key(project_path)).join("memory"));
             if let Some(from) = from.filter(|from| from.join("MEMORY.md").is_file()) {
                 if let Err(e) = copy_folder(&from, &memory) {
-                    eprintln!("tilde: couldn't copy the memory in {}: {e}", from.display());
+                    crate::log_warn!("home", "couldn't copy the memory in {}: {e}", from.display());
                 }
             }
         }

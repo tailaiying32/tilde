@@ -11,6 +11,7 @@ mod home;
 mod images;
 mod keep_awake;
 mod locate;
+mod log;
 mod notes;
 mod panel;
 mod sessions;
@@ -819,6 +820,50 @@ fn only_reveal(path: &Path) -> bool {
     }
 }
 
+/// The app's version and what it runs on, as the log and a bug report say it.
+fn about(app: &tauri::AppHandle) -> String {
+    format!("Tilde {} · {} {}", app.package_info().version, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// A line for the log from the window: a command that failed or an error in
+/// its own code.
+#[tauri::command]
+fn log_ui(level: String, message: String) {
+    log::write(log::Level::named(&level), "ui", &message);
+}
+
+/// How much a bug report takes from the log and from the chat.
+const REPORT_LOG_LINES: usize = 300;
+const REPORT_CHAT_EVENTS: usize = 60;
+
+/// A bug report as text, for the clipboard: the app's details, the end of
+/// the log, and the end of the chat that is open (if one is).
+#[tauri::command]
+async fn bug_report(app: tauri::AppHandle, state: State<'_, AppState>, session_id: Option<String>) -> Result<String, String> {
+    let header = format!("{} · {}", about(&app), chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z"));
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        let chat = session_id.and_then(|id| store.session(&id).ok().flatten()).map(|row| log::ReportChat {
+            events: store.recent_events(&row.id, REPORT_CHAT_EVENTS).unwrap_or_default(),
+            id: row.id,
+            agent: row.agent,
+            model: row.model,
+            mode: row.mode,
+        });
+        log::report(&header, &log::tail(REPORT_LOG_LINES), chat.as_ref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Opens the folder the log files are in.
+#[tauri::command]
+fn show_logs(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    let dir = log::dir().ok_or("there is no log yet")?;
+    app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+}
+
 /// Opens a dropped file in its own app, or shows it in its folder when
 /// opening would run it.
 #[tauri::command]
@@ -1366,7 +1411,11 @@ async fn sign_in(state: State<'_, AppState>, agent: Option<String>) -> Result<()
 
 #[tauri::command]
 fn close_session(state: State<'_, AppState>, session_id: String) {
-    state.sessions.close(&session_id);
+    if side_chat::chat_of(&session_id).is_ok() {
+        state.side.close(&session_id);
+    } else {
+        state.sessions.close(&session_id);
+    }
 }
 
 /// Self-test settings, read from the environment. Used to smoke-test and measure
@@ -1532,6 +1581,7 @@ pub fn run() {
             unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", old) };
         }
     }
+    log::install_panic_hook();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1606,9 +1656,11 @@ pub fn run() {
             agents.add(agent::CODEX, Arc::new(CodexAdapter), None);
             agents.add(agent::ANTIGRAVITY, Arc::new(AntigravityAdapter), None);
             let home = Home::resolve(&dir);
+            log::init(&home.logs_dir());
+            log_info!("app", "started {}", about(app.handle()));
             // The command agents run to open a terminal tab; rewritten if changed.
             if let Err(e) = home.write_tab_command() {
-                eprintln!("tilde: couldn't write tilde-tab: {e}");
+                crate::log_warn!("app", "couldn't write tilde-tab: {e}");
             }
             let tab_command = home.tab_command();
             let side = SideChats::new(agents.clone(), store.clone(), out.clone(), home.clone(), &dir);
@@ -1616,7 +1668,7 @@ pub fn run() {
             // How an agent's tab learns that its command failed.
             match home.write_shell_hook() {
                 Ok(()) => terminals.set_zsh_hook(home.zsh_hook_dir()),
-                Err(e) => eprintln!("tilde: couldn't write the shell hook: {e}"),
+                Err(e) => crate::log_warn!("app", "couldn't write the shell hook: {e}"),
             }
             let panel_out = out.clone();
             let sessions = SessionManager::new(agents.clone(), store.clone(), out, dir, home);
@@ -1816,6 +1868,9 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            log_ui,
+            bug_report,
+            show_logs,
             keep_awake_start,
             keep_awake_stop,
             keep_awake_state,
