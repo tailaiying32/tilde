@@ -724,6 +724,17 @@
                 </div>
               </section>
 
+              <section>
+                <div class="label">Inbox</div>
+                <div class="choices">
+                  {#each [true, false] as on (on)}
+                    <button class:on={on === app.inbox} onclick={() => app.setInbox(on)}>
+                      <span class="mark">{on === app.inbox ? "(•)" : "( )"}</span>{on ? "show" : "hide"}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
               {#if project}
                 <section>
                   <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>

@@ -9,7 +9,8 @@
   import FileWord from "./FileWord.svelte";
   import Markdown from "./Markdown.svelte";
 
-  let { item, chat }: { item: ApprovalItem; chat: Chat } = $props();
+  // `bare`: shown inside the sidebar's peek card, which draws the frame.
+  let { item, chat, bare = false }: { item: ApprovalItem; chat: Chat; bare?: boolean } = $props();
 
   const call = $derived({ toolId: "", name: item.toolName, input: item.input });
   const diff = $derived(diffLines(call));
@@ -104,12 +105,9 @@
       <div class="done">skipped · new chats</div>
     {/if}
   {:else}
-    <div class="approval">
+    <div class="approval" class:bare>
       <div class="head">
-        <span class="accent">New chats</span> · {agentLabel(chat.agent)} wants to start {plural(parts.length)}{item.from ===
-        "this_chat"
-          ? " from this chat's branch"
-          : ""}
+        <span class="accent">New chats</span>{item.from === "this_chat" ? " · from this chat's branch" : ""}
       </div>
       {#each parts as part, i}
         <div class="part">
@@ -118,7 +116,6 @@
             {#if part.agent && part.agent !== chat.agent}<span class="faint"> · {agentLabel(part.agent)}</span>{/if}
           </button>
           {#if part.summary}<div>{part.summary}</div>{/if}
-          {#if part.why}<div class="dim">{part.why}</div>{/if}
           {#if openBrief === i}
             <div class="brief"><Markdown text={part.brief} /></div>
           {/if}
@@ -143,11 +140,9 @@
     {/if}
   {:else}
     <!-- The agent asked to do this work in a worktree; its answer comes as its next message. -->
-    <div class="approval">
-      <div class="head"><span class="accent">Worktree</span> · {agentLabel(chat.agent)} wants a separate worktree for this work</div>
-      {#if item.workName}<div class="bright command">{item.workName}</div>{/if}
-      <div class="dim">
-        A new branch in its own folder, so other chats in {repoName} aren't touched. Or keep working here.
+    <div class="approval" class:bare>
+      <div class="head">
+        <span class="accent">Worktree</span>{#if item.workName}&nbsp;· <span class="bright">{item.workName}</span>{/if}
       </div>
       <div class="actions">
         <button class="primary" onclick={() => chat.chooseWorktree(item, "worktree")}>New worktree</button>
@@ -168,9 +163,8 @@
     {/if}
   {:else}
     <!-- The agent's browser tools reached a site this project doesn't allow; the answer comes as its next message. -->
-    <div class="approval">
-      <div class="head"><span class="accent">Browser</span> · {agentLabel(chat.agent)} wants to use a site</div>
-      <div class="bright command">{item.site}</div>
+    <div class="approval" class:bare>
+      <div class="head"><span class="accent">Browser</span> · <span class="bright">{item.site}</span></div>
       {#if item.url}<div class="faint command">{item.url}</div>{/if}
       <div class="actions">
         <button class="primary" onclick={() => chat.chooseSite(item, "allow")}>Allow once</button>
@@ -186,7 +180,7 @@
     {target.split(/[\\/]/).pop()}
   </div>
 {:else}
-<div class="approval" class:closed>
+<div class="approval" class:closed class:bare>
   {#if item.approval === "question"}
     <div class="head"><span class="accent">Question</span></div>
     {#each questions as q, i}
@@ -258,6 +252,10 @@
     display: flex;
     flex-direction: column;
     gap: 0.4em;
+  }
+  .approval.bare {
+    border: 0;
+    padding: 0;
   }
   .approval.closed {
     border-color: var(--line);

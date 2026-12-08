@@ -4,6 +4,7 @@
   import type { AppState, Dot } from "./state/app.svelte";
   import type { SessionRow } from "./ipc";
   import BranchMark from "./BranchMark.svelte";
+  import PeekCard from "./PeekCard.svelte";
   import RenameField from "./RenameField.svelte";
   import { prLabel, shortPath } from "./paths";
   import { loadPrefs, savePrefs } from "./themes";
@@ -29,9 +30,13 @@
   /** Folders folded down to their name (plus any chat that needs you); kept across quits. */
   let folded = $state<string[]>(loadPrefs().foldedProjects);
 
+  /** The inbox's name in the saved order and folds, where it sits among the projects' paths. */
+  const INBOX = "tilde:inbox";
+
   // ---- Project order ----
   // Fixed, set by dragging a folder name. A project seen for the first time
-  // goes on top (it was just used); one with no chats left drops out.
+  // goes on top (it was just used); one with no chats left drops out. The
+  // inbox is one more section in that order, on top until it is dragged.
   let order = $state<string[]>(loadPrefs().projectOrder);
   // A project's folder moved: its place and its fold go to the new path. The
   // saved settings were changed already; this is the copy kept here. Before
@@ -45,8 +50,11 @@
   $effect(() => {
     // Before the first load the list is empty; pruning then would wipe the saved order.
     if (!app.loaded) return;
-    const paths = app.projects.map((p) => p.path);
-    const next = [...paths.filter((p) => !order.includes(p)), ...order.filter((p) => paths.includes(p))];
+    const paths = [INBOX, ...app.projects.map((p) => p.path)];
+    const fresh = paths.filter((p) => !order.includes(p));
+    const kept = order.filter((p) => paths.includes(p));
+    // New projects go on top, but under an inbox that is first.
+    const next = kept[0] === INBOX ? [INBOX, ...fresh, ...kept.slice(1)] : [...fresh, ...kept];
     if (next.join("\n") !== order.join("\n")) {
       order = next;
       savePrefs({ projectOrder: order });
@@ -161,6 +169,76 @@
     return needsYou(session) || session.prs.some((pr) => pr.state === "open" || pr.state === "draft");
   }
 
+  // ---- The inbox: chats that need the user ----
+  // Waiting on an answer or finished unseen: these leave their folders for a
+  // section of their own, newest first, until answered, read or opened. It
+  // folds and drags like a project. Folded, the chats go back to their
+  // folders, which show them even when folded: nothing that needs you hides.
+  // The same goes with the inbox turned off in settings.
+  const inboxFolded = $derived(folded.includes(INBOX));
+  const waiting = $derived(app.needing);
+  const waitingIds = $derived(new Set(waiting.map((n) => n.session.id)));
+  const needing = $derived(app.inbox && !inboxFolded ? waiting : []);
+  /** How many projects come before the inbox. */
+  const inboxAt = $derived.by(() => {
+    const at = order.indexOf(INBOX);
+    return at < 0 ? 0 : projects.filter((p) => order.indexOf(p.path) < at).length;
+  });
+  const needingIds = $derived(new Set(needing.map((n) => n.session.id)));
+  const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? "";
+
+  // Resting the pointer on one of them, in the inbox or in its folder, opens
+  // its peek card right there, by the pointer; it stays while the pointer is on the row or the card.
+  /** `projectName`: set for a row in the inbox, whose card then names the chat and its project. */
+  type Peek = { session: SessionRow; projectName?: string; top: number; left: number };
+  let peek = $state<Peek | null>(null);
+  /** Where the pointer is on the row being hovered. */
+  let pointer = { x: 0, y: 0 };
+  let openTimer = 0;
+  let closeTimer = 0;
+  let overCard = false;
+
+  function hover(e: PointerEvent, session: SessionRow, projectName?: string) {
+    clearTimeout(openTimer);
+    clearTimeout(closeTimer);
+    if (dragging || renaming || deleting || peek?.session.id === session.id) return;
+    const row = e.currentTarget as HTMLElement;
+    pointer = { x: e.clientX, y: e.clientY };
+    // Sliding from one row to the next swaps the card at once.
+    openTimer = window.setTimeout(
+      () => {
+        if (!row.isConnected) return;
+        // Its corner straight under the pointer's tip, a little below, so the
+        // pointer stays on the row and a click still opens the chat.
+        peek = { session, projectName, top: pointer.y + 10, left: pointer.x };
+      },
+      peek ? 80 : 350,
+    );
+  }
+
+  function leave() {
+    clearTimeout(openTimer);
+    clearTimeout(closeTimer);
+    closeTimer = window.setTimeout(closePeek, 250);
+  }
+
+  function closePeek() {
+    clearTimeout(openTimer);
+    clearTimeout(closeTimer);
+    overCard = false;
+    peek = null;
+  }
+
+  // Its chat was answered or read. Answered from the card, the card waits a
+  // moment: the agent may ask the next thing.
+  $effect(() => {
+    if (!peek || waitingIds.has(peek.session.id)) return;
+    const timer = window.setTimeout(closePeek, overCard ? 1500 : 0);
+    return () => clearTimeout(timer);
+  });
+
+  onDestroy(closePeek);
+
   /** The chat being renamed. */
   let renaming = $state<string | null>(null);
 
@@ -218,18 +296,82 @@
   }
 </script>
 
-<svelte:window onfocus={look} />
+<svelte:window onfocus={look} onblur={closePeek} onkeydown={(e) => e.key === "Escape" && peek && closePeek()} />
+
+<!-- One chat's row. In the inbox, where rows from every project mix, it names its project. -->
+{#snippet chatRow(session: SessionRow, projectName: string, inInbox = false)}
+  {@const dot = app.dot(session.id)}
+  {@const peekable = waitingIds.has(session.id)}
+  <div
+    class="row chat"
+    class:active={session.id === app.current.sessionId}
+    class:peeked={peek?.session.id === session.id}
+  >
+    {#if deleting === session.id}
+      <span class="ask">delete?</span>
+      <button class="danger" onclick={() => remove(session.id)}>yes</button>
+      <button class="no" onclick={() => (deleting = null)}>no</button>
+    {:else if renaming === session.id}
+      <span class="dot {dot}">{glyph[dot]}</span>
+      <RenameField class="in-row" value={session.title} done={finishRename} />
+    {:else}
+      <!-- The peek card answers to the title alone: the marks and the trash button at the row's end don't bring it up. -->
+      <button
+        class="open"
+        onpointerenter={peekable ? (e) => hover(e, session, inInbox ? projectName : undefined) : undefined}
+        onpointermove={peekable ? (e) => (pointer = { x: e.clientX, y: e.clientY }) : undefined}
+        onpointerleave={peekable ? leave : undefined}
+        ondblclick={() => (closePeek(), (renaming = session.id))}
+        onclick={() => (closePeek(), app.open(session.id))}
+        title={peekable ? undefined : session.title}
+      >
+        <span class="dot {dot}" title={peekable ? undefined : meaning[dot]}>{glyph[dot]}</span>
+        <span class="title">{session.title || "untitled"}</span>
+        {#if inInbox}<span class="proj">{projectName}</span>{/if}
+      </button>
+      <!-- The pull request mark and delete share one slot: the mark
+           normally, delete while the pointer is on the row. A chat's
+           worktree alone gets no mark; only a pull request does. One
+           mark stands for all of a chat's pull requests. -->
+      <span class="end">
+        {#if session.prs.length}
+          <span class="branch" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
+        {/if}
+        <button class="quiet" title="Trash" onclick={() => (closePeek(), (deleting = session.id))}>×</button>
+      </span>
+    {/if}
+  </div>
+{/snippet}
+
+<!-- The inbox, there only while a chat needs the user. -->
+{#snippet inbox()}
+  {#if app.inbox && waiting.length}
+    <div bind:this={blocks[INBOX]} class:dragging={dragging === INBOX}>
+      <div class="row folder">
+        <button class="path" onclick={() => fold({ id: INBOX, path: INBOX })} onpointerdown={(e) => press(e, INBOX)}>
+          <svg class="caret" class:shut={inboxFolded} viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
+          <span class="name">inbox</span>
+        </button>
+      </div>
+      {#each needing as n (n.session.id)}
+        {@render chatRow(n.session, folderName(n.project.path), true)}
+      {/each}
+    </div>
+  {/if}
+{/snippet}
 
 <aside>
   <!-- On a Mac: the strip by the window buttons drags the window, like a title bar. -->
   <div class="drag" data-tauri-drag-region></div>
-  <div class="list">
-    {#each projects as project (project.id)}
+  <div class="list" onscroll={closePeek}>
+    {#each projects as project, at (project.id)}
+      {#if at === inboxAt}{@render inbox()}{/if}
       {@const isFolded = folded.includes(project.path)}
-      {@const capped = project.sessions.filter((s, i) => (isFolded ? needsYou(s) : i < CAP || keep(s)))}
-      {@const hidden = isFolded ? [] : project.sessions.filter((s) => !capped.includes(s))}
+      {@const own = project.sessions.filter((s) => !needingIds.has(s.id))}
+      {@const capped = own.filter((s, i) => (isFolded ? needsYou(s) : i < CAP || keep(s)))}
+      {@const hidden = isFolded ? [] : own.filter((s) => !capped.includes(s))}
       {@const opened = hidden.slice(0, extra[project.id] ?? 0)}
-      {@const shown = opened.length ? project.sessions.filter((s) => capped.includes(s) || opened.includes(s)) : capped}
+      {@const shown = opened.length ? own.filter((s) => capped.includes(s) || opened.includes(s)) : capped}
       <div bind:this={blocks[project.path]} class:dragging={dragging === project.path}>
         <div class="row folder">
           <!-- Click folds a step; drag moves the folder among the others. The
@@ -251,32 +393,7 @@
           {/if}
         </div>
         {#each shown as session (session.id)}
-          {@const dot = app.dot(session.id)}
-          <div class="row chat" class:active={session.id === app.current.sessionId}>
-            {#if deleting === session.id}
-              <span class="ask">delete?</span>
-              <button class="danger" onclick={() => remove(session.id)}>yes</button>
-              <button class="no" onclick={() => (deleting = null)}>no</button>
-            {:else if renaming === session.id}
-              <span class="dot {dot}">{glyph[dot]}</span>
-              <RenameField class="in-row" value={session.title} done={finishRename} />
-            {:else}
-              <button class="open" ondblclick={() => (renaming = session.id)} onclick={() => app.open(session.id)} title={session.title}>
-                <span class="dot {dot}" title={meaning[dot]}>{glyph[dot]}</span>
-                <span class="title">{session.title || "untitled"}</span>
-              </button>
-              <!-- The pull request mark and delete share one slot: the mark
-                   normally, delete while the pointer is on the row. A chat's
-                   worktree alone gets no mark; only a pull request does. One
-                   mark stands for all of a chat's pull requests. -->
-              <span class="end">
-                {#if session.prs.length}
-                  <span class="branch" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
-                {/if}
-                <button class="quiet" title="Trash" onclick={() => (deleting = session.id)}>×</button>
-              </span>
-            {/if}
-          </div>
+          {@render chatRow(session, folderName(project.path))}
         {/each}
         <!-- Folding back is the folder name's job, so this is the only label. -->
         {#if opened.length < hidden.length}
@@ -284,6 +401,7 @@
         {/if}
       </div>
     {/each}
+    {#if inboxAt >= projects.length}{@render inbox()}{/if}
     {#if app.problem}<div class="problem">{app.problem}</div>{/if}
   </div>
 
@@ -308,6 +426,25 @@
     {/if}
   </div>
 </aside>
+
+{#if peek}
+  <PeekCard
+    {app}
+    session={peek.session}
+    projectName={peek.projectName}
+    top={peek.top}
+    left={peek.left}
+    onenter={() => {
+      overCard = true;
+      clearTimeout(closeTimer);
+    }}
+    onleave={() => {
+      overCard = false;
+      leave();
+    }}
+    onclose={closePeek}
+  />
+{/if}
 
 <style>
   aside {
@@ -349,6 +486,18 @@
     display: flex;
     flex-direction: column;
     gap: calc(var(--gap) * 1.6);
+  }
+  /* Which project a row in the inbox belongs to. */
+  .proj {
+    flex-shrink: 0;
+    max-width: 8ch;
+    /* Clear of the pull request mark at the row's end, as a cut-off title is. */
+    margin: 0 1ch 0 auto;
+    padding-left: 1ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--faint);
   }
   .row {
     display: flex;
@@ -417,6 +566,10 @@
   }
   .chat.active {
     color: var(--bright);
+  }
+  /* The row whose card is showing. */
+  .chat.peeked {
+    color: var(--fg);
   }
   .open {
     flex: 1;

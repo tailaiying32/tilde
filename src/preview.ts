@@ -260,6 +260,7 @@ let projects: ProjectRow[] = [
       row("working", `${home}/code/tilde`, "Why is the idle timer late when hidden?", 9, "tilde/idle-timer-late-4be0a1"),
       row("waiting", `${home}/code/tilde`, "Bump dependencies and run the tests", 30),
       row("site", `${home}/code/tilde`, "Docs sidebar like Stripe's", 40),
+      row("command", `${home}/code/tilde`, "Clear the stale build cache", 45),
       row("unseen", `${home}/code/tilde`, "Tidy the footer so it stays on one line", 55, "tilde/tidy-the-footer-77d3aa", "merged"),
       row("looks", `${home}/code/tilde`, "Move the idle timer to the core", 70, "tilde/idle-timer-core-c01d5e", "draft"),
       row("split", `${home}/code/tilde`, "Several pull requests per chat", 80, "tilde/split-task-part-3", split),
@@ -439,6 +440,34 @@ const askingChat: AgentEvent[] = [
   result("w1", "…"),
   tool("w2", "mcp__tilde_worktree__ask", { name: "bump dependencies" }),
   { kind: "worktree_ask", request_id: "wt-1", repo_root: `${home}/code/tilde`, tool_id: "w2", name: "bump dependencies" },
+];
+
+/** A chat waiting for a command to be allowed. For the sidebar's peek card. */
+const commandChat: AgentEvent[] = [
+  { kind: "user_message", text: "The build keeps using old files. Clear the cache." },
+  { kind: "session_started", agent_session_id: "agent-command", model: "claude-fable-5-2", mode: "auto" },
+  tool("c1", "Bash", { command: "ls dist/.cache | wc -l", description: "Count cached files" }),
+  result("c1", "1824"),
+  text("c2", "The cache holds 1,824 files and nothing clears it between builds. I'll remove it, then rebuild to check the output is fresh."),
+  tool("c3", "Bash", { command: "rm -rf dist/.cache", description: "Remove the build cache" }),
+  {
+    kind: "approval_request",
+    request_id: "command-r1",
+    approval: "tool",
+    tool_name: "Bash",
+    title: "Remove the build cache",
+    input: { command: "rm -rf dist/.cache" },
+    tool_id: "c3",
+    always_label: null,
+  },
+];
+
+/** A chat that finished while another was open. */
+const unseenChat: AgentEvent[] = [
+  { kind: "user_message", text: "Tidy the footer so it stays on one line." },
+  { kind: "session_started", agent_session_id: "agent-unseen", model: "claude-fable-5-2", mode: "auto" },
+  text("u1", "Done. The footer stays on one line at every window width.\n\n- The two buttons no longer wrap; the update button takes the place of settings.\n- Checked at 720, 1000 and 1400 pixels wide.\n\nI did not touch the narrow layout, where the sidebar is hidden."),
+  ended,
 ];
 
 /** The sites the preview's project lets the agent use. */
@@ -843,9 +872,13 @@ const commands: Record<string, (args: Args) => unknown> = {
     // Give the sidebar one of each mark.
     setTimeout(() => {
       emit("working", { kind: "status", state: "working" });
-      emit("waiting", { kind: "status", state: "waiting_approval" });
+      // Worktree and site questions come as the turn ends, as in the core.
+      emit("waiting", { kind: "worktree_ask", request_id: "wt-1", repo_root: `${home}/code/tilde`, tool_id: "w2", name: "bump dependencies" });
+      emit("site", { kind: "site_ask", request_id: "site-1", site: "docs.stripe.com", url: "https://docs.stripe.com/payments" });
       emit("planning", { kind: "status", state: "waiting_approval" });
+      emit("command", { kind: "status", state: "waiting_approval" });
       emit("unseen", ended);
+      emit("site", ended);
     }, 50);
   },
   check_setup: () => previewSetup(),
@@ -957,8 +990,8 @@ const commands: Record<string, (args: Args) => unknown> = {
   },
   load_session: (args) => ({
     session: [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === args.sessionId),
-    events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "site" ? siteChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
-    live: args.sessionId === "planning" || args.sessionId === "waiting" || args.sessionId === "agents",
+    events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "site" ? siteChat : args.sessionId === "command" ? commandChat : args.sessionId === "unseen" ? unseenChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
+    live: args.sessionId === "planning" || args.sessionId === "waiting" || args.sessionId === "command" || args.sessionId === "agents",
     chat_folder: chatFolder(projectOf(args.sessionId), args.sessionId),
   }),
   title_batch: (args) => {

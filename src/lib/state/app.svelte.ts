@@ -53,6 +53,21 @@ export class AppState {
   helpers = $state<Record<string, boolean>>({});
   /** Chats that finished a turn, or need an answer, while another was on screen. */
   unseen = $state<Record<string, boolean>>({});
+  /**
+   * Questions the app itself put to the user for an agent (a worktree, a
+   * site, new chats) and not answered yet, by chat. These come as the agent
+   * ends its turn, so its status says idle while the chat still waits on the user.
+   */
+  asks = $state<Record<string, { id: string; kind: string }[]>>({});
+  /** When each chat last came to need the user, to order the sidebar's inbox. */
+  needsAt = $state<Record<string, number>>({});
+  /** The sidebar gathers chats that need the user in an inbox (a setting). Off, they stay in their folders. */
+  inbox = $state(loadPrefs().inbox);
+
+  setInbox(on: boolean): void {
+    this.inbox = on;
+    savePrefs({ inbox: on });
+  }
   /** The newest reading of each usage limit, by agent and then limit name.
    *  Limits are per account, so any chat's reading counts. Saved, because an
    *  agent reports a limit only after a reply from a model it applies to. */
@@ -167,7 +182,10 @@ export class AppState {
         ?.handle(event);
       return;
     }
-    if (event.kind === "status") this.statuses[id] = event.state;
+    if (event.kind === "status") {
+      if (event.state === "waiting_approval" && this.statuses[id] !== "waiting_approval") this.needsAt[id] = Date.now();
+      this.statuses[id] = event.state;
+    }
     if (event.kind === "background_work") this.helpers[id] = event.agents > 0;
     // A process that ended took its background agents with it.
     if (event.kind === "status" && event.state === "exited") delete this.helpers[id];
@@ -177,6 +195,7 @@ export class AppState {
       this.limits = { ...this.limits, [agent]: { ...this.limits[agent], [event.window]: reading } };
       localStorage.setItem(LIMITS_KEY, JSON.stringify(this.limits));
     }
+    this.trackAsk(id, event);
     // These change the chat's row (title, worktree, pull request).
     if (
       event.kind === "title_changed" ||
@@ -192,6 +211,31 @@ export class AppState {
     const needsYou = event.kind === "approval_request" || event.kind === "worktree_ask";
     if (id !== this.current.sessionId && (event.kind === "turn_ended" || needsYou)) {
       this.unseen[id] = true;
+      this.needsAt[id] = Date.now();
+    }
+  }
+
+  /** Keeps `asks` in step: a question opens, then is answered, skipped by a reply, or withdrawn. */
+  private trackAsk(id: string, event: Envelope["event"]): void {
+    const open = this.asks[id] ?? [];
+    switch (event.kind) {
+      case "worktree_ask":
+      case "site_ask":
+      case "new_chats_ask":
+        if (!open.some((a) => a.id === event.request_id)) {
+          this.asks[id] = [...open, { id: event.request_id, kind: event.kind }];
+          this.needsAt[id] = Date.now();
+        }
+        return;
+      case "worktree_chosen":
+        if (open.length) this.asks[id] = open.filter((a) => a.kind !== "worktree_ask");
+        return;
+      case "site_chosen":
+      case "new_chats_chosen":
+      case "approval_answered":
+      case "approval_cancelled":
+        if (open.length) this.asks[id] = open.filter((a) => a.id !== event.request_id);
+        return;
     }
   }
 
@@ -210,7 +254,8 @@ export class AppState {
 
   dot(sessionId: string): Dot {
     const status = this.statuses[sessionId];
-    if (status === "waiting_approval") return "waiting";
+    // A question waits on the user whether the agent stopped mid-turn or ended its turn to ask.
+    if (status === "waiting_approval" || this.asks[sessionId]?.length) return "waiting";
     if (status === "starting" || status === "working" || this.helpers[sessionId]) return "working";
     return this.unseen[sessionId] ? "unseen" : "idle";
   }
@@ -301,24 +346,68 @@ export class AppState {
     this.chats.delete(chat.sessionId);
   }
 
+  /** Chats being read from the core right now, so two askers share one read. */
+  private loading = new Map<string, Promise<Chat>>();
+
+  /** The chat in memory, read from the core if it wasn't opened since the app started. */
+  private load(sessionId: string): Promise<Chat> {
+    const have = this.chats.get(sessionId);
+    if (have) return Promise.resolve(have);
+    let wait = this.loading.get(sessionId);
+    if (!wait) {
+      wait = loadSession(sessionId)
+        .then((saved) => {
+          const chat = Chat.fromSaved(saved.session, saved.events, saved.live, saved.chat_folder);
+          // Claude may have opened a page while the chat wasn't loaded here.
+          void chat.loadBrowser();
+          this.adopt(chat);
+          return chat;
+        })
+        .finally(() => this.loading.delete(sessionId));
+      this.loading.set(sessionId, wait);
+    }
+    return wait;
+  }
+
+  /** A chat to look at without opening it (the sidebar's peek card); null if it can't be read. */
+  async peek(sessionId: string): Promise<Chat | null> {
+    try {
+      return await this.load(sessionId);
+    } catch {
+      return null;
+    }
+  }
+
+  /** A finished chat the user has seen enough of without opening it. */
+  markRead(sessionId: string): void {
+    delete this.unseen[sessionId];
+  }
+
+  /** Chats waiting on the user or finished unseen, the open one left out; newest first. */
+  get needing(): { session: SessionRow; project: ProjectRow }[] {
+    const out: { session: SessionRow; project: ProjectRow }[] = [];
+    for (const project of this.projects) {
+      for (const session of project.sessions) {
+        if (session.id === this.current.sessionId) continue;
+        const dot = this.dot(session.id);
+        if (dot === "waiting" || dot === "unseen") out.push({ session, project });
+      }
+    }
+    return out.sort((a, b) => (this.needsAt[b.session.id] ?? 0) - (this.needsAt[a.session.id] ?? 0));
+  }
+
   async open(sessionId: string): Promise<void> {
     if (sessionId === this.current.sessionId) return;
     this.problem = "";
     // Its pull requests may have been merged or closed since it was last seen.
     void checkPrs(sessionId).catch(() => {});
-    let chat = this.chats.get(sessionId);
-    if (!chat) {
-      try {
-        const saved = await loadSession(sessionId);
-        chat = Chat.fromSaved(saved.session, saved.events, saved.live, saved.chat_folder);
-        // Claude may have opened a page while the chat wasn't loaded here.
-        void chat.loadBrowser();
-      } catch (e) {
-        this.problem = String(e);
-        void this.refresh();
-        return;
-      }
-      this.adopt(chat);
+    let chat: Chat;
+    try {
+      chat = await this.load(sessionId);
+    } catch (e) {
+      this.problem = String(e);
+      void this.refresh();
+      return;
     }
     const left = this.current;
     this.current = chat;
@@ -379,6 +468,8 @@ export class AppState {
     delete this.statuses[sessionId];
     delete this.helpers[sessionId];
     delete this.unseen[sessionId];
+    delete this.needsAt[sessionId];
+    delete this.asks[sessionId];
     if (this.current.sessionId === sessionId) {
       const target = folder || this.home;
       this.current = this.unsentIn(target) ?? this.blankIn(target);
