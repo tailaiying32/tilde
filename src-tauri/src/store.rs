@@ -452,6 +452,12 @@ impl Store {
                  added_at INTEGER NOT NULL,
                  PRIMARY KEY (project, site)
              );
+             CREATE TABLE IF NOT EXISTS pinned_docs (
+                 project TEXT NOT NULL,
+                 name TEXT NOT NULL,
+                 pinned_at INTEGER NOT NULL,
+                 PRIMARY KEY (project, name)
+             );
              CREATE VIRTUAL TABLE IF NOT EXISTS chat_text USING fts5(
                  body, session_id UNINDEXED, event_id UNINDEXED, role UNINDEXED,
                  tokenize = 'porter unicode61'
@@ -837,6 +843,15 @@ impl Store {
         )
         .map_err(err)?;
         tx.execute("DELETE FROM browser_sites WHERE project = ?1", [from]).map_err(err)?;
+
+        // Its pinned docs, the same way (the docs folder itself moves in `home.rs`).
+        tx.execute(
+            "INSERT OR IGNORE INTO pinned_docs (project, name, pinned_at)
+             SELECT ?2, name, pinned_at FROM pinned_docs WHERE project = ?1",
+            params![from, to],
+        )
+        .map_err(err)?;
+        tx.execute("DELETE FROM pinned_docs WHERE project = ?1", [from]).map_err(err)?;
 
         // Each chat: its worktree's repo, and a word for its agent.
         let note = format!(
@@ -1420,6 +1435,57 @@ impl Store {
             .lock()
             .unwrap()
             .execute("DELETE FROM browser_sites WHERE project = ?1 AND site = ?2", params![project, site])
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    /// The project docs pinned to every chat of a project, by file name in
+    /// its docs folder, in the order pinned. `project`: its main folder.
+    pub fn pinned_docs(&self, project: &str) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT name FROM pinned_docs WHERE project = ?1 ORDER BY pinned_at, name")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([project], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err);
+        rows
+    }
+
+    /// Pins a doc; one already pinned keeps its place.
+    pub fn pin_doc(&self, project: &str, name: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR IGNORE INTO pinned_docs (project, name, pinned_at) VALUES (?1, ?2, ?3)",
+                params![project, name, now_ms()],
+            )
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    pub fn unpin_doc(&self, project: &str, name: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM pinned_docs WHERE project = ?1 AND name = ?2", params![project, name])
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    /// A pinned doc was renamed: its pin follows, in its place. Nothing
+    /// changes for a doc that isn't pinned.
+    pub fn rename_pinned_doc(&self, project: &str, from: &str, to: &str) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE OR REPLACE pinned_docs SET name = ?3 WHERE project = ?1 AND name = ?2",
+                params![project, from, to],
+            )
             .map(|_| ())
             .map_err(err)
     }
@@ -2063,5 +2129,25 @@ mod tests {
         // Newest first, and the title is not a turn.
         assert_eq!(places, [(3, "user"), (1, "agent"), (1, "user")]);
         assert!(store.search_in_chat("s1", &words("zebra")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pinned_docs_keep_their_order_and_follow_a_rename() {
+        let store = Store::in_memory();
+        for name in ["TODO.md", "plan.md", "TODO.md"] {
+            store.pin_doc("/w/app", name).unwrap();
+        }
+        store.pin_doc("/w/other", "theirs.md").unwrap();
+        assert_eq!(store.pinned_docs("/w/app").unwrap().len(), 2, "pinned once");
+
+        store.rename_pinned_doc("/w/app", "TODO.md", "later.md").unwrap();
+        store.rename_pinned_doc("/w/app", "not-pinned.md", "x.md").unwrap();
+        let mut pinned = store.pinned_docs("/w/app").unwrap();
+        pinned.sort();
+        assert_eq!(pinned, ["later.md", "plan.md"]);
+
+        store.unpin_doc("/w/app", "plan.md").unwrap();
+        assert_eq!(store.pinned_docs("/w/app").unwrap(), ["later.md"]);
+        assert_eq!(store.pinned_docs("/w/other").unwrap(), ["theirs.md"]);
     }
 }

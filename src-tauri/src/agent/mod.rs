@@ -109,10 +109,10 @@ pub struct SpawnOptions {
     /// Tools the app itself offers this chat (the side panel's browser and
     /// terminal), one group per server.
     pub tools: Vec<AppTools>,
-    /// The chat's notes file, which the user writes in the side panel. The
-    /// agent is told where it is and may read it, and a main chat may write
-    /// it too; it may not exist yet.
-    pub notes: Option<PathBuf>,
+    /// The chat's own folder, where its docs go (the agent's and the ones
+    /// the user starts in the side panel). The agent is told where it is and
+    /// may read it, and a main chat may write there too.
+    pub chat_folder: Option<PathBuf>,
     /// The docs folder of the chat's project, in the app's home folder: where
     /// a doc saved to the project goes, shared by all the project's chats.
     /// The agent is told where it is and may read it, and a main chat may
@@ -167,26 +167,20 @@ making a new one. Read a note when its line looks relevant. The index now:\n{ind
     )
 }
 
-/// Where the chat's notes are, for the agent's instructions. Read only when the
-/// user mentions them, so nothing changes from turn to turn. `writable`: a main
-/// chat may change them when asked; a side chat can't change files.
+/// Where the chat's docs are, for the agent's instructions. `writable`: a
+/// main chat writes docs there; a side chat can't change files.
 /// `project_docs` is where the project's saved docs are.
-pub fn notes_instruction(notes: &Path, project_docs: Option<&Path>, writable: bool) -> String {
-    let rule = if writable {
-        "The user sees it in the app's side panel and may edit it at any time. Read it when they \
-mention their notes. Write to it when they ask you to put something in their notes: read it first, \
-then change only what they asked for and keep the rest of their text."
-    } else {
-        "Read it when they mention their notes. Don't write to it."
-    };
-    let notes_line = format!(
-        "The user keeps notes for this chat in {} (markdown; it may not exist yet). {rule}",
-        notes.display()
+pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bool) -> String {
+    if writable {
+        return docs_rule(folder, project_docs);
+    }
+    let own = format!(
+        "This chat's docs (markdown files) are in {}. Read them when the user mentions them. Don't write to them.",
+        folder.display()
     );
-    match (notes.parent().filter(|_| writable), project_docs) {
-        (Some(folder), _) => format!("{notes_line} {}", docs_rule(folder, project_docs)),
-        (None, Some(docs)) => format!("{notes_line} The project's saved docs are in {}.", docs.display()),
-        (None, None) => notes_line,
+    match project_docs {
+        Some(docs) => format!("{own} The project's saved docs are in {}.", docs.display()),
+        None => own,
     }
 }
 
@@ -209,13 +203,16 @@ the repo itself only when the user asks for that in so many words.",
             .to_string(),
     };
     format!(
-        "That folder, {}, is this chat's own and sits outside the project. When you write something \
+        "The folder {} is this chat's own and sits outside the project. When you write something \
 for the user to read or keep (notes, a write-up, a summary, a draft, a report, a doc), write it there as \
-a new markdown file named for what it holds (say, project-notes.md) instead of in the chat. It opens by itself as a tab \
+a new markdown file named for what it holds (say, project-notes.md) instead of in the chat. Start every \
+doc with a `# Title` line: the app shows that heading as the doc's name, and the file name is only a \
+fallback. It opens by itself as a tab \
 in the app's docs panel. Reply with one short line that links the file by its full path, written as \
-[name](<full path>) so spaces work; clicking it shows the tab. Never put such a write-up in \
-notes.md, even when the user calls it notes: notes.md is only for when they say to put something in \
-their notes (\"my notes\", \"your notes\" meaning theirs). In this app \"docs\", \"the docs\" and \"the docs panel\" mean these tabs, never an online docs \
+[name](<full path>) so spaces work; clicking it shows the tab. The user can also start docs there \
+themselves and edit any doc at any time, so read a doc again before you change it, and change only what \
+they asked for. When they say \"my notes\" or \"put this in my notes\", they mean the doc the side panel \
+is showing (the app tells you which); if none is showing, write a new doc. In this app \"docs\", \"the docs\" and \"the docs panel\" mean these tabs, never an online docs \
 service, so \"put it in the docs\" means write it here. Answers, discussion and status updates stay in \
 the chat. Change a doc later with your edit tool, not shell commands. These files need no worktree. \
 {saving}",

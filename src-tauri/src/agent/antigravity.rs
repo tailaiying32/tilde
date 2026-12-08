@@ -85,7 +85,7 @@ impl AgentAdapter for AntigravityAdapter {
         // outside the project: added to the workspace so the agent may write
         // there without being turned away.
         let mut args = vec!["acp".to_string()];
-        let notes_dir = opts.notes.as_deref().and_then(Path::parent);
+        let notes_dir = opts.chat_folder.as_deref();
         for dir in [notes_dir, opts.project_docs.as_deref(), opts.memory.as_deref()].into_iter().flatten() {
             args.extend(["--add-dir".to_string(), dir.display().to_string()]);
         }

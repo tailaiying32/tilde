@@ -1,7 +1,8 @@
 // The tab keys, the same in every panel view that has tabs: Cmd+T opens a
 // tab, Cmd+W closes the one on show, Cmd+Shift+[ and ] step through them.
-// They act on the view that has the keys (the terminal, a side chat, or the
-// browser, a clicked page included), never on one the cursor isn't in. With
+// They act on the view that has the keys (the terminal, a side chat, the
+// docs, or the browser, a clicked page included), never on one the cursor
+// isn't in. In the docs, Cmd+T starts an untitled doc in the chat. With
 // none, Cmd+W closes the window as in any Mac app, and the rest do nothing.
 //
 // On a Mac they come from the app menu (see TAB_KEYS in lib.rs), which hears
@@ -14,7 +15,7 @@ import { terminals } from "./terminals.svelte";
 
 export const MAC = /Mac/.test(navigator.userAgent);
 
-type Owner = "terminal" | "side" | "browser" | "info";
+type Owner = "terminal" | "side" | "browser" | "info" | "docs";
 
 /** Which tabbed view has the keys, if any. */
 function owner(chat: Chat): Owner | null {
@@ -23,6 +24,7 @@ function owner(chat: Chat): Owner | null {
   const at = document.activeElement;
   if (chat.panelView === "side" && at?.closest("[data-tabs='side']")) return "side";
   if (chat.panelView === "info" && at?.closest("[data-tabs='info']")) return "info";
+  if (chat.panelView === "docs" && at?.closest("[data-tabs='docs']")) return "docs";
   if (chat.panelView === "browser") {
     // A page the user clicked into holds the keys outside this document.
     if (at?.closest("[data-tabs='browser']") || !document.hasFocus()) return "browser";
@@ -51,6 +53,14 @@ export function tabKey(chat: Chat, action: TabAction): void {
       if (action === "new") void chat.newBrowserTab();
       else if (action === "close") void chat.closeBrowserTab();
       else chat.stepBrowserTab(action === "prev" ? -1 : 1);
+      return;
+    }
+    case "docs": {
+      // (A pinned doc's tab, and a waiting plan's, stay: `closeTab` leaves them.)
+      if (action === "new") void chat.newDoc();
+      else if (action === "close") {
+        if (chat.activeTab) chat.closeTab(chat.activeTab);
+      } else chat.stepDoc(action === "prev" ? -1 : 1);
       return;
     }
     case "info": {

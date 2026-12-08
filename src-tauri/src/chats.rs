@@ -306,7 +306,7 @@ pub fn tool_line(name: &str, input: &Value) -> String {
 }
 
 /// Whether a tool call wrote a markdown file that counts as one of the
-/// chat's docs: not its notes, not an agent's own plan file.
+/// chat's docs: not an agent's own plan file.
 fn doc_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
     if !matches!(name, "Write" | "Edit" | "MultiEdit") {
         return None;
@@ -314,7 +314,7 @@ fn doc_path<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
     let path = input["file_path"].as_str()?;
     let lower = path.to_lowercase();
     let markdown = lower.ends_with(".md") || lower.ends_with(".markdown");
-    let own = base_name(path) != "notes.md" && !path.contains("/.claude/plans/");
+    let own = !path.contains("/.claude/plans/");
     (markdown && own).then_some(path)
 }
 
@@ -781,8 +781,6 @@ mod tests {
             result("w1", false),
             tool("w2", "Edit", json!({ "file_path": path(&report) })),
             result("w2", false),
-            tool("w3", "Write", json!({ "file_path": "/x/notes/abc/notes.md" })),
-            result("w3", false),
             tool("w4", "Write", json!({ "file_path": "/Users/me/.claude/plans/a-plan.md" })),
             result("w4", false),
             tool("w5", "Write", json!({ "file_path": "/x/failed.md" })),

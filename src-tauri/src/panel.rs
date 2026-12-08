@@ -14,11 +14,11 @@ pub const SERVER: &str = "tilde_panel";
 
 /// The line added to the agent's instructions.
 pub const INSTRUCTION: &str = "When the user asks to see, show, open or pull up something the side \
-panel can show (a markdown file, the plan, their notes, the browser, the terminal, chat info, changes), \
+panel can show (a markdown file or doc, the plan, the browser, the terminal, chat info, changes), \
 open it with the tilde_panel show tool instead of pasting it into the chat or only linking it.";
 
 /// The views the tool can open besides a file.
-const VIEWS: [&str; 6] = ["notes", "plan", "browser", "terminal", "info", "changes"];
+const VIEWS: [&str; 5] = ["plan", "browser", "terminal", "info", "changes"];
 
 /// Runs the group's one tool for a chat.
 pub fn call(out: &Out, chat_id: &str, tool: &str, args: &Value) -> Result<Vec<Value>, String> {
@@ -54,7 +54,7 @@ pub fn tools() -> Value {
             "name": "show",
             "description": "Open something in the side panel beside the chat, opening the panel if it is \
 hidden. Use it when the user asks to see, show, open or pull up something: give `path` for a markdown file \
-(it opens as a tab), or `view` for one of the panel's views: notes (the user's notes for this chat), plan \
+(it opens as a tab), or `view` for one of the panel's views: plan \
 (the latest plan), browser, terminal, info (chat info: context, tasks, subagents), or changes (git diff viewer). Other files don't show \
 in the panel; link them instead.",
             "inputSchema": {

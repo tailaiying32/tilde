@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::{
     AgentAdapter, AppTools, EventSink, ImagePayload, RunningAgent, SIDE_INSTRUCTION, SideCopy, SideOptions, SpawnOptions, job,
-    notes_instruction, preferences_instruction,
+    docs_instruction, preferences_instruction,
 };
 use crate::events::{AgentEvent, ApprovalKind, BackgroundTask, Block, CommandInfo, ContextPart, Decision, ModelInfo, SessionState};
 
@@ -154,7 +154,7 @@ fn launch_settings(opts: &SpawnOptions) -> String {
     let mut permissions = json!({ "deny": deny });
     let mut allow: Vec<String> = opts.tools.iter().map(|t| format!("mcp__{}", t.server)).collect();
     // The chat's own folder, its project's docs folder and its project's memory.
-    let notes = opts.notes.as_deref().and_then(Path::parent);
+    let notes = opts.chat_folder.as_deref();
     for folder in notes.into_iter().chain(opts.project_docs.as_deref()).chain(opts.memory.as_deref()) {
         allow.push(format!("Edit(/{}/**)", folder.display()));
     }
@@ -205,10 +205,10 @@ fn apply_plan_edit(input: &mut Value, plan: Option<String>) {
     }
 }
 
-/// Read access to the folder holding the chat's notes, without asking (tested
+/// Read access to the chat's own folder and the project's docs, without asking (tested
 /// on CLI 2.1.322, in default mode and with a side chat's read-only tools).
-fn notes_access(notes: &Path, project_docs: Option<&Path>) -> Vec<String> {
-    let folders = notes.parent().into_iter().chain(project_docs);
+fn docs_access(folder: &Path, project_docs: Option<&Path>) -> Vec<String> {
+    let folders = std::iter::once(folder).chain(project_docs);
     folders.flat_map(|folder| ["--add-dir".to_string(), folder.display().to_string()]).collect()
 }
 
@@ -246,10 +246,10 @@ fn launch_args(opts: &SpawnOptions) -> Vec<String> {
             instructions.push_str(&tools.instruction);
         }
     }
-    if let Some(notes) = &opts.notes {
-        args.extend(notes_access(notes, opts.project_docs.as_deref()));
+    if let Some(folder) = &opts.chat_folder {
+        args.extend(docs_access(folder, opts.project_docs.as_deref()));
         instructions.push_str("\n\n");
-        instructions.push_str(&notes_instruction(notes, opts.project_docs.as_deref(), true));
+        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), true));
         instructions.push(' ');
         instructions.push_str(CLAUDE_DOCS_INSTRUCTION);
     }
@@ -313,10 +313,10 @@ fn side_args(opts: &SpawnOptions, side: &SideOptions) -> Vec<String> {
         args.extend(["--settings".to_string(), memory_settings(memory)]);
         args.extend(["--add-dir".to_string(), memory.display().to_string()]);
     }
-    if let Some(notes) = &opts.notes {
-        args.extend(notes_access(notes, opts.project_docs.as_deref()));
+    if let Some(folder) = &opts.chat_folder {
+        args.extend(docs_access(folder, opts.project_docs.as_deref()));
         instructions.push_str("\n\n");
-        instructions.push_str(&notes_instruction(notes, opts.project_docs.as_deref(), false));
+        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), false));
     }
     if let Some(preferences) = &opts.preferences {
         instructions.push_str("\n\n");
@@ -1758,7 +1758,7 @@ mod tests {
                 effort: effort.map(str::to_owned),
                 side: None,
                 tools: Vec::new(),
-                notes: None,
+                chat_folder: None,
                 project_docs: None,
                 memory: None,
                 preferences: None,
@@ -1783,7 +1783,7 @@ mod tests {
             effort: None,
             side: None,
             tools: Vec::new(),
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1831,7 +1831,7 @@ mod tests {
             effort: None,
             side: None,
             tools: vec![echo_tools()],
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1861,7 +1861,7 @@ mod tests {
             effort: None,
             side: None,
             tools: vec![echo_tools(), more],
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1896,7 +1896,7 @@ mod tests {
             effort: None,
             side: None,
             tools: vec![chats],
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1910,7 +1910,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_and_its_side_chat_may_read_the_notes() {
+    fn a_chat_and_its_side_chat_may_read_the_chats_docs() {
         let opts = |side: Option<SideOptions>| SpawnOptions {
             binary: "claude".into(),
             project_path: "/work".into(),
@@ -1920,7 +1920,7 @@ mod tests {
             effort: None,
             side,
             tools: Vec::new(),
-            notes: Some("/data/notes/chat-1/notes.md".into()),
+            chat_folder: Some("/data/notes/chat-1".into()),
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1929,7 +1929,8 @@ mod tests {
         for args in [launch_args(&opts(None)), launch_args(&opts(Some(SideOptions::default())))] {
             assert!(args.windows(2).any(|w| w == ["--add-dir", "/data/notes/chat-1"]));
             let at = args.iter().position(|a| a == "--append-system-prompt").unwrap();
-            assert!(args[at + 1].contains("/data/notes/chat-1/notes.md"));
+            assert!(args[at + 1].contains("/data/notes/chat-1"));
+            assert!(!args[at + 1].contains("chat-1/notes.md"), "there is no notes file any more");
         }
     }
 
@@ -1944,7 +1945,7 @@ mod tests {
             effort: None,
             side,
             tools: Vec::new(),
-            notes: Some("/home/projects/-work/chats/chat-1/notes.md".into()),
+            chat_folder: Some("/home/projects/-work/chats/chat-1".into()),
             project_docs: Some("/home/projects/-work/docs".into()),
             memory: None,
             preferences: None,
@@ -1973,7 +1974,7 @@ mod tests {
     }
 
     #[test]
-    fn a_chat_may_write_its_notes_without_asking_but_a_side_chat_may_not() {
+    fn a_chat_may_write_its_docs_without_asking_but_a_side_chat_may_not() {
         let opts = |side: Option<SideOptions>| SpawnOptions {
             binary: "claude".into(),
             project_path: "/work".into(),
@@ -1983,7 +1984,7 @@ mod tests {
             effort: None,
             side,
             tools: Vec::new(),
-            notes: Some("/data/notes/chat-1/notes.md".into()),
+            chat_folder: Some("/data/notes/chat-1".into()),
             project_docs: None,
             memory: None,
             preferences: None,
@@ -1995,20 +1996,22 @@ mod tests {
         let settings: Value = serde_json::from_str(&arg_after(&main, "--settings").unwrap()).unwrap();
         assert_eq!(settings["permissions"]["allow"], json!(["Edit(//data/notes/chat-1/**)"]));
         let prompt = arg_after(&main, "--append-system-prompt").unwrap();
-        assert!(prompt.contains("Write to it when they ask"));
-        assert!(prompt.contains("That folder, /data/notes/chat-1, is this chat's own"));
+        assert!(prompt.contains("The folder /data/notes/chat-1 is this chat's own"));
+        assert!(prompt.contains("Start every doc with a `# Title` line"));
+        assert!(prompt.contains("they mean the doc the side panel is showing"));
         assert!(prompt.contains("\"put it in the docs\" means write it here"));
         assert!(prompt.contains(CLAUDE_DOCS_INSTRUCTION));
 
         let side = launch_args(&opts(Some(SideOptions::default())));
         assert!(arg_after(&side, "--settings").is_none());
         let prompt = arg_after(&side, "--append-system-prompt").unwrap();
-        assert!(prompt.contains("Don't write to it."));
-        assert!(!prompt.contains("That folder"), "a side chat can't write docs");
+        assert!(prompt.contains("This chat's docs (markdown files) are in /data/notes/chat-1."));
+        assert!(prompt.contains("Don't write to them."));
+        assert!(!prompt.contains("is this chat's own"), "a side chat can't write docs");
         assert!(!prompt.contains(CLAUDE_DOCS_INSTRUCTION));
     }
 
-    /// A chat with nothing extra: no tools, notes, docs folder or memory.
+    /// A chat with nothing extra: no tools, chat folder, docs folder or memory.
     fn bare_options() -> SpawnOptions {
         SpawnOptions {
             binary: "claude".into(),
@@ -2019,7 +2022,7 @@ mod tests {
             effort: None,
             side: None,
             tools: Vec::new(),
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -2074,8 +2077,8 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
 
     #[test]
     fn claude_docs_is_off_in_every_main_chat() {
-        for (tools, notes) in [(Vec::new(), None), (vec![echo_tools()], Some(Path::new("/data/notes/c/notes.md")))] {
-            let opts = SpawnOptions { tools, notes: notes.map(Into::into), ..bare_options() };
+        for (tools, notes) in [(Vec::new(), None), (vec![echo_tools()], Some(Path::new("/data/notes/c")))] {
+            let opts = SpawnOptions { tools, chat_folder: notes.map(Into::into), ..bare_options() };
             let settings: Value = serde_json::from_str(&launch_settings(&opts)).unwrap();
             assert_eq!(settings["deniedMcpServers"], json!([{ "serverName": "claude.ai Claude Docs" }]));
             let deny = settings["permissions"]["deny"].as_array().unwrap();
@@ -2303,7 +2306,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
             effort: None,
             side: None,
             tools: Vec::new(),
-            notes: None,
+            chat_folder: None,
             project_docs: None,
             memory: None,
             preferences: None,
@@ -2781,7 +2784,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                     first: true,
                 }),
                 tools: Vec::new(),
-                notes: None,
+                chat_folder: None,
                 project_docs: None,
                 memory: None,
                 preferences: None,

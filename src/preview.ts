@@ -5,6 +5,7 @@
 import { mount } from "svelte";
 import { dropFiles, type AgentEvent, type AgentId, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
 import App from "./App.svelte";
+import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./lib/state/docTitle";
 
 type Callback = (message: unknown) => void;
 const callbacks = new Map<number, Callback>();
@@ -838,7 +839,7 @@ const docsByPath = new Map<string, string>();
 
 /** A project's folder in the app's home folder, named from its path as the core names it. */
 const projectHome = (project: string) => `${home}/.tilde/projects/${project.replace(/[^A-Za-z0-9]/g, "-")}`;
-/** A chat's own folder: its notes and docs, under its project. */
+/** A chat's own folder: its docs, under its project. */
 const chatFolder = (project: string, chatId: string) => `${projectHome(project)}/chats/${chatId}`;
 const projectOf = (chatId: string) =>
   [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === chatId)?.project_path ?? `${home}/code/tilde`;
@@ -846,12 +847,11 @@ const projectOf = (chatId: string) =>
 /** Side chats that have answered once, so "@gone" can play a deleted copy (see side_send). */
 const sidesAnswered = new Set<string>();
 
-const notesByChat = new Map<string, string>([
-  [
-    "planning",
-    "## Idle timeout\n\n- Five minutes feels right, but **measure** first.\n- Background work must never be cut off.\n\nSee [the plan file](../PLAN.md).",
-  ],
-]);
+/** Notes from before docs took their place: the "planning" chat has some, shown as a doc. */
+const OLD_NOTES =
+  "## Idle timeout\n\n- Five minutes feels right, but **measure** first.\n- Background work must never be cut off.\n\nSee [the plan file](../PLAN.md).";
+/** Each project's pinned docs, by path, in the order pinned. */
+const pinnedByProject = new Map<string, string[]>();
 
 let previewConnected: AgentId[] = ["claude-code", "codex", "antigravity"];
 function previewSetup() {
@@ -1047,9 +1047,6 @@ const commands: Record<string, (args: Args) => unknown> = {
   },
   side_end: () => undefined,
   side_end_all: () => undefined,
-  // Notes live in memory here; the "planning" chat starts with some.
-  read_notes: (args) => notesByChat.get(String(args.chatId)) ?? "",
-  write_notes: (args) => void notesByChat.set(String(args.chatId), String(args.text)),
   answer_approval: (args) =>
     String(args.requestId).startsWith("plan-") ? void afterPlan(args.sessionId, args.decision) : finish(args.sessionId),
   // The waiting plan goes to another agent: answered first, then the switch.
@@ -1299,7 +1296,10 @@ const commands: Record<string, (args: Args) => unknown> = {
       `# ${path.split("/").pop()}\n\nRead from \`${path}\` on disk.\n\nA [link back](../PLAN.md) opens the plan file.`
     );
   },
-  write_doc: (args: Args) => void docsByPath.set(String(args.path), String(args.text)),
+  write_doc: (args: Args) => {
+    if (goneDocs.has(String(args.path))) throw "That file doesn't exist any more.";
+    docsByPath.set(String(args.path), String(args.text));
+  },
   read_preferences: () => preferences,
   write_preferences: (args: Args) => void (preferences = String(args.text)),
   relocate_project: (args: Args) => {
@@ -1322,26 +1322,66 @@ const commands: Record<string, (args: Args) => unknown> = {
     emit(String(args.chatId), { kind: "doc_saved", from, to });
     return to;
   },
-  save_notes_to_project: (args: Args) => {
-    const chatId = String(args.chatId);
-    const from = `${chatFolder(String(args.project), chatId)}/notes.md`;
-    const to = `${projectHome(String(args.project))}/docs/notes.md`;
-    docsByPath.set(to, notesByChat.get(chatId) ?? "");
-    notesByChat.delete(chatId);
-    emit(chatId, { kind: "doc_saved", from, to });
-    return to;
-  },
   // The docs menu: docs in `docsByPath` under the chat's folder or the project's docs folder.
   list_docs: (args: Args) => {
     const project = String(args.project) || projectOf(String(args.chatId));
     seedDocs(project, String(args.chatId));
     const inside = (folder: string) =>
       [...docsByPath.keys()]
-        .filter((path) => path.startsWith(`${folder}/`) && !path.slice(folder.length + 1).includes("/") && !path.endsWith("/notes.md"))
-        .map((path) => ({ path, name: path.split("/").pop()!, modified: docTimes.get(path) ?? 0 }))
+        .filter((path) => path.startsWith(`${folder}/`) && !path.slice(folder.length + 1).includes("/"))
+        .filter((path) => !(isUntitled(path) && isBlankDoc(docsByPath.get(path) ?? "")))
+        .map((path) => docEntry(project, path))
         .sort((a, b) => b.modified - a.modified);
     return { chat: inside(chatFolder(project, String(args.chatId))), project: inside(`${projectHome(project)}/docs`) };
   },
+  create_doc: (args: Args) => {
+    const project = String(args.project) || projectOf(String(args.chatId));
+    const folder = args.group === "project" ? `${projectHome(project)}/docs` : chatFolder(project, String(args.chatId));
+    const path = freePath(folder, "untitled");
+    docsByPath.set(path, NEW_DOC);
+    goneDocs.delete(path);
+    docTimes.set(path, Date.now());
+    return path;
+  },
+  name_doc: (args: Args) => {
+    const from = String(args.path);
+    const stem = String(args.title)
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean)
+      .join("-");
+    if (!isUntitled(from) || !stem || isUntitled(`${stem}.md`)) return from;
+    const to = freePath(from.slice(0, from.lastIndexOf("/")), stem);
+    moveDoc(from, to);
+    emit(String(args.chatId), { kind: "doc_saved", from, to });
+    return to;
+  },
+  discard_doc: (args: Args) => {
+    const path = String(args.path);
+    if (!isUntitled(path) || !isBlankDoc(docsByPath.get(path) ?? "")) return false;
+    docsByPath.delete(path);
+    goneDocs.add(path);
+    return true;
+  },
+  pin_doc: (args: Args) => {
+    const project = String(args.project) || projectOf(String(args.chatId));
+    let path = String(args.path);
+    if (!path.startsWith(`${projectHome(project)}/docs/`)) {
+      const to = freePath(`${projectHome(project)}/docs`, path.split("/").pop()!.replace(/\.(md|markdown)$/i, ""));
+      moveDoc(path, to);
+      emit(String(args.chatId), { kind: "doc_saved", from: path, to });
+      path = to;
+    }
+    const pinned = pinnedByProject.get(project) ?? [];
+    if (!pinned.includes(path)) pinnedByProject.set(project, [...pinned, path]);
+    return path;
+  },
+  unpin_doc: (args: Args) => void unpin(String(args.path)),
+  pinned_docs: (args: Args) => {
+    const project = String(args.project);
+    return (pinnedByProject.get(project) ?? []).filter((path) => docsByPath.has(path)).map((path) => docEntry(project, path));
+  },
+  chat_folder: (args: Args) => chatFolder(projectOf(String(args.chatId)), String(args.chatId)),
   rename_doc: (args: Args) => {
     const from = String(args.path);
     let name = String(args.name).trim();
@@ -1351,22 +1391,48 @@ const commands: Record<string, (args: Args) => unknown> = {
     if (to === from) return from;
     if ([...docsByPath.keys()].some((p) => p.toLowerCase() === to.toLowerCase() && p !== from)) throw `There's already a doc named ${name}.`;
     moveDoc(from, to);
+    for (const [project, pinned] of pinnedByProject) pinnedByProject.set(project, pinned.map((p) => (p === from ? to : p)));
     emit(String(args.chatId), { kind: "doc_saved", from, to });
     return to;
   },
   move_doc_to_chat: (args: Args) => {
     const from = String(args.path);
     const to = `${chatFolder(String(args.project), String(args.chatId))}/${from.split("/").pop()}`;
+    unpin(from);
     moveDoc(from, to);
     emit(String(args.chatId), { kind: "doc_saved", from, to });
     return to;
   },
   delete_doc: (args: Args) => {
     const path = String(args.path);
+    unpin(path);
     docsByPath.delete(path);
     goneDocs.add(path);
   },
 };
+
+/** A doc as the docs menu lists it. */
+function docEntry(project: string, path: string) {
+  return {
+    path,
+    name: path.split("/").pop()!,
+    title: docTitle(docsByPath.get(path) ?? ""),
+    modified: docTimes.get(path) ?? 0,
+    pinned: (pinnedByProject.get(project) ?? []).includes(path),
+  };
+}
+
+/** `<folder>/<stem>.md`, or `-2`, `-3`... when a doc has that name. */
+function freePath(folder: string, stem: string): string {
+  for (let n = 1; ; n++) {
+    const path = `${folder}/${n === 1 ? stem : `${stem}-${n}`}.md`;
+    if (![...docsByPath.keys()].some((p) => p.toLowerCase() === path.toLowerCase())) return path;
+  }
+}
+
+function unpin(path: string) {
+  for (const [project, pinned] of pinnedByProject) pinnedByProject.set(project, pinned.filter((p) => p !== path));
+}
 
 /** When each doc last changed, for the docs menu's order. */
 const docTimes = new Map<string, number>();
@@ -1385,7 +1451,8 @@ function seedDocs(project: string, chatId: string) {
   };
   put(`${chatFolder(project, chatId)}/memory-notes.md`, "# Memory notes\n\nWhat each part holds.", 5);
   put(`${chatFolder(project, chatId)}/pr-badge-timing.md`, "# PR badge timing\n\nWhen the badge checks.", 50);
-  put(`${projectHome(project)}/docs/TODO.md`, "# To-do\n\n- [ ] Docs menu", 20);
+  if (chatId === "planning") put(`${chatFolder(project, chatId)}/notes.md`, OLD_NOTES, 90);
+  put(`${projectHome(project)}/docs/TODO.md`, "- [ ] Docs menu\n- [ ] Pinned docs", 20);
   put(`${projectHome(project)}/docs/ADE chat search and memory.md`, "# ADE chat search and memory", 2000);
 }
 

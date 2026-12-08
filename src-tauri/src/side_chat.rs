@@ -29,7 +29,7 @@ use crate::agent::ImagePayload;
 use crate::events::{AgentEvent, Envelope, SessionState};
 use crate::home::Home;
 use crate::notes::Notes;
-use crate::sessions::{Out, configured_idle, notes_for, project_docs_for};
+use crate::sessions::{Out, configured_idle, chat_folder_for, project_docs_for};
 use crate::store::Store;
 
 /// Longest tool result kept in memory, as for chats.
@@ -273,7 +273,7 @@ impl SideChats {
                         effort,
                         side: Some(side),
                         tools,
-                        notes: notes_for(&self.0.notes, chat_id),
+                        chat_folder: chat_folder_for(&self.0.notes, chat_id),
                         project_docs: project_docs_for(&self.0.notes, chat_id),
                         memory: self.0.notes.project_memory(chat_id),
                         preferences: self.0.notes.preferences(),

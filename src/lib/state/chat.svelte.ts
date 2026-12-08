@@ -29,12 +29,17 @@ import {
   readDoc,
   saveDocToProject,
   listDocs,
+  chatFolder,
+  createDoc,
+  discardDoc,
+  nameDoc,
+  pinDoc,
+  unpinDoc,
+  type DocGroup,
   renameDoc,
   moveDocToChat,
   deleteDoc,
   type DocEntry,
-  saveNotesToProject,
-  readNotes,
   sendMessage,
   sideEnd,
   sideInterrupt,
@@ -65,7 +70,6 @@ import {
   type WorktreeChoice,
   type WorktreeStatus,
   writeDoc,
-  writeNotes,
   withdrawMessage,
   CLAUDE,
   agentLabel,
@@ -76,10 +80,12 @@ import {
 } from "../ipc";
 import { agentModes, defaultMode, modeFor, modelName } from "../models";
 import { FILE_LINK, fileWord, linkable, toLinks, type FileRef } from "../chat/files";
-import { chatsTool, currentToolName, docPath, planOf, showsOutput, textAfter, type ToolCall } from "../tools";
+import { baseName, chatsTool, currentToolName, docPath, planOf, showsOutput, textAfter, type ToolCall } from "../tools";
 import { ChatInfo } from "./chatInfo.svelte";
 import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
+import { pins } from "./pins.svelte";
+import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./docTitle";
 
 /** What the side panel shows. */
 export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
@@ -179,8 +185,6 @@ export type DocTab = { path: string; text: string; /** Its tab was closed; the t
 
 /** The plan's tab in the side panel. Documents use their file path. */
 export const PLAN_TAB = "plan";
-/** The chat's notes tab, always first in docs. Paths are absolute, so no clash. */
-export const NOTES_TAB = "notes";
 
 /** The `[image n]` words in a text, in order. */
 export const IMAGE_WORD = /\[image (\d+)\]/g;
@@ -342,6 +346,7 @@ export class Chat {
       if (chat.isChatDoc(doc.path) || chat.wasSaved(doc.path)) void chat.refreshDoc(doc.path);
     }
     void chat.showProjectDocs();
+    void chat.showOwnDocs();
     chat.mode = row.mode as Mode;
     chat.modelChoice = row.model;
     chat.effortChoice = row.effort ?? "default";
@@ -463,9 +468,9 @@ export class Chat {
     return this.sides.find((s) => s.sessionId === this.sideShown) ?? this.sides.at(-1) ?? null;
   }
   /**
-   * Something besides the notes: a plan, a document, the side chat or the
-   * browser. Closing one of those closes the panel when nothing else is left,
-   * rather than leaving it on the notes.
+   * Something the chat itself has open: a plan, a document, the side chat or
+   * the browser (not a pinned doc, which every chat has). Closing one of
+   * those closes the panel when nothing else is left.
    */
   get hasPanelWork(): boolean {
     return this.planTab || this.openDocs.length > 0 || this.side !== null || this.browserOn || this.terminalOn;
@@ -691,14 +696,48 @@ export class Chat {
     return this.plan !== null && !this.planClosed;
   }
 
-  /** Documents whose tab is showing. */
+  /** Documents whose tab is showing, besides the pinned ones (which come first in the row). */
   get openDocs(): DocTab[] {
-    return this.docs.filter((doc) => !doc.closed);
+    return this.docs.filter((doc) => !doc.closed && !this.isPinned(doc.path));
   }
 
   /**
-   * A document's tab dragged to place `to` among the open ones (after notes
-   * and plan, which stay put). Not saved: a reloaded chat lists them in the
+   * The project's pinned docs, in the order pinned: each has a tab in every
+   * chat of the project, first in the row, that can't be closed.
+   */
+  get pinned(): DocEntry[] {
+    return this.owner ? this.owner.pinned : pins.of(this.projectPath.trim());
+  }
+
+  isPinned(path: string): boolean {
+    return this.pinned.some((doc) => doc.path === path);
+  }
+
+  /**
+   * Gives each pinned doc its text, read from disk. Its tab entry counts as
+   * closed, so a doc that is unpinned elsewhere leaves this chat's row.
+   */
+  loadPinned(): void {
+    if (this.owner) return this.owner.loadPinned();
+    for (const { path } of this.pinned) {
+      if (this.docs.some((d) => d.path === path)) continue;
+      this.docs.push({ path, text: "", closed: true });
+      void this.refreshDoc(path);
+    }
+  }
+
+  /** A doc's name as the app shows it: its first heading, else its file name. */
+  docLabel(path: string): string {
+    const doc = this.docs.find((d) => d.path === path);
+    const title = doc?.text ? docTitle(doc.text) : (this.pinned.find((d) => d.path === path)?.title ?? null);
+    if (title) return title;
+    const name = baseName(path);
+    return isUntitled(path) ? "untitled" : name;
+  }
+
+  /**
+   * A document's tab dragged to place `to` among the open ones (after the
+   * pinned docs and the plan, which stay put). Not saved: a reloaded chat lists them in the
    * order first written again, as it brings closed ones back.
    */
   moveDoc(path: string, to: number): void {
@@ -712,73 +751,62 @@ export class Chat {
     this.docs = rest;
   }
 
-  /**
-   * The notes tab was closed. The docs menu, or the agent writing the notes,
-   * brings it back.
-   */
-  notesClosed = $state(false);
-
-  get notesTab(): boolean {
-    return !this.notesClosed;
-  }
-
   get tabCount(): number {
-    return (this.notesTab ? 1 : 0) + (this.planTab ? 1 : 0) + this.openDocs.length;
+    return this.pinned.length + (this.planTab ? 1 : 0) + this.openDocs.length;
   }
 
   /**
-   * The tab on show: the chosen one if it still exists, else the plan, else the
-   * notes, else the first doc. The notes tab sits first in the row, but a
-   * waiting plan comes first. With every tab closed, "": the docs view is
-   * empty but for its menu.
+   * The tab on show: the chosen one if it still exists, else the plan, else
+   * the first pinned doc, else the first doc. With every tab closed, "": the
+   * docs view is empty but for its menu.
    */
   get activeTab(): string {
-    if (this.panelTab === NOTES_TAB && this.notesTab) return NOTES_TAB;
     if (this.panelTab === PLAN_TAB && this.planTab) return PLAN_TAB;
-    if (this.openDocs.some((doc) => doc.path === this.panelTab)) return this.panelTab;
+    if (this.isPinned(this.panelTab) || this.openDocs.some((doc) => doc.path === this.panelTab)) return this.panelTab;
     if (this.planTab) return PLAN_TAB;
-    if (this.notesTab) return NOTES_TAB;
-    return this.openDocs[0]?.path ?? "";
+    return this.pinned[0]?.path ?? this.openDocs[0]?.path ?? "";
   }
 
-  // ---- Notes ----
-  /** The chat's notes; null until first read. Saved in the core, outside the repo. */
-  notes = $state<string | null>(null);
-  private notesLoading: Promise<void> | null = null;
-
-  /** Reads the notes once, the first time they are shown. */
-  loadNotes(): Promise<void> {
-    if (this.owner) return this.owner.loadNotes();
-    this.notesLoading ??= readNotes(this.sessionId)
-      .then((text) => {
-        // Typing may have started before the read came back.
-        if (this.notes === null) this.notes = text;
-      })
-      .catch(() => {
-        if (this.notes === null) this.notes = "";
-      });
-    return this.notesLoading;
+  /** The docs view's tabs in row order: pinned docs, the plan, open docs. */
+  private get tabOrder(): string[] {
+    return [...this.pinned.map((d) => d.path), ...(this.planTab ? [PLAN_TAB] : []), ...this.openDocs.map((d) => d.path)];
   }
 
-  /**
-   * Reads the notes again after Claude may have written them, if they are
-   * already showing (otherwise they are read when first shown).
-   */
-  async refreshNotes(): Promise<void> {
-    if (this.owner) return this.owner.refreshNotes();
-    const before = this.notes;
-    if (before === null) return;
-    try {
-      const text = await readNotes(this.sessionId);
-      // Typed into while reading: the typing is newer than what was read.
-      if (this.notes === before && text !== before) {
-        this.notes = text;
-        // Written some other way (a shell command): a closed tab comes back too.
-        this.notesClosed = false;
+  /** Shows the tab `by` places along the row, going round at the ends. */
+  stepDoc(by: number): void {
+    const tabs = this.tabOrder;
+    if (tabs.length < 2) return;
+    const at = tabs.indexOf(this.activeTab);
+    this.openPanel(tabs[(at + by + tabs.length) % tabs.length]);
+  }
+
+  // Keep writes, moves and file-name reuse in order, even while the user
+  // keeps typing. A failed operation must not stall later saves.
+  private docIO = Promise.resolve();
+  private queueDoc<T>(run: () => Promise<T>): Promise<T> {
+    const result = this.docIO.then(run);
+    this.docIO = result.then(() => {}, () => {});
+    return result;
+  }
+
+  private movingFile: { from: string; to?: string } | null = null;
+
+  private moveFile(path: string, move: (from: string) => Promise<string>): Promise<string> {
+    const doc = this.docs.find((d) => d.path === path);
+    void this.flushTyping?.();
+    return this.queueDoc(async () => {
+      if (doc && !this.docs.includes(doc)) throw new Error("That document is gone.");
+      const from = doc?.path ?? path;
+      this.movingFile = { from };
+      try {
+        return (this.movingFile.to = await move(from));
+      } finally {
+        // Even a later failure (e.g. pinning after the move) can leave the
+        // file at the destination already reported by the core.
+        if (this.movingFile.to) this.docSaved(from, this.movingFile.to);
+        this.movingFile = null;
       }
-    } catch {
-      // Left as shown; the next write or turn end tries again.
-    }
+    });
   }
 
   /**
@@ -798,21 +826,17 @@ export class Chat {
   /** Whether a path is in the chat's own folder, as named now or before it moved. */
   private inOwnFolder(path: string): boolean {
     const p = path.replace(/\\/g, "/");
-    return p.includes(`/chats/${this.sessionId}/`) || p.includes(`/notes/${this.sessionId}/`);
-  }
-
-  /** The chat's notes file, which the agent may write. Kept by the core in the chat's folder. */
-  private isNotes(path: string): boolean {
-    return this.inOwnFolder(path) && path.replace(/\\/g, "/").endsWith(`/${this.sessionId}/notes.md`);
+    // (`unsent`: where a new chat's folder waits until its first message.)
+    return [`/chats/`, `/notes/`, `/unsent/`].some((place) => p.includes(`${place}${this.sessionId}/`));
   }
 
   /**
-   * A doc in the chat's own folder, where agents write docs (next to the
-   * notes). Its tab follows the file on disk, whatever the agent's tool
+   * A doc in the chat's own folder, where agents write docs and the user
+   * starts them. Its tab follows the file on disk, whatever the agent's tool
    * said, and it can be saved to the project.
    */
   isChatDoc(path: string): boolean {
-    return this.inOwnFolder(path) && /\.(md|markdown)$/i.test(path) && !this.isNotes(path);
+    return this.inOwnFolder(path) && /\.(md|markdown)$/i.test(path);
   }
 
   /** Said to the agent with the next message the user sends, then dropped. */
@@ -826,7 +850,6 @@ export class Chat {
   private get panelShows(): string {
     if (!this.panelOpen || this.panelView !== "docs") return "";
     const tab = this.activeTab;
-    if (tab === NOTES_TAB) return "the user's notes for this chat";
     if (tab === PLAN_TAB) return this.planPath ? `the plan, ${this.planPath}` : "the plan";
     return tab ? `the doc ${tab}` : "";
   }
@@ -844,33 +867,152 @@ export class Chat {
     if (this.owner) return this.owner.saveToProject(path);
     let saved: string;
     try {
-      saved = await saveDocToProject(this.sessionId, path, this.projectPath.trim());
+      saved = await this.moveFile(path, (from) => saveDocToProject(this.sessionId, from, this.projectPath.trim()));
     } catch (e) {
       this.showError(`Couldn't save it to the project: ${e}`);
       return;
     }
-    this.docSaved(path, saved);
     this.appNotes.push(`The user saved the doc ${path} to the project's docs folder; it is now ${saved}, so edit it there.`);
-    void this.refreshDoc(saved);
   }
 
   /**
-   * Moves the notes into the project's docs folder, named after the chat.
-   * The saved file opens as a doc tab, the notes start empty, and the agent
-   * is told with the next message.
+   * Starts a doc for the user: untitled, in this chat's folder or the
+   * project's docs, with its tab on show and the cursor on its heading.
    */
-  async saveNotesToProject(): Promise<void> {
-    if (this.owner) return this.owner.saveNotesToProject();
-    let saved: string;
+  async newDoc(group: DocGroup = "chat"): Promise<void> {
+    if (this.owner) return this.owner.newDoc(group);
+    void this.flushTyping?.();
     try {
-      saved = await saveNotesToProject(this.sessionId, this.projectPath.trim());
+      await this.queueDoc(async () => {
+        const path = await createDoc(this.sessionId, this.projectPath.trim(), group);
+        // A fresh file owns this path now; it is no longer a link to the previous occupant.
+        this.savedTo.delete(path);
+        this.dropDoc(path);
+        this.docs.push({ path, text: NEW_DOC });
+        this.focusDoc = path;
+        this.openPanel(path);
+      });
     } catch (e) {
-      this.showError(`Couldn't save the notes to the project: ${e}`);
+      this.showError(`Couldn't start a doc: ${e}`);
+    }
+  }
+
+  /** A doc just started, whose editor takes the keys once; the panel clears it. */
+  focusDoc = $state("");
+
+  /** Docs being named, so naming one doesn't start again while it waits. */
+  private naming = new Set<string>();
+
+  /**
+   * An untitled doc's file takes its title as its name, once: when the
+   * cursor leaves the heading, or the doc is left. Its tab follows. The agent
+   * is told only if it was told about the doc under its old name.
+   */
+  async nameDoc(path: string): Promise<void> {
+    if (this.owner) return this.owner.nameDoc(path);
+    const doc = this.docs.find((d) => d.path === path);
+    const title = doc && isUntitled(path) ? docTitle(doc.text) : null;
+    if (!title || this.naming.has(path)) return;
+    this.naming.add(path);
+    try {
+      const named = await this.moveFile(path, (from) =>
+        isUntitled(from) ? nameDoc(this.sessionId, this.projectPath.trim(), from, title) : Promise.resolve(from),
+      );
+      if (named === path) return;
+      if (this.toldShown.includes(path)) this.appNotes.push(`The doc ${path} is now ${named}, so edit it there.`);
+      void pins.load(this.projectPath.trim());
+    } catch {
+      // Left untitled; the next time it is left tries again.
+    } finally {
+      this.naming.delete(path);
+    }
+  }
+
+  /**
+   * Pins a doc: it gets a tab in every chat of the project. A doc of this
+   * chat's is saved to the project first, and the agent is told.
+   */
+  async pin(path: string): Promise<void> {
+    if (this.owner) return this.owner.pin(path);
+    const project = this.projectPath.trim();
+    let at: string;
+    try {
+      at = await this.moveFile(path, (from) => pinDoc(this.sessionId, project, from));
+    } catch (e) {
+      this.showError(`Couldn't pin it: ${e}`);
       return;
     }
-    this.notes = "";
-    this.appNotes.push(`The user saved their notes to the project's docs folder; they are now ${saved}, and the notes file is empty again.`);
-    await this.openFile(saved);
+    if (at !== path) {
+      this.appNotes.push(`The user saved the doc ${path} to the project's docs folder; it is now ${at}, so edit it there.`);
+    }
+    await pins.load(project);
+    this.loadPinned();
+  }
+
+  /** Unpins a doc. Its tab stays in this chat, as an ordinary one, and leaves the others. */
+  async unpin(path: string): Promise<void> {
+    if (this.owner) return this.owner.unpin(path);
+    const project = this.projectPath.trim();
+    try {
+      await unpinDoc(project, path);
+    } catch (e) {
+      this.showError(`Couldn't unpin it: ${e}`);
+      return;
+    }
+    const doc = this.docs.find((d) => d.path === path);
+    if (doc) doc.closed = false;
+    // On show, it stays on show.
+    if (this.activeTab === path) this.panelTab = path;
+    await pins.load(project);
+  }
+
+  /**
+   * The chat's first message made the chat, and its folder moved under the
+   * project: docs started before then are there now, and their tabs follow.
+   */
+  private async adoptFolder(): Promise<void> {
+    const mark = `/unsent/${this.sessionId}/`;
+    const plain = (path: string) => path.replace(/\\/g, "/");
+    const waiting = this.docs.filter((d) => plain(d.path).includes(mark));
+    if (!waiting.length) return;
+    let folder: string;
+    try {
+      folder = (await chatFolder(this.sessionId)).replace(/[\\/]+$/, "");
+    } catch {
+      return;
+    }
+    if (plain(folder).includes(`/unsent/`)) return;
+    this.folder = folder;
+    for (const doc of waiting) {
+      const to = `${folder}/${plain(doc.path).split(mark)[1]}`;
+      this.docSaved(doc.path, to);
+      // Read at its new place, which also lets the panel save to it.
+      void this.refreshDoc(to);
+    }
+  }
+
+  /**
+   * A reopened chat: the docs in its folder that its history doesn't name
+   * (ones the user started, notes from before docs took their place) get
+   * their tabs.
+   */
+  private async showOwnDocs(): Promise<void> {
+    if (this.owner) return;
+    let lists: { chat: DocEntry[]; project: DocEntry[] };
+    try {
+      lists = await listDocs(this.sessionId, this.projectPath.trim());
+    } catch {
+      return;
+    }
+    // History records renames, not the creation of a new file under an old
+    // name. Links to files that actually exist open those files.
+    for (const { path } of [...lists.chat, ...lists.project]) this.savedTo.delete(path);
+    const plain = (path: string) => path.replace(/\\/g, "/");
+    for (const { path } of lists.chat) {
+      if (this.docs.some((d) => plain(d.path) === plain(path))) continue;
+      this.docs.push({ path, text: "" });
+      void this.refreshDoc(path);
+    }
   }
 
   /** Saves the panel's unsaved typing; set by the side panel while it is shown. */
@@ -890,53 +1032,62 @@ export class Chat {
   /** Renames a chat or project doc; its tab follows and the agent is told. Whether it worked. */
   async renameDoc(path: string, name: string): Promise<boolean> {
     if (this.owner) return this.owner.renameDoc(path, name);
-    await this.flushTyping?.();
     let renamed: string;
     try {
-      renamed = await renameDoc(this.sessionId, this.projectPath.trim(), path, name);
+      renamed = await this.moveFile(path, (from) => renameDoc(this.sessionId, this.projectPath.trim(), from, name));
     } catch (e) {
       this.showError(`Couldn't rename it: ${e}`);
       return false;
     }
     if (renamed === path) return true;
-    this.docSaved(path, renamed);
     this.appNotes.push(`The user renamed the doc ${path}; it is now ${renamed}, so edit it there.`);
+    void pins.load(this.projectPath.trim());
     return true;
   }
 
   /** Moves a project doc into this chat's folder: the way back from saving it to the project. */
   async moveToChat(path: string): Promise<void> {
     if (this.owner) return this.owner.moveToChat(path);
-    await this.flushTyping?.();
     let moved: string;
     try {
-      moved = await moveDocToChat(this.sessionId, this.projectPath.trim(), path);
+      moved = await this.moveFile(path, (from) => moveDocToChat(this.sessionId, this.projectPath.trim(), from));
     } catch (e) {
       this.showError(`Couldn't move it into the chat: ${e}`);
       return;
     }
-    this.docSaved(path, moved);
     this.appNotes.push(`The user moved the project doc ${path} into this chat's folder; it is now ${moved}, so edit it there.`);
-    void this.refreshDoc(moved);
+    await pins.load(this.projectPath.trim());
+    const doc = this.docs.find((d) => d.path === moved);
+    if (doc) doc.closed = false;
   }
 
   /** Moves a chat or project doc to the Trash; its tab closes and the agent is told. */
   async deleteDoc(path: string): Promise<void> {
     if (this.owner) return this.owner.deleteDoc(path);
+    const doc = this.docs.find((d) => d.path === path);
+    void this.flushTyping?.();
     try {
-      await deleteDoc(this.sessionId, this.projectPath.trim(), path);
+      await this.queueDoc(async () => {
+        if (doc && !this.docs.includes(doc)) return;
+        path = doc?.path ?? path;
+        await deleteDoc(this.sessionId, this.projectPath.trim(), path);
+        this.dropDoc(path);
+      });
     } catch (e) {
       this.showError(`Couldn't delete it: ${e}`);
       return;
     }
-    this.dropDoc(path);
     this.appNotes.push(`The user deleted the doc ${path} (moved to the Trash).`);
+    void pins.load(this.projectPath.trim());
   }
 
   /** A doc that is gone: its tab and comments go. */
   private dropDoc(path: string): void {
+    // A pinned doc that is gone was deleted somewhere else: the pins are read again.
+    if (this.isPinned(path)) void pins.load(this.projectPath.trim());
     this.docs = this.docs.filter((d) => d.path !== path);
     delete this.comments[path];
+    delete this.docNotes[path];
   }
 
   /** Docs saved to the project: where each went, by its old path. Rebuilt on reopen from the history. */
@@ -947,6 +1098,11 @@ export class Chat {
    * folder today, and a doc saved to the project is where it was saved.
    */
   private currentPath(path: string): string {
+    path = this.inCurrentFolder(path);
+    return this.savedTo.get(path) ?? path;
+  }
+
+  private inCurrentFolder(path: string): string {
     const old = path.replace(/\\/g, "/").split(`/notes/${this.sessionId}/`);
     if (this.folder && old.length > 1 && !path.startsWith(this.folder)) path = `${this.folder}/${old.slice(1).join(`/notes/${this.sessionId}/`)}`;
     // A file in the project's folder before it moved is in the folder now.
@@ -957,7 +1113,6 @@ export class Chat {
         break;
       }
     }
-    for (let i = 0; i < 10 && this.savedTo.has(path); i++) path = this.savedTo.get(path)!;
     return path;
   }
 
@@ -968,14 +1123,19 @@ export class Chat {
   }
 
   /**
-   * A doc (or the notes) moved: saved to the project, moved back, or renamed.
-   * Its tab and links to it follow. Done when moving and again by the saved event (live, or
-   * replayed on reopen); the second time changes nothing.
+   * A doc moved: saved to the project, moved back, renamed, or named.
+   * Its tab and links to it follow, both live and when replayed on reopen.
    */
   private docSaved(from: string, to: string): void {
     // A save recorded before the chat's folder moved names the old folder.
-    from = this.currentPath(from);
-    if (from === to) return;
+    // Both names describe the actual move. Following an older doc's link
+    // here would move its tab when a second untitled.md takes its name.
+    from = this.inCurrentFolder(from);
+    to = this.inCurrentFolder(to);
+    if (from === to || this.savedTo.get(from) === to) return;
+    for (const [link, target] of this.savedTo) {
+      if (target === from) this.savedTo.set(link, to);
+    }
     this.savedTo.set(from, to);
     // A doc is at `to` now, so an older move away from there no longer applies.
     this.savedTo.delete(to);
@@ -984,26 +1144,18 @@ export class Chat {
       delete this.comments[from];
       this.comments[to] = comments;
     }
+    if (this.docNotes[from]) {
+      this.docNotes[to] = this.docNotes[from];
+      delete this.docNotes[from];
+    }
     const doc = this.docs.find((d) => d.path === from);
     if (doc) {
       // A tab at the new path already (opened by a link) wins; the old one goes.
       if (this.docs.some((d) => d.path === to)) this.docs = this.docs.filter((d) => d !== doc);
       else doc.path = to;
-    } else if (this.isNotes(from) && !this.docs.some((d) => d.path === to)) {
-      // Saved notes had no doc tab: they get one, read from disk.
-      this.docs.push({ path: to, text: "" });
     }
     if (this.panelTab === from) this.panelTab = to;
-  }
-
-  /** Keeps the notes as typed and saves them. */
-  async saveNotes(text: string): Promise<void> {
-    this.notes = text;
-    try {
-      await writeNotes(this.sessionId, text);
-    } catch (e) {
-      this.showError(`Couldn't save the notes: ${e}`);
-    }
+    if (this.focusDoc === from) this.focusDoc = to;
   }
 
   /** The waiting plan as the user edited it; null while unedited. Sent with Approve. */
@@ -1465,9 +1617,10 @@ export class Chat {
     // A link or "open plan" in a side chat opens it in the chat's own panel.
     if (this.owner) return this.owner.openPanel(tab);
     this.panelView = "docs";
-    if (tab === NOTES_TAB) this.notesClosed = false;
     if (tab === PLAN_TAB) this.planClosed = false;
-    else if (tab) {
+    else if (tab && !this.isPinned(tab)) {
+      // (A pinned doc's tab is there anyway; its own stays closed, so it
+      // leaves the row if the doc is unpinned from another chat.)
       const doc = this.docs.find((d) => d.path === tab);
       if (doc) doc.closed = false;
     }
@@ -1476,14 +1629,35 @@ export class Chat {
     this.panelOpen = true;
   }
 
-  /** Closes one tab (a plan still waiting for an answer can't be). The last one leaves the docs view empty. */
+  /**
+   * Closes one tab (a plan still waiting for an answer can't be, nor a pinned
+   * doc: that is unpinned first). The last one leaves the docs view empty. An
+   * untitled doc nothing was written in goes with its tab.
+   */
   closeTab(tab: string): void {
-    if (tab === NOTES_TAB) this.notesClosed = true;
-    else if (tab === PLAN_TAB) {
+    if (this.owner) return this.owner.closeTab(tab);
+    if (tab === PLAN_TAB) {
       if (!this.planPending) this.planClosed = true;
-    } else {
-      const doc = this.docs.find((d) => d.path === tab);
-      if (doc) doc.closed = true;
+      return;
+    }
+    const doc = this.docs.find((d) => d.path === tab);
+    if (!doc || this.isPinned(tab)) return;
+    doc.closed = true;
+    if (isUntitled(tab) && isBlankDoc(doc.text)) {
+      void this.flushTyping?.();
+      void this.queueDoc(() => this.discard(doc));
+    }
+  }
+
+  /** Removes an untitled doc nothing was written in (the core checks the file itself). */
+  private async discard(doc: DocTab): Promise<void> {
+    const path = doc.path;
+    if (!this.docs.includes(doc) || !doc.closed || !isUntitled(path) || !isBlankDoc(doc.text)) return;
+    try {
+      // Only this tab's entry goes: a doc started since may have the same path.
+      if ((await discardDoc(this.sessionId, this.projectPath.trim(), path)) && this.docs.includes(doc)) this.dropDoc(path);
+    } catch {
+      // Left where it is, closed.
     }
   }
 
@@ -1529,11 +1703,6 @@ export class Chat {
    */
   async openFile(path: string): Promise<void> {
     if (this.owner) return this.owner.openFile(path);
-    // The notes stay the notes tab, even after they were once saved to the project.
-    if (this.isNotes(path)) {
-      this.openPanel(NOTES_TAB);
-      return;
-    }
     // A link to a doc since saved to the project opens it there.
     path = this.currentPath(path);
     if (path === this.planPath && this.plan) {
@@ -1558,13 +1727,7 @@ export class Chat {
     const written = docPath(tool);
     if (!written || written === this.planPath) return;
     // A doc written before the chat's folder moved has its tab at the new place.
-    const path = this.isNotes(written) ? written : this.currentPath(written);
-    // The notes have their own tab, read back from disk; a closed one comes back.
-    if (this.isNotes(path)) {
-      if (!this.replaying) this.notesClosed = false;
-      void this.refreshNotes();
-      return;
-    }
+    const path = this.currentPath(written);
     const doc = this.docs.find((d) => d.path === path);
     const text = textAfter(tool, doc?.text);
     if (text === null) {
@@ -1628,29 +1791,38 @@ export class Chat {
   /** Reads a document's tab again from its file. Left as shown if it can't be read. */
   async refreshDoc(path: string): Promise<void> {
     if (this.owner) return this.owner.refreshDoc(path);
-    const before = this.docs.find((d) => d.path === path)?.text;
+    const doc = this.docs.find((d) => d.path === path);
+    if (!doc) return;
+    const before = doc.text;
+    await this.docIO;
+    if (doc.path !== path || !this.docs.includes(doc) || doc.text !== before) return;
     let text: string;
     try {
       text = await readDoc(path);
     } catch (e) {
       // A doc that is gone was moved, renamed or deleted (maybe from another chat): its tab goes.
-      if (String(e).includes("doesn't exist")) this.dropDoc(path);
+      await this.docIO;
+      if (doc.path === path && this.docs.includes(doc) && String(e).includes("doesn't exist")) this.dropDoc(path);
       return;
     }
-    const doc = this.docs.find((d) => d.path === path);
     // Typed into while reading: the typing is newer than what was read.
-    if (doc && doc.text === before && doc.text !== text) doc.text = text;
+    if (doc.path === path && this.docs.includes(doc) && doc.text === before && doc.text !== text) doc.text = text;
   }
 
   /** Keeps a document as the user typed it and saves it to its file. */
   async saveDoc(path: string, text: string): Promise<void> {
     const doc = this.docs.find((d) => d.path === path);
-    if (doc) doc.text = text;
-    try {
-      await writeDoc(path, text);
-    } catch (e) {
-      this.showError(`Couldn't save ${path}: ${e}`);
-    }
+    if (!doc) return;
+    doc.text = text;
+    await this.queueDoc(async () => {
+      if (!this.docs.includes(doc)) return;
+      const at = doc.path;
+      try {
+        await writeDoc(at, text);
+      } catch (e) {
+        this.showError(`Couldn't save ${at}: ${e}`);
+      }
+    });
   }
 
   /** Called once each time a turn ends. Used by the self-test. */
@@ -2045,10 +2217,9 @@ export class Chat {
         this.settle();
         if (this.stopping) this.push({ type: "note", text: "stopped" });
         this.stopping = false;
-        // Claude may have written the notes or a document some other way (a
-        // shell command, Cursor's tools).
-        void this.refreshNotes();
-        for (const doc of this.docs) if (!doc.closed || this.isChatDoc(doc.path)) void this.refreshDoc(doc.path);
+        // The agent may have written a document some other way (a shell
+        // command, Cursor's tools).
+        for (const doc of this.docs) if (!doc.closed || this.isChatDoc(doc.path) || this.isPinned(doc.path)) void this.refreshDoc(doc.path);
         this.dropSentComments();
         if (!this.replaying) this.diffRevision++;
         this.onTurnEnd?.();
@@ -2083,7 +2254,10 @@ export class Chat {
         break;
 
       case "doc_saved":
-        this.docSaved(event.from, event.to);
+        // The window started every live move. Its command updates the tab;
+        // a delayed echo must never rename a new file now occupying `from`.
+        if (this.replaying) this.docSaved(event.from, event.to);
+        else if (this.movingFile?.from === event.from) this.movingFile.to = event.to;
         break;
 
       // The agent asked to show something in the panel, or opened a terminal
@@ -2092,7 +2266,6 @@ export class Chat {
         const chat = this.owner ?? this;
         if (event.tab) terminals.reveal(chat.projectPath.trim(), event.tab);
         if (event.path) void chat.openFile(event.path);
-        else if (event.view === "notes") chat.openPanel(NOTES_TAB);
         else if (event.view === "plan") chat.openPanel(chat.plan ? PLAN_TAB : undefined);
         else if (event.view) chat.showView(event.view);
         break;
@@ -2255,6 +2428,9 @@ export class Chat {
         // Not with a `/command`: the note would sit in front of it.
         const shown = message.trimStart().startsWith("/") ? "" : this.panelShows;
         const notes = shown && shown !== this.toldShown ? [...this.appNotes, `The side panel is showing ${shown}.`] : this.appNotes;
+        // A doc started before the chat's first message moves with the chat's
+        // folder when this makes the chat: saved as typed first.
+        if (this.docs.some((d) => d.path.replace(/\\/g, "/").includes(`/unsent/${this.sessionId}/`))) await this.flushTyping?.();
         await sendMessage(
           this.sessionId,
           this.agent,
@@ -2269,6 +2445,7 @@ export class Chat {
         );
         this.appNotes = [];
         if (shown) this.toldShown = shown;
+        await this.adoptFolder();
         this.onSent?.();
       }
       return messageId;

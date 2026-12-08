@@ -22,6 +22,8 @@
     text,
     onchange,
     ondone,
+    onfirstlineleft,
+    onautofocused,
     placeholder = "",
     autofocus = false,
     comments,
@@ -33,9 +35,13 @@
     onchange: (text: string) => void;
     /** The editor lost focus (clicked away, or Escape). */
     ondone?: () => void;
+    /** The cursor left the first line with text (a doc's title) for another line. */
+    onfirstlineleft?: () => void;
     placeholder?: string;
-    /** Put the cursor in it once loaded, e.g. for empty notes. */
+    /** Put the cursor in it, at its end: for a doc just started. */
     autofocus?: boolean;
+    /** The cursor was put in it, as `autofocus` asked. */
+    onautofocused?: () => void;
     /** Comments on the text (a doc or a waiting plan); leave out for none. */
     comments?: DocComment[];
     /** The editor's list after each add, edit, removal or move. */
@@ -62,12 +68,26 @@
       placeholder,
       onchange: (t) => taking || onchange(t),
       onblur: () => ondone?.(),
+      onfirstlineleft: () => onfirstlineleft?.(),
       comments: comments ? $state.snapshot(comments) : undefined,
       oncomments,
       base,
     });
-    if (autofocus) view.focus();
   }
+
+  // Asked to take the keys (now, or once the editor is made): the cursor
+  // goes to the end. A moment later, since a tab that was just swapped in
+  // isn't laid out yet and can't take them.
+  $effect(() => {
+    const made = view;
+    if (!autofocus || !made) return;
+    made.dispatch({ selection: { anchor: made.state.doc.length } });
+    setTimeout(() => {
+      if (gone) return;
+      made.focus();
+      onautofocused?.();
+    });
+  });
 
   onMount(() => {
     if (cached) {
@@ -84,7 +104,7 @@
     });
   });
 
-  // Text changed from outside (a new plan arrived, Claude wrote the notes):
+  // Text changed from outside (a new plan arrived, the agent wrote the doc):
   // take it, even while the user is writing here. Only the changed middle is
   // replaced, so the cursor stays where it was in the text around it. Not
   // reported as an edit: saving it back could undo a later write by Claude.
@@ -117,6 +137,13 @@
   /** Shows a comment: the cursor goes into its text, scrolled into view. */
   export function focusComment(id: string): void {
     if (view && marks) marks.focusComment(view, id);
+  }
+
+  /** Puts the cursor at the end of the text: for a click on the empty space under it. */
+  export function focusEnd(): void {
+    if (!view) return;
+    view.dispatch({ selection: { anchor: view.state.doc.length } });
+    view.focus();
   }
 
   /** Find (Cmd+F) in the text; null until the editor has loaded. */
