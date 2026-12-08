@@ -79,6 +79,13 @@ body,
   margin: 0;
 }
 
+/* The window itself never scrolls: only the panes inside it do. Anything
+   that runs past the window's edge is cut off here, so a scroll that reaches
+   a pane's end has no page to move. */
+#app {
+  overflow: clip;
+}
+
 /* Windows draws its own title bar, coloured like the theme (`title_bar` in
    lib.rs); a line sets it off from the app below, as elsewhere. */
 :root.win #app {
