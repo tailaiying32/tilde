@@ -70,6 +70,7 @@
     if (item.approval === "question") return item.answered === "deny" ? "skipped" : "answered";
     if (item.answered === "allow") return "allowed";
     if (item.answered === "always_allow") return "allowed for this chat";
+    if (item.answered === "allow_forever") return "always allowed";
     return "denied";
   });
   const closed = $derived(Boolean(item.answered) || Boolean(item.cancelled));
@@ -238,6 +239,9 @@
       <button class="primary" onclick={() => chat.answer(item, "allow")}>Allow</button>
       {#if item.alwaysLabel}
         <button class="always" onclick={() => chat.answer(item, "always_allow")}>{item.alwaysLabel}</button>
+      {/if}
+      {#if item.foreverLabel}
+        <button class="always" onclick={() => chat.answer(item, "allow_forever")}>{item.foreverLabel}</button>
       {/if}
       <button onclick={() => chat.answer(item, "deny")}>Deny</button>
     {/if}

@@ -14,7 +14,7 @@ export type Block =
   | { type: "tool_call"; tool_id: string; name: string; input: unknown };
 
 export type ApprovalKind = "tool" | "plan" | "question";
-export type Decision = "allow" | "always_allow" | "deny";
+export type Decision = "allow" | "always_allow" | "allow_forever" | "deny";
 
 /**
  * A chat's mode, as its agent names it. Claude Code: "default",
@@ -54,6 +54,8 @@ export type AgentEvent =
       tool_id: string | null;
       /** Button text for "always allow". Null when there is nothing to remember. */
       always_label: string | null;
+      /** Button text for a second, longer-lasting choice. Missing on older saved events. */
+      forever_label?: string | null;
     }
   | { kind: "approval_cancelled"; request_id: string }
   | { kind: "approval_answered"; request_id: string; decision: Decision; answers: Record<string, string> | null }

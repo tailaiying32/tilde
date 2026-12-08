@@ -675,6 +675,7 @@ mod tests {
                 input: json!({}),
                 tool_id: None,
                 always_label: None,
+                forever_label: None,
             },
             AgentEvent::ApprovalAnswered { request_id: "q1".into(), decision: Decision::Allow, answers: Some(answers) },
             AgentEvent::ApprovalRequest {
@@ -685,6 +686,7 @@ mod tests {
                 input: json!({ "plan": "first plan" }),
                 tool_id: None,
                 always_label: None,
+                forever_label: None,
             },
             AgentEvent::PlanEdited { request_id: "p1".into(), plan: "edited plan".into() },
             AgentEvent::ApprovalAnswered { request_id: "p1".into(), decision: Decision::Allow, answers: None },

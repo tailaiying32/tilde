@@ -492,8 +492,20 @@ fn own_parts<'a>(name: &'a str, own: &'a [String]) -> Option<(&'a str, &'a str)>
         .find_map(|server| Some((server.as_str(), rest.strip_prefix(server.as_str())?.strip_prefix('_')?)))
 }
 
+/// The server and tool of an MCP call sent as `call_mcp_tool` (agy 1.5.26),
+/// which names them in its input.
+fn called_parts(tool: &Tool) -> Option<(&str, &str)> {
+    if tool.name != "call_mcp_tool" {
+        return None;
+    }
+    Some((tool.raw_input["ServerName"].as_str()?, tool.raw_input["ToolName"].as_str()?))
+}
+
 fn own_tool(tool: &Tool, own: &[String]) -> bool {
-    own_parts(&tool.name, own).is_some()
+    match called_parts(tool) {
+        Some((server, _)) => own.iter().any(|s| s == server),
+        None => own_parts(&tool.name, own).is_some(),
+    }
 }
 
 /// The first of `keys` the input has, as a string.
@@ -503,8 +515,9 @@ fn first<'a>(raw: &'a Value, keys: &[&str]) -> Option<&'a str> {
 
 /// The app's name for a tool call and its input, in the shape the window
 /// words Claude Code's tools in (`tools.ts`). Antigravity names its tools
-/// (`run_command`, `read_file`, `write_file`, `mcp_<server>_<tool>`) and
-/// capitalizes their inputs (`CommandLine`, `Path`).
+/// (`run_command`, `read_file`, `write_file`, `call_mcp_tool`, before agy
+/// 1.5.26 `mcp_<server>_<tool>`) and capitalizes their inputs (`CommandLine`,
+/// `Path`).
 fn name_and_input(tool: &Tool, own: &[String]) -> (String, Value) {
     let raw = &tool.raw_input;
     let named = |name: &str, input: Value| (name.to_string(), input);
@@ -516,6 +529,9 @@ fn name_and_input(tool: &Tool, own: &[String]) -> (String, Value) {
         return named("ExitPlanMode", json!({ "plan": raw["Content"], "planFilePath": path }));
     }
     // An MCP tool: the app's own, or one the user set up for Antigravity.
+    if let Some((server, name)) = called_parts(tool) {
+        return (format!("mcp__{server}__{name}"), raw["Arguments"].clone());
+    }
     if let Some(rest) = tool.name.strip_prefix("mcp_") {
         let mut input = raw.clone();
         if let Some(fields) = input.as_object_mut() {
@@ -637,6 +653,19 @@ mod tests {
         // Someone else's MCP server keeps its own name.
         let other = MCP.replace("mcp_tilde_worktree_ask", "mcp_github_list_issues");
         assert_eq!(name_and_input(&tool(&other), &own).0, "mcp__github_list_issues");
+    }
+
+    /// As agy 1.5.26 sends an MCP call (read live): marked as a command.
+    const CALLED: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_7","name":"call_mcp_tool","status":"pending","kind":"execute","title":"MCP Tool screenshot","rawInput":{"Arguments":{"tab":"a"},"ServerName":"tilde_browser","ToolName":"screenshot"}}"#;
+
+    #[test]
+    fn a_called_mcp_tool_is_named_by_its_server_and_is_the_apps_own_or_not() {
+        let own = vec!["tilde_browser".to_string()];
+        assert_eq!(name_and_input(&tool(CALLED), &own), ("mcp__tilde_browser__screenshot".to_string(), json!({ "tab": "a" })));
+        assert!(own_tool(&tool(CALLED), &own));
+        let other = tool(&CALLED.replace("tilde_browser", "github"));
+        assert_eq!(name_and_input(&other, &own).0, "mcp__github__screenshot");
+        assert!(!own_tool(&other, &own));
     }
 
     #[test]
