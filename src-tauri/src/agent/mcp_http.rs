@@ -56,7 +56,7 @@ fn server() -> Result<Arc<Server>, String> {
             let serving = server.clone();
             tauri::async_runtime::spawn(async move {
                 let Ok(listener) = TcpListener::from_std(listener) else {
-                    eprintln!("tilde: the tool server couldn't start");
+                    crate::log_warn!("tools", "the tool server couldn't start");
                     return;
                 };
                 while let Ok((stream, _)) = listener.accept().await {

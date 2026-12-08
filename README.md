@@ -9,7 +9,9 @@ Download for [macOS](https://github.com/tailaiying32/tilde/releases/latest/downl
 > **Windows:** the installer isn't code signed yet, so Windows may say "Windows protected your PC". Pick **More info**, then **Run anyway**.
 
 <!-- ![Tilde workspace with an active chat, plan, and inline comment dock](assets/screenshot.png) -->
-https://github.com/user-attachments/assets/8e6d8ed1-d77c-4a38-b2ff-60c78d38d41a
+https://github.com/user-attachments/assets/9fc43054-52ff-42cc-94f3-959f1f8f3c0a
+
+
 
 ## Why Tilde?
 Most desktop wrappers are heavy Electron shells that trap chat history, plans, and notes inside a single vendor, while gobbling up disk space and memory. Tilde puts a single UI in front of the CLIs already installed on your machine and owns the local context layer, so chats, docs, memory and preferences stay portable across every agent. Beyond that, it pairs a beautiful, terminal-inspired UI with thoughtful design choices and small quality-of-life features so your agents work with you, not against you.
