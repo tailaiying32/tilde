@@ -37,6 +37,7 @@
     agents,
     focus = 0,
     drops = true,
+    yoloMode = false,
     onModel,
     onNew,
   }: {
@@ -56,6 +57,8 @@
     onNew?: () => void;
     /** Whether dropped files land here now; not while something is drawn over the chat. */
     drops?: boolean;
+    /** Labs: whether the universal yolo mode is offered in the mode picker. */
+    yoloMode?: boolean;
     /** A model was picked, to be remembered for new chats. */
     onModel: (agent: AgentId, model: string) => void;
   } = $props();
@@ -103,16 +106,18 @@
     });
   });
 
-  // Each agent has its own modes.
-  const modes = $derived(agentModes[chat.agent]);
+  // Each agent has its own modes; Labs can add universal yolo mode on top.
+  const modes = $derived(
+    yoloMode || chat.mode === "yolo" ? [...agentModes[chat.agent], { id: "yolo", label: "yolo" }] : agentModes[chat.agent],
+  );
   const modeLabel = $derived(modes.find((m) => m.id === chat.mode)?.label ?? chat.mode);
 
   function pickMode(mode: Mode) {
     open = null;
     void chat.changeMode(mode);
-    // New chats start in the last mode picked. Plan is for one task, so it
-    // isn't kept; Cursor's modes aren't either (Claude Code's are the saved kind).
-    if (mode !== "plan" && chat.agent === CLAUDE) savePrefs({ mode });
+    // New chats start in the last mode picked. Plan and yolo are per-chat only,
+    // so they are never saved as the default; Cursor's modes aren't either.
+    if (mode !== "plan" && mode !== "yolo" && chat.agent === CLAUDE) savePrefs({ mode });
   }
 
   const folder = $derived(shortPath(chat.projectPath, home));
@@ -852,7 +857,7 @@
         {/if}
       </span>
       <span class="picker" bind:this={menus.mode}>
-        <button onclick={() => toggle("mode")} title="Mode" aria-haspopup="menu" aria-expanded={open === "mode"}>
+        <button class:yolo={chat.mode === "yolo"} onclick={() => toggle("mode")} title="Mode" aria-haspopup="menu" aria-expanded={open === "mode"}>
           {modeLabel}
         </button>
         {#if open === "mode"}
@@ -998,6 +1003,9 @@
   }
   .meta button:not(:disabled):hover {
     color: var(--fg);
+  }
+  .picker > button.yolo {
+    color: var(--bad);
   }
   /* A menu opens upward from its label: the model's right-aligned with it,
      the pull requests' left-aligned. A model click picks and leaves the menu

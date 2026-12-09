@@ -263,7 +263,11 @@ fn launch_args(opts: &SpawnOptions) -> Vec<String> {
         args.extend(["--resume".to_string(), id.clone()]);
     }
     if let Some(mode) = opts.mode.as_deref().filter(|m| *m != "default") {
-        args.extend(["--permission-mode".to_string(), mode.to_string()]);
+        // Universal yolo mode runs Claude Code in acceptEdits so edits skip
+        // prompts natively while every other request comes through stdio and is
+        // auto-approved by SessionManager.
+        let cli_mode = if mode == crate::sessions::YOLO_MODE { "acceptEdits" } else { mode };
+        args.extend(["--permission-mode".to_string(), cli_mode.to_string()]);
     }
     if let Some(model) = opts.model.as_deref().filter(|m| *m != "default") {
         args.extend(["--model".to_string(), model.to_string()]);
@@ -1149,10 +1153,11 @@ impl RunningAgent for ClaudeCodeProcess {
     }
 
     fn set_mode(&self, mode: &str) -> Result<(), String> {
+        let cli_mode = if mode == crate::sessions::YOLO_MODE { "acceptEdits" } else { mode };
         self.send(json!({
             "type": "control_request",
             "request_id": uuid::Uuid::new_v4().to_string(),
-            "request": { "subtype": "set_permission_mode", "mode": mode },
+            "request": { "subtype": "set_permission_mode", "mode": cli_mode },
         }))
     }
 

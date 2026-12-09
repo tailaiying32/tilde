@@ -118,6 +118,10 @@ export function shortBranch(branch: string): string {
     doc editor. Keep in step with `SHOWN_IMAGE_EXTENSIONS` in src-tauri/src/lib.rs. */
 export const SHOWN_IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
 
+/** Video files the app plays in the media viewer.
+    Keep in step with `SHOWN_VIDEO_EXTENSIONS` in src-tauri/src/lib.rs. */
+export const SHOWN_VIDEO = /\.(mp4|mov|webm|m4v|ogv)$/i;
+
 /** The media type for an image file, by its extension. An svg is drawn as a
     picture, so any script in it never runs. */
 export function imageType(path: string): string {

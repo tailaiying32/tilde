@@ -52,7 +52,7 @@ impl SessionManager {
     /// None when the agent may use the page; else the question goes on
     /// screen and this says what the agent is told.
     fn check_site(&self, session_id: &str, project: &str, url: &tauri::Url) -> Option<String> {
-        if sites::is_local(url) {
+        if self.is_yolo(session_id) || sites::is_local(url) {
             return None;
         }
         let Some(site) = sites::site_of(url) else {

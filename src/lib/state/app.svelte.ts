@@ -69,6 +69,14 @@ export class AppState {
     savePrefs({ inbox: on });
   }
 
+  /** Labs: offers a universal yolo mode across all agents (still off by default per chat). */
+  yoloMode = $state(loadPrefs().yoloMode);
+
+  setYoloMode(on: boolean): void {
+    this.yoloMode = on;
+    savePrefs({ yoloMode: on });
+  }
+
   /** Hovering a chat waiting on a prompt opens its peek card in the sidebar (a setting). */
   hoverPreview = $state(loadPrefs().hoverPreview);
 

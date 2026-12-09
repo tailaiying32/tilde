@@ -1,5 +1,5 @@
 <script module lang="ts">
-  export type SettingsTab = "appearance" | "providers" | "usage" | "workspace" | "trash";
+  export type SettingsTab = "appearance" | "providers" | "usage" | "workspace" | "labs" | "trash";
 </script>
 
 <script lang="ts">
@@ -92,6 +92,7 @@
     { id: "providers", label: "Providers" },
     { id: "usage", label: "Usage" },
     { id: "workspace", label: "Workspace" },
+    { id: "labs", label: "Labs" },
     { id: "trash", label: "Trash" },
   ];
 
@@ -753,17 +754,6 @@
               </section>
 
               <section>
-                <div class="label">Inbox</div>
-                <div class="choices">
-                  {#each [true, false] as on (on)}
-                    <button class:on={on === app.inbox} onclick={() => app.setInbox(on)}>
-                      <span class="mark">{on === app.inbox ? "(•)" : "( )"}</span>{on ? "show" : "hide"}
-                    </button>
-                  {/each}
-                </div>
-              </section>
-
-              <section>
                 <div class="label">Hover preview</div>
                 <div class="choices">
                   {#each [true, false] as on (on)}
@@ -852,6 +842,28 @@
                 {#if logProblem}
                   <div class="sub">{logProblem}</div>
                 {/if}
+              </section>
+            {:else if tab === "labs"}
+              <section>
+                <div class="label">Inbox</div>
+                <div class="choices">
+                  {#each [true, false] as on (on)}
+                    <button class:on={on === app.inbox} onclick={() => app.setInbox(on)}>
+                      <span class="mark">{on === app.inbox ? "(•)" : "( )"}</span>{on ? "show" : "hide"}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
+              <section>
+                <div class="label">Yolo mode</div>
+                <div class="choices">
+                  {#each [true, false] as on (on)}
+                    <button class:on={on === app.yoloMode} onclick={() => app.setYoloMode(on)}>
+                      <span class="mark">{on === app.yoloMode ? "(•)" : "( )"}</span>{on ? "on" : "off"}
+                    </button>
+                  {/each}
+                </div>
               </section>
             {:else if tab === "trash"}
               <section>
