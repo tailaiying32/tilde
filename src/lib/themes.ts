@@ -179,7 +179,7 @@ type Prefs = {
   commentButton: boolean;
   /** The sidebar's inbox: chats that need you, gathered in a section of their own. */
   inbox: boolean;
-  /** Hovering a chat that needs you opens its peek card in the sidebar. */
+  /** Hovering a chat waiting on a prompt opens its peek card in the sidebar. */
   hoverPreview: boolean;
   /** How many recent chats each open project shows in the sidebar before "show more". */
   chatsPerProject: ChatsPerProject;
