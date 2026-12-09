@@ -17,13 +17,13 @@
 
   let { chat }: { chat: Chat } = $props();
 
-  type Group = "chat" | "project";
+  type Group = "chat" | "project" | "memory";
   /** Where a dragged doc would land. */
-  type Target = Group | "tabs" | "composer";
+  type Target = "chat" | "project" | "tabs" | "composer";
 
   let open = $state(false);
   let box = $state<HTMLElement>();
-  let lists = $state<{ chat: DocEntry[]; project: DocEntry[] }>({ chat: [], project: [] });
+  let lists = $state<{ chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] }>({ chat: [], project: [], memory: [] });
   /** The doc being renamed, or asked about deleting, by path. */
   let renaming = $state<string | null>(null);
   let deleting = $state<string | null>(null);
@@ -32,9 +32,13 @@
 
   async function reload() {
     void pins.load(chat.projectPath.trim());
-    const { chat: own, project } = await chat.listDocs();
+    const { chat: own, project, memory } = await chat.listDocs();
     // Pinned docs first; the sort keeps the rest newest first.
-    lists = { chat: own, project: [...project].sort((a, b) => Number(b.pinned) - Number(a.pinned)) };
+    lists = {
+      chat: own,
+      project: [...project].sort((a, b) => Number(b.pinned) - Number(a.pinned)),
+      memory: memory ?? [],
+    };
   }
 
   /** A doc's name: its first heading, else its file's name. */
@@ -151,7 +155,10 @@
     const at = document.elementFromPoint(x, y);
     if (!at) return null;
     const group = at.closest("[data-doc-group]")?.getAttribute("data-doc-group") as Group | undefined;
-    if (group && box?.contains(at)) return group === from ? null : group;
+    if (group && box?.contains(at)) {
+      if (from === "memory" || group === "memory") return null;
+      return group === from ? null : group;
+    }
     if (box?.contains(at)) return null;
     if (at.closest("[data-doc-drop]")) return "composer";
     if (at.closest("[data-doc-tabs]")) return "tabs";
@@ -221,7 +228,9 @@
         >{#if doc.pinned}<span class="pinned"><BarIcon name="pin" /></span>{/if}{label(doc)}</button
       >
       <span class="actions">
-        <button disabled={chat.busy && from === "chat"} onclick={() => pin(doc)}>{doc.pinned ? "unpin" : "pin"}</button>
+        {#if from !== "memory"}
+          <button disabled={chat.busy && from === "chat"} onclick={() => pin(doc)}>{doc.pinned ? "unpin" : "pin"}</button>
+        {/if}
         <button onclick={() => (renaming = doc.path)}>rename</button>
         <button class="danger" onclick={() => (deleting = doc.path)}>delete</button>
       </span>
@@ -256,6 +265,15 @@
         </div>
         {#each lists.project as doc (doc.path)}
           {@render row(doc, "project")}
+        {/each}
+      </div>
+      <div class="group" data-doc-group="memory">
+        <div class="heading">
+          <span>memory</span>
+          <button class="add" title="New memory note" onclick={() => start("memory")}>+</button>
+        </div>
+        {#each lists.memory as doc (doc.path)}
+          {@render row(doc, "memory")}
         {/each}
       </div>
     </div>

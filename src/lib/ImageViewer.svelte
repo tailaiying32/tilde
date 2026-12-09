@@ -9,8 +9,8 @@
   // image from the text (`[image: ...]`), which is fetched only once opened here.
   import { flushSync } from "svelte";
   import BarIcon from "./BarIcon.svelte";
-  import { readImage, readShownImage } from "./ipc";
-  import { imageType } from "./paths";
+  import { openShownVideo, readImage, readShownImage } from "./ipc";
+  import { imageType, SHOWN_VIDEO } from "./paths";
   import type { Chat } from "./state/chat.svelte";
 
   let { chat }: { chat: Chat } = $props();
@@ -20,8 +20,10 @@
   const file = $derived("path" in image ? image.path : null);
   const list = $derived(file === null ? chat.allImages : []);
   const at = $derived("n" in image ? list.findIndex((i) => i.n === image.n) : -1);
-  /** The address of the web image shown, if it's one. */
+  /** The address of the web image/video shown, if it's one. */
   const web = $derived(file !== null && /^https?:/i.test(file) ? file : null);
+  /** Whether the shown file is a video rather than a still image. */
+  const isVideo = $derived(file !== null && SHOWN_VIDEO.test(file.replace(/[?#].*$/, "")));
   const name = $derived(
     "n" in image ? `image ${image.n}` : (web ? image.path.replace(/[?#].*$/, "").replace(/\/+$/, "") : image.path).replace(/^.*[\\/]/, ""),
   );
@@ -29,15 +31,17 @@
   let url = $state<string | null>(null);
   let failed = $state(false);
   let size = $state<{ w: number; h: number } | null>(null);
+  let duration = $state<number | null>(null);
   /** Null when fitted; else the size, where 1 is one image pixel per screen pixel. */
   let zoom = $state<number | null>(null);
-  const actual = $derived(zoom !== null);
+  const actual = $derived(!isVideo && zoom !== null);
   /** Fitted, the picture is drawn smaller than its actual pixels. */
   let shrunk = $state(false);
 
   let root: HTMLElement;
   let stage: HTMLElement;
   let img = $state<HTMLImageElement>();
+  let video = $state<HTMLVideoElement>();
 
   $effect(() => {
     const shown = image;
@@ -45,14 +49,32 @@
     url = null;
     failed = false;
     size = null;
+    duration = null;
     zoom = null;
-    // A web image is drawn straight from its address.
+    // A web media link is loaded straight from its address.
     if ("path" in shown && /^https?:/i.test(shown.path)) {
       url = shown.path;
       return;
     }
     let made: string | null = null;
     let gone = false;
+    if ("path" in shown && SHOWN_VIDEO.test(shown.path)) {
+      openShownVideo(shown.path).then(
+        (mediaUrl) => {
+          if (gone) return;
+          url = mediaUrl;
+        },
+        (e) => {
+          if (gone) return;
+          failed = true;
+          chat.viewing = null;
+          chat.showError(`Couldn't open ${shown.path}: ${e}`);
+        },
+      );
+      return () => {
+        gone = true;
+      };
+    }
     const read = "n" in shown ? readImage(sessionId, shown.n) : readShownImage(shown.path);
     read.then(
       (bytes) => {
@@ -163,11 +185,29 @@
     };
   });
 
-  /** A web image that didn't load says so in the chat, like a linked file. */
+  function measureVideo() {
+    if (!video) return;
+    if (video.videoWidth && video.videoHeight) size = { w: video.videoWidth, h: video.videoHeight };
+    if (Number.isFinite(video.duration) && video.duration > 0) duration = video.duration;
+  }
+
+  function formatDuration(secs: number): string {
+    const total = Math.round(secs);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  }
+
+  /** A media link that didn't load says so in the chat, like a linked file. */
   function onError() {
-    if (!web) return;
-    chat.viewing = null;
-    chat.showError(`Couldn't load ${web}`);
+    if (web) {
+      chat.viewing = null;
+      chat.showError(`Couldn't load ${web}`);
+    } else if (isVideo) {
+      failed = true;
+    }
   }
 
   function step(by: number) {
@@ -184,20 +224,25 @@
     const el = document.activeElement as HTMLElement | null;
     if (e.defaultPrevented || (el && (el.tagName === "INPUT" || el.isContentEditable))) return;
     if (e.key === "Escape") close();
-    else if (e.key === "ArrowLeft") step(-1);
-    else if (e.key === "ArrowRight") step(1);
-    else if (e.key === "=" || e.key === "+") zoomBy(1.25);
-    else if (e.key === "-") zoomBy(0.8);
-    else if (e.key === "0") fit();
+    else if (isVideo && e.key === " " && video && el !== video) {
+      if (video.paused) void video.play();
+      else video.pause();
+    } else if (!isVideo && e.key === "ArrowLeft") step(-1);
+    else if (!isVideo && e.key === "ArrowRight") step(1);
+    else if (!isVideo && (e.key === "=" || e.key === "+")) zoomBy(1.25);
+    else if (!isVideo && e.key === "-") zoomBy(0.8);
+    else if (!isVideo && e.key === "0") fit();
     else return;
     e.preventDefault();
     e.stopPropagation();
   }
 
-  const label = $derived(
-    [name, failed ? "couldn't load" : size ? `${size.w}×${size.h}` : "", zoom === 1 ? "actual pixels" : zoom ? `${Math.round(zoom * 100)}%` : ""]
-      .filter(Boolean)
-      .join(" · "),
+  const meta = $derived(
+    [
+      failed ? "couldn't load" : size ? `${size.w}×${size.h}` : "",
+      isVideo && duration ? formatDuration(duration) : "",
+      !isVideo ? (zoom === 1 ? "actual pixels" : zoom ? `${Math.round(zoom * 100)}%` : "") : "",
+    ].filter(Boolean),
   );
 </script>
 
@@ -207,7 +252,12 @@
 <div class="viewer" bind:this={root} tabindex="-1" role="dialog" aria-label={name}>
   <!-- It covers the title bar's strip, so its empty space moves the window. -->
   <div class="bar" data-tauri-drag-region>
-    <span class="label">{label}</span>
+    <span class="label">
+      <span class="name">{name}</span>
+      {#each meta as piece}
+        <span class="meta">{piece}</span>
+      {/each}
+    </span>
     {#if list.length > 1}
       <span class="steps">
         <button disabled={at <= 0} title="Previous (←)" onclick={() => step(-1)}>‹</button>
@@ -218,20 +268,32 @@
     <button class="close" title="Close (Esc)" onclick={close}><BarIcon name="close" /></button>
   </div>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="stage" class:actual bind:this={stage} onwheel={onWheel} onclick={(e) => e.target === stage && close()}>
+  <div class="stage" class:actual bind:this={stage} onwheel={isVideo ? undefined : onWheel} onclick={(e) => e.target === stage && close()}>
     {#if url}
-      <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-      <img
-        bind:this={img}
-        src={url}
-        alt={name}
-        class:zoom-in={shrunk}
-        class:zoom-out={actual}
-        style:width={zoom ? `${actualWidth() * zoom}px` : null}
-        onload={measure}
-        onerror={onError}
-        onclick={toggle}
-      />
+      {#if isVideo}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video
+          bind:this={video}
+          src={url}
+          controls
+          playsinline
+          onloadedmetadata={measureVideo}
+          onerror={onError}
+        ></video>
+      {:else}
+        <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+        <img
+          bind:this={img}
+          src={url}
+          alt={name}
+          class:zoom-in={shrunk}
+          class:zoom-out={actual}
+          style:width={zoom ? `${actualWidth() * zoom}px` : null}
+          onload={measure}
+          onerror={onError}
+          onclick={toggle}
+        />
+      {/if}
     {/if}
   </div>
 </div>
@@ -259,9 +321,20 @@
     padding-left: calc(var(--toggle-x) + 2em + 2ch + var(--pad-x) * 0.8);
   }
   .label {
+    display: flex;
+    align-items: baseline;
+    gap: 2ch;
+    min-width: 0;
+  }
+  .label .name {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
+    color: var(--fg);
+  }
+  .label .meta {
+    flex-shrink: 0;
+    color: var(--faint);
   }
   .steps {
     display: flex;
@@ -293,7 +366,8 @@
   .stage.actual {
     overflow: auto;
   }
-  img {
+  img,
+  video {
     margin: auto;
     display: block;
     max-width: 100%;
@@ -301,6 +375,9 @@
     object-fit: contain;
     border: 1px solid var(--line);
     box-sizing: border-box;
+  }
+  video {
+    background: #000;
   }
   .actual img {
     max-width: none;

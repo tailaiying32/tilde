@@ -21,7 +21,8 @@ import { commentsExtension } from "./commentMarks";
 import { clipboardImages } from "./docImages";
 import type { DocComment } from "./comments";
 import { EditorState, Facet, MapMode, type Range, StateEffect, StateField } from "@codemirror/state";
-import { findExtension } from "./findMarks";
+import { findExtension, findState, setFind } from "./findMarks";
+import { matchesIn } from "../find";
 import {
   Decoration,
   type DecorationSet,
@@ -324,18 +325,57 @@ function cellPosition(state: EditorState, tableFrom: number, target: HTMLElement
   return line.from + Math.min(i, text.length);
 }
 
+/** Wraps every case-insensitive match of `query` in text nodes under `root`
+    with `.cm-find` (and `.cm-find-current` for the `activeIndex`-th match). */
+function highlightInElement(root: HTMLElement, query: string, activeIndex: number): void {
+  const q = query.toLowerCase();
+  if (!q) return;
+  const nodes: Text[] = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.nodeValue) nodes.push(n as Text);
+  }
+  let seen = 0;
+  for (const node of nodes) {
+    const text = node.nodeValue ?? "";
+    const lower = text.toLowerCase();
+    const same = lower.length === text.length;
+    const hits = matchesIn(same ? lower : text, same ? q : query);
+    if (!hits.length) continue;
+    const len = (same ? q : query).length;
+    const frag = document.createDocumentFragment();
+    let pos = 0;
+    for (const at of hits) {
+      if (at > pos) frag.append(text.slice(pos, at));
+      const span = document.createElement("span");
+      span.className = seen === activeIndex ? "cm-find cm-find-current" : "cm-find";
+      span.textContent = text.slice(at, at + len);
+      frag.append(span);
+      seen++;
+      pos = at + len;
+    }
+    if (pos < text.length) frag.append(text.slice(pos));
+    node.replaceWith(frag);
+  }
+}
+
 class TableWidget extends WidgetType {
-  constructor(readonly source: string) {
+  constructor(
+    readonly source: string,
+    readonly query: string,
+    readonly activeIndex: number,
+  ) {
     super();
   }
   eq(other: TableWidget) {
-    return other.source === this.source;
+    return other.source === this.source && other.query === this.query && other.activeIndex === this.activeIndex;
   }
   toDOM(view: EditorView) {
     const box = document.createElement("div");
     box.className = "md cm-md-table";
     // Safe: see the note at the top of markdown.ts.
     box.innerHTML = renderMarkdown(this.source);
+    if (this.query) highlightInElement(box, this.query, this.activeIndex);
     box.addEventListener("mousedown", (event) => {
       const target = event.target as HTMLElement;
       // A link, or an image waiting to load, is left to the panel's click
@@ -355,6 +395,9 @@ class TableWidget extends WidgetType {
 function tableDecorations(state: EditorState): DecorationSet {
   const out: Range<Decoration>[] = [];
   const focused = state.field(hasFocus);
+  const find = state.field(findState, false);
+  const query = find?.query ?? "";
+  const activeRange = find && find.current >= 0 ? find.ranges[find.current] : null;
   const doc = state.doc;
   syntaxTree(state).iterate({
     enter: (node) => {
@@ -362,8 +405,23 @@ function tableDecorations(state: EditorState): DecorationSet {
       const editing = focused && state.selection.ranges.some((r) => r.from <= node.to && r.to >= node.from);
       // Only a table on whole lines: one in a quote or list stays as source.
       const whole = doc.lineAt(node.from).from === node.from && doc.lineAt(node.to).to === node.to;
-      if (!editing && whole) {
-        const widget = new TableWidget(doc.sliceString(node.from, node.to));
+      // If the active Cmd+F match sits on raw markdown syntax (pipes or the |---| divider row),
+      // show the table's source so CodeMirror's own highlight marks it cleanly.
+      const delimLine = doc.lineAt(node.from).number + 1;
+      const activeInTable = Boolean(activeRange && activeRange.from >= node.from && activeRange.to <= node.to);
+      const activeOnSyntax =
+        activeInTable &&
+        (query.includes("|") || (delimLine <= doc.lines && doc.lineAt(activeRange!.from).number === delimLine));
+      if (!editing && whole && !activeOnSyntax) {
+        let activeIndex = -1;
+        if (activeInTable && find) {
+          activeIndex = 0;
+          for (let i = 0; i < find.current; i++) {
+            const r = find.ranges[i];
+            if (r.from >= node.from && r.to <= node.to) activeIndex++;
+          }
+        }
+        const widget = new TableWidget(doc.sliceString(node.from, node.to), query, activeIndex);
         out.push(Decoration.replace({ widget, block: true }).range(node.from, node.to));
       }
       return false;
@@ -378,7 +436,7 @@ const tables = StateField.define<DecorationSet>({
     const redo =
       tr.docChanged ||
       tr.selection ||
-      tr.effects.some((e) => e.is(setFocus)) ||
+      tr.effects.some((e) => e.is(setFocus) || e.is(setFind)) ||
       syntaxTree(tr.state) !== syntaxTree(tr.startState);
     return redo ? tableDecorations(tr.state) : value;
   },

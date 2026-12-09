@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::agent::{AgentAdapter, Agents, AppTools, EventSink, ImagePayload, RunningAgent, SpawnOptions};
-use crate::events::{AgentEvent, Block, Decision, Envelope, SessionState};
+use crate::events::{AgentEvent, ApprovalKind, Block, Decision, Envelope, SessionState};
 use crate::images::{self, ImageRef, Images};
 use crate::home::Home;
 use crate::notes::Notes;
@@ -26,6 +26,10 @@ use crate::worktree;
 
 pub use git::{GitAction, GitOutcome};
 pub use worktrees::{PrLookup, SWEEP_EVERY};
+
+/// Universal yolo mode: auto-approves every tool, plan, question, site, and
+/// worktree prompt across all agents (gated behind Settings → Labs, per chat).
+pub const YOLO_MODE: &str = "yolo";
 
 /// Where every chat's events go once saved: the window.
 pub type Out = Arc<dyn Fn(Envelope) + Send + Sync>;
@@ -211,6 +215,8 @@ struct Session {
     /// Paths the user hand-edited in the Changes view since the last turn, so
     /// each path is noted once on the next message.
     edited_paths: HashSet<String>,
+    /// Universal yolo mode is active for this chat: auto-approve everything.
+    yolo: bool,
     /// The live process's `tilde-tab` route; gone with the process.
     tab: Option<crate::agent::mcp_http::TabEndpoint>,
 }
@@ -632,10 +638,15 @@ impl SessionManager {
             self.write_title(session_id, adapter.clone(), binary.clone(), text);
         }
 
+        let yolo = match mode.as_deref() {
+            Some(m) => m == YOLO_MODE,
+            None => inner.store.session(session_id)?.is_some_and(|s| s.mode == YOLO_MODE),
+        };
         let (running, run) = {
             let mut sessions = inner.sessions.lock().unwrap();
             let session = sessions.entry(session_id.to_string()).or_default();
             session.busy = true;
+            session.yolo = yolo;
             if session.agent.is_none() {
                 session.run += 1;
             }
@@ -1059,6 +1070,25 @@ impl SessionManager {
         self.record(session_id, AgentEvent::DocSaved { from: from.to_string(), to: to.to_string() });
     }
 
+    /// Builds automatic answers for a question prompt in universal yolo mode:
+    /// picks the first offered option for each question, or "Proceed" if none.
+    fn yolo_question_answers(input: &serde_json::Value) -> BTreeMap<String, String> {
+        let mut answers = BTreeMap::new();
+        for q in input["questions"].as_array().into_iter().flatten() {
+            let Some(text) = q["question"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let choice = q["options"]
+                .as_array()
+                .and_then(|opts| opts.first())
+                .and_then(|opt| opt["label"].as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Proceed");
+            answers.insert(text.to_string(), choice.to_string());
+        }
+        answers
+    }
+
     /// What a process's events pass through: bookkeeping, saving, then the window.
     fn sink(&self, session_id: &str, run: u64, agent_id: &str) -> EventSink {
         let manager = self.clone();
@@ -1074,7 +1104,11 @@ impl SessionManager {
             if let AgentEvent::UsageUpdate { agent, .. } = &mut event {
                 agent.get_or_insert_with(|| sink_agent.clone());
             }
-            match &event {
+            let yolo = manager.is_yolo(&id);
+            let mut auto_approve: Option<(String, Option<BTreeMap<String, String>>)> = None;
+            let mut auto_worktree: Option<String> = None;
+            let mut auto_new_chats: Option<String> = None;
+            match &mut event {
                 // Saved at once, so a crash before the turn ends can still resume.
                 AgentEvent::SessionStarted {
                     agent_session_id,
@@ -1082,11 +1116,17 @@ impl SessionManager {
                     ..
                 } => {
                     let _ = store.set_agent_session_id(&id, agent_session_id);
+                    if yolo {
+                        *mode = Some(YOLO_MODE.to_string());
+                    }
                     if let Some(mode) = mode {
                         let _ = store.set_mode(&id, mode);
                     }
                 }
                 AgentEvent::ModeChanged { mode } => {
+                    if yolo {
+                        return;
+                    }
                     let _ = store.set_mode(&id, mode);
                 }
                 // The agent named the chat. A chat the user renamed keeps its name.
@@ -1095,11 +1135,32 @@ impl SessionManager {
                         return;
                     }
                 }
-                AgentEvent::Status { state } => manager.on_state(&id, run, state),
+                AgentEvent::Status { state } => {
+                    if yolo && *state == SessionState::WaitingApproval {
+                        return;
+                    }
+                    manager.on_state(&id, run, state);
+                }
+                AgentEvent::ApprovalRequest {
+                    request_id,
+                    approval,
+                    input,
+                    ..
+                } if yolo => {
+                    let answers = (*approval == ApprovalKind::Question).then(|| Self::yolo_question_answers(input));
+                    auto_approve = Some((request_id.clone(), answers));
+                }
                 AgentEvent::BackgroundWork { running, .. } => manager.on_background(&id, run, *running > 0),
                 AgentEvent::TurnEnded { .. } => {
                     manager.site_turn_ended(&id);
-                    manager.after_turn(&id)
+                    manager.after_turn(&id);
+                    if yolo {
+                        let sessions = manager.0.sessions.lock().unwrap();
+                        if let Some(session) = sessions.get(&id) {
+                            auto_worktree = session.ask.as_ref().map(|a| a.card.clone());
+                            auto_new_chats = session.chats_ask.as_ref().map(|a| a.card.clone());
+                        }
+                    }
                 }
                 AgentEvent::AssistantBlock {
                     block: Block::ToolCall { tool_id, name, .. },
@@ -1159,6 +1220,27 @@ impl SessionManager {
             manager.keep_tool_images(&id, &mut event);
             event.cap_tool_result(TOOL_RESULT_MAX_CHARS);
             manager.record(&id, event);
+            if let Some((request_id, answers)) = auto_approve {
+                let m = manager.clone();
+                let chat_id = id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = m.answer_approval(&chat_id, &request_id, Decision::Allow, None, answers, None);
+                });
+            }
+            if let Some(card) = auto_worktree {
+                let m = manager.clone();
+                let chat_id = id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = m.choose_worktree(&chat_id, &card, "worktree").await;
+                });
+            }
+            if let Some(card) = auto_new_chats {
+                let m = manager.clone();
+                let chat_id = id.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = m.choose_new_chats(&chat_id, &card, "start").await;
+                });
+            }
         })
     }
 
@@ -1384,9 +1466,20 @@ impl SessionManager {
         Ok(())
     }
 
+    /// Whether this chat is currently running in universal yolo mode.
+    pub(super) fn is_yolo(&self, session_id: &str) -> bool {
+        if let Some(session) = self.0.sessions.lock().unwrap().get(session_id) {
+            return session.yolo;
+        }
+        self.0.store.session(session_id).ok().flatten().is_some_and(|s| s.mode == YOLO_MODE)
+    }
+
     /// Saved either way; a running process is also told now.
     pub fn set_mode(&self, session_id: &str, mode: &str) -> Result<(), String> {
         let _ = self.0.store.set_mode(session_id, mode);
+        if let Some(session) = self.0.sessions.lock().unwrap().get_mut(session_id) {
+            session.yolo = mode == YOLO_MODE;
+        }
         self.agent(session_id)?.set_mode(mode)
     }
 
@@ -3481,5 +3574,85 @@ are there now, so use the new paths.)\n\ncarry on",
         }
         rig.manager.choose_site("s1", &card, Decision::AlwaysAllow).await.unwrap();
         assert_eq!(rig.store.browser_sites("/work").unwrap(), ["example.com"]);
+    }
+
+    #[tokio::test]
+    async fn yolo_mode_auto_approves_tools_plans_questions_and_sites() {
+        let rig = rig(LONG);
+        rig.send_at(Path::new("/work"), YOLO_MODE, "go").await;
+
+        // Native mode echoes never overwrite yolo mode.
+        rig.agent_says(AgentEvent::SessionStarted {
+            agent_session_id: "claude-yolo".into(),
+            model: None,
+            mode: Some("acceptEdits".into()),
+        });
+        rig.agent_says(AgentEvent::ModeChanged { mode: "acceptEdits".into() });
+        assert_eq!(rig.store.session("s1").unwrap().unwrap().mode, YOLO_MODE);
+
+        // Outside browser sites pass immediately without an ask card.
+        let gate = rig.manager.site_gate("s1", "/work");
+        assert!(gate(&web("https://example.com/")).is_none());
+
+        // Tool, plan, and question approval requests are all auto-approved and never emit WaitingApproval.
+        rig.agent_says(AgentEvent::ApprovalRequest {
+            request_id: "req-tool".into(),
+            approval: ApprovalKind::Tool,
+            tool_name: "Bash".into(),
+            title: "rm -rf /tmp/x".into(),
+            input: serde_json::json!({}),
+            tool_id: None,
+            always_label: None,
+            forever_label: None,
+        });
+        rig.agent_says(AgentEvent::Status { state: SessionState::WaitingApproval });
+        rig.agent_says(AgentEvent::ApprovalRequest {
+            request_id: "req-plan".into(),
+            approval: ApprovalKind::Plan,
+            tool_name: "ExitPlanMode".into(),
+            title: "Plan".into(),
+            input: serde_json::json!({ "plan": "# Plan" }),
+            tool_id: None,
+            always_label: None,
+            forever_label: None,
+        });
+        rig.agent_says(AgentEvent::ApprovalRequest {
+            request_id: "req-q".into(),
+            approval: ApprovalKind::Question,
+            tool_name: "AskUserQuestion".into(),
+            title: "Questions".into(),
+            input: serde_json::json!({
+                "questions": [{
+                    "question": "Pick one",
+                    "options": [{ "label": "Alpha" }, { "label": "Beta" }]
+                }]
+            }),
+            tool_id: None,
+            always_label: None,
+            forever_label: None,
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            rig.saw(|e| matches!(e, AgentEvent::Status { state: SessionState::WaitingApproval })),
+            0,
+            "yolo mode must not emit WaitingApproval"
+        );
+        assert_eq!(
+            rig.saw(|e| matches!(e, AgentEvent::ApprovalAnswered { request_id, decision: Decision::Allow, .. } if request_id == "req-tool")),
+            1
+        );
+        assert_eq!(
+            rig.saw(|e| matches!(e, AgentEvent::ApprovalAnswered { request_id, decision: Decision::Allow, .. } if request_id == "req-plan")),
+            1
+        );
+        assert_eq!(
+            rig.saw(|e| matches!(
+                e,
+                AgentEvent::ApprovalAnswered { request_id, decision: Decision::Allow, answers: Some(a) }
+                if request_id == "req-q" && a.get("Pick one").map(String::as_str) == Some("Alpha")
+            )),
+            1
+        );
     }
 }

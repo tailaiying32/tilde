@@ -24,7 +24,8 @@ mod terminal;
 mod update;
 mod worktree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -67,6 +68,8 @@ struct AppState {
     keep_awake: keep_awake::KeepAwake,
     /// Mac menu bar icon and quick-act dropdown state.
     menubar: menubar::MenubarState,
+    /// Local video files currently opened in the media viewer, keyed by opaque token.
+    media: Arc<Mutex<HashMap<String, PathBuf>>>,
 }
 
 #[tauri::command]
@@ -777,8 +780,144 @@ fn extension(path: &Path) -> String {
 }
 
 /// Image files a link in the chat opens in the app's image view: the kinds
-/// the window can draw. Keep in step with `SHOWN_IMAGE` in src/lib/clicks.ts.
+/// the window can draw. Keep in step with `SHOWN_IMAGE` in src/lib/paths.ts.
 const SHOWN_IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "svg"];
+
+/// Video files a link in the chat opens in the app's media view.
+/// Keep in step with `SHOWN_VIDEO` in src/lib/paths.ts.
+const SHOWN_VIDEO_EXTENSIONS: [&str; 5] = ["mp4", "mov", "webm", "m4v", "ogv"];
+
+/// Max bytes sent per open-ended HTTP Range response for local video streaming.
+const VIDEO_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+
+fn video_mime(path: &Path) -> &'static str {
+    match extension(path).as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Registers a local video file for the `tilde-media` streaming protocol and
+/// returns its URL. Only video files on disk are accepted.
+#[tauri::command]
+fn open_shown_video(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let file = PathBuf::from(&path);
+    if !SHOWN_VIDEO_EXTENSIONS.contains(&extension(&file).as_str()) {
+        return Err("That isn't a supported video file".to_string());
+    }
+    if !file.is_file() {
+        return Err("It isn't there".to_string());
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mut media = state.media.lock().unwrap();
+    if media.len() >= 64 {
+        media.clear();
+    }
+    media.insert(token.clone(), file);
+    #[cfg(windows)]
+    let url = format!("http://tilde-media.localhost/{token}");
+    #[cfg(not(windows))]
+    let url = format!("tilde-media://localhost/{token}");
+    Ok(url)
+}
+
+/// Serves registered local video files with HTTP Range (`206 Partial Content`)
+/// support so WebKit and WebView2 can seek and play large files without
+/// buffering the entire file into memory.
+fn serve_media(path: &Path, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
+    let bad = |status: tauri::http::StatusCode, msg: &str| {
+        tauri::http::Response::builder()
+            .status(status)
+            .header("Content-Type", "text/plain")
+            .body(msg.as_bytes().to_vec())
+            .unwrap()
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return bad(tauri::http::StatusCode::NOT_FOUND, "Not found");
+    };
+    let Ok(meta) = file.metadata() else {
+        return bad(tauri::http::StatusCode::INTERNAL_SERVER_ERROR, "Metadata error");
+    };
+    let total = meta.len();
+    let mime = video_mime(path);
+    if total == 0 {
+        return tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::OK)
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Length", "0")
+            .body(Vec::new())
+            .unwrap();
+    }
+    if let Some(spec) = range_header.and_then(|h| h.strip_prefix("bytes=")) {
+        let first = spec.split(',').next().unwrap_or("").trim();
+        let Some((s, e)) = first.split_once('-') else {
+            return bad(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range");
+        };
+        let (start, end) = if s.is_empty() {
+            let suffix = e.parse::<u64>().unwrap_or(0);
+            if suffix == 0 {
+                return bad(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range");
+            }
+            (total.saturating_sub(suffix), total - 1)
+        } else {
+            let Ok(start) = s.parse::<u64>() else {
+                return bad(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range");
+            };
+            if start >= total {
+                return tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header("Content-Range", format!("bytes */{total}"))
+                    .body(Vec::new())
+                    .unwrap();
+            }
+            let end = if e.is_empty() {
+                (start + VIDEO_CHUNK_BYTES - 1).min(total - 1)
+            } else {
+                e.parse::<u64>().unwrap_or(total - 1).min(total - 1)
+            };
+            (start, end)
+        };
+        if start > end {
+            return bad(tauri::http::StatusCode::RANGE_NOT_SATISFIABLE, "Invalid range");
+        }
+        let count = (end - start + 1) as usize;
+        let mut buf = vec![0u8; count];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return bad(tauri::http::StatusCode::INTERNAL_SERVER_ERROR, "Read error");
+        }
+        return tauri::http::Response::builder()
+            .status(tauri::http::StatusCode::PARTIAL_CONTENT)
+            .header("Content-Type", mime)
+            .header("Accept-Ranges", "bytes")
+            .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+            .header("Content-Length", count.to_string())
+            .body(buf)
+            .unwrap();
+    }
+    let count = total.min(VIDEO_CHUNK_BYTES) as usize;
+    let mut buf = vec![0u8; count];
+    if file.read_exact(&mut buf).is_err() {
+        return bad(tauri::http::StatusCode::INTERNAL_SERVER_ERROR, "Read error");
+    }
+    let status = if (count as u64) < total {
+        tauri::http::StatusCode::PARTIAL_CONTENT
+    } else {
+        tauri::http::StatusCode::OK
+    };
+    let mut builder = tauri::http::Response::builder()
+        .status(status)
+        .header("Content-Type", mime)
+        .header("Accept-Ranges", "bytes")
+        .header("Content-Length", count.to_string());
+    if (count as u64) < total {
+        builder = builder.header("Content-Range", format!("bytes 0-{}/{total}", count - 1));
+    }
+    builder.body(buf).unwrap()
+}
 
 /// A dropped image file's bytes. Only image files, and only up to a size.
 fn read_image_file_at(path: &Path) -> Result<Vec<u8>, String> {
@@ -977,7 +1116,11 @@ async fn write_preferences(state: State<'_, AppState>, text: String) -> Result<(
 /// shows. `project` is the project's main folder, never a worktree, so every
 /// chat of it shares the docs, and a chat not sent yet still sees them.
 fn doc_places(sessions: &SessionManager, chat_id: &str, project: &str) -> Result<docs::Places, String> {
-    Ok(docs::Places { chat: sessions.notes().folder(chat_id)?, project: sessions.home().project_docs(project) })
+    Ok(docs::Places {
+        chat: sessions.notes().folder(chat_id)?,
+        project: sessions.home().project_docs(project),
+        memory: sessions.home().project_memory(project),
+    })
 }
 
 /// A doc's file name, as its pin is kept.
@@ -1048,7 +1191,12 @@ async fn create_doc(state: State<'_, AppState>, chat_id: String, project: String
     let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let places = doc_places(&state.sessions, &chat_id, &project)?;
-        let made = docs::create(if group == "project" { &places.project } else { &places.chat })?;
+        let folder = match group.as_str() {
+            "project" => &places.project,
+            "memory" => &places.memory,
+            _ => &places.chat,
+        };
+        let made = docs::create(folder)?;
         state.docs.read(&made)?;
         Ok(made.display().to_string())
     })
@@ -1748,6 +1896,23 @@ pub fn run() {
     }
     log::install_panic_hook();
     tauri::Builder::default()
+        .register_uri_scheme_protocol("tilde-media", |ctx, req| {
+            let token = req.uri().path().trim_start_matches('/');
+            let path = ctx
+                .app_handle()
+                .try_state::<AppState>()
+                .and_then(|s| s.media.lock().unwrap().get(token).cloned());
+            match path {
+                Some(path) => {
+                    let range = req.headers().get("range").and_then(|v| v.to_str().ok());
+                    serve_media(&path, range)
+                }
+                None => tauri::http::Response::builder()
+                    .status(tauri::http::StatusCode::NOT_FOUND)
+                    .body(Vec::new())
+                    .unwrap(),
+            }
+        })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -2009,6 +2174,7 @@ pub fn run() {
                 docs: Arc::default(),
                 keep_awake,
                 menubar: menubar::MenubarState::new(),
+                media: Arc::default(),
             });
             if let Err(e) = menubar::setup(app.handle()) {
                 log::write(log::Level::Warn, "menubar", &format!("setup failed: {e}"));
@@ -2143,6 +2309,7 @@ pub fn run() {
             read_image,
             read_image_file,
             read_shown_image,
+            open_shown_video,
             file_kind,
             open_file,
             clipboard_files,
@@ -2209,6 +2376,36 @@ mod provider_tests {
         assert_eq!(load_connected_agents(&store), Some(vec![]));
 
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_media_supports_full_and_byte_range_requests() {
+        let dir = std::env::temp_dir().join(format!("tilde-media-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.mp4");
+        std::fs::write(&file, b"0123456789abcdef").unwrap();
+
+        let full = serve_media(&file, None);
+        assert_eq!(full.status(), tauri::http::StatusCode::OK);
+        assert_eq!(full.headers().get("content-type").unwrap(), "video/mp4");
+        assert_eq!(full.body(), b"0123456789abcdef");
+
+        let slice = serve_media(&file, Some("bytes=2-5"));
+        assert_eq!(slice.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(slice.headers().get("content-range").unwrap(), "bytes 2-5/16");
+        assert_eq!(slice.body(), b"2345");
+
+        let open = serve_media(&file, Some("bytes=10-"));
+        assert_eq!(open.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(open.headers().get("content-range").unwrap(), "bytes 10-15/16");
+        assert_eq!(open.body(), b"abcdef");
+
+        let suffix = serve_media(&file, Some("bytes=-4"));
+        assert_eq!(suffix.status(), tauri::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(suffix.headers().get("content-range").unwrap(), "bytes 12-15/16");
+        assert_eq!(suffix.body(), b"cdef");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

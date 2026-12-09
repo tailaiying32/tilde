@@ -589,7 +589,7 @@ fn mode_policy(mode: &str, roots: &[String]) -> (&'static str, Value) {
     match mode {
         SIDE_MODE => ("never", json!({ "type": "readOnly", "networkAccess": false })),
         "read-only" => ("on-request", json!({ "type": "readOnly", "networkAccess": false })),
-        "full-access" => ("never", json!({ "type": "dangerFullAccess" })),
+        "full-access" | crate::sessions::YOLO_MODE => ("never", json!({ "type": "dangerFullAccess" })),
         _ => (
             "on-request",
             json!({
@@ -608,7 +608,7 @@ fn mode_sandbox(mode: &str) -> (&'static str, &'static str) {
     match mode {
         SIDE_MODE => ("never", "read-only"),
         "read-only" => ("on-request", "read-only"),
-        "full-access" => ("never", "danger-full-access"),
+        "full-access" | crate::sessions::YOLO_MODE => ("never", "danger-full-access"),
         _ => ("on-request", "workspace-write"),
     }
 }
@@ -646,7 +646,10 @@ fn spawn(opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, S
     let mode = if opts.side.is_some() {
         SIDE_MODE.to_string()
     } else {
-        opts.mode.clone().filter(|m| MODES.contains(&m.as_str())).unwrap_or_else(|| DEFAULT_MODE.to_string())
+        opts.mode
+            .clone()
+            .filter(|m| MODES.contains(&m.as_str()) || m == crate::sessions::YOLO_MODE)
+            .unwrap_or_else(|| DEFAULT_MODE.to_string())
     };
     let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
     let (items_tx, items_rx) = mpsc::unbounded_channel::<Item>();
@@ -2342,7 +2345,7 @@ not your original:\n\n{plan}"
     }
 
     fn set_mode(&self, mode: &str) -> Result<(), String> {
-        if !MODES.contains(&mode) {
+        if !MODES.contains(&mode) && mode != crate::sessions::YOLO_MODE {
             return Err(format!("Codex has no mode {mode}"));
         }
         self.shared.state.lock().unwrap().mode = mode.to_string();
