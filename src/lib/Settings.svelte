@@ -35,6 +35,7 @@
   } from "./ipc";
   import type { AgentModels } from "./models";
   import type { AppState, Limit } from "./state/app.svelte";
+  import { MAC } from "./state/tabKeys";
   import {
     APP_ICONS,
     appIcons,
@@ -772,6 +773,19 @@
                   {/each}
                 </div>
               </section>
+
+              {#if MAC}
+                <section>
+                  <div class="label">Menu bar pop-ups</div>
+                  <div class="choices">
+                    {#each [true, false] as on (on)}
+                      <button class:on={on === app.menubarPopups} onclick={() => app.setMenubarPopups(on)}>
+                        <span class="mark">{on === app.menubarPopups ? "(•)" : "( )"}</span>{on ? "on" : "off"}
+                      </button>
+                    {/each}
+                  </div>
+                </section>
+              {/if}
 
               <section>
                 <div class="label">Chats per project</div>

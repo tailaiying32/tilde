@@ -100,6 +100,17 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* The Mac menu bar dropdown window is transparent around its rounded card. */
+:root.menubar,
+:root.menubar body {
+  background: transparent;
+  height: auto;
+}
+:root.menubar #app {
+  height: auto;
+  overflow: visible;
+}
+
 /* Selected text is always readable, whatever colour it was: solid accent
    behind, background colour on top. */
 ::selection {

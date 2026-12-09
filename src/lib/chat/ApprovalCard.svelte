@@ -1,17 +1,37 @@
+<script module lang="ts">
+  import type { AgentId } from "../ipc";
+  import type { Chat } from "../state/chat.svelte";
+
+  /** Minimal surface ApprovalCard needs from its host chat (satisfied by Chat and the menu bar proxy). */
+  export interface ApprovalHost {
+    root: string;
+    agent: AgentId;
+    answer: Chat["answer"];
+    chooseWorktree: Chat["chooseWorktree"];
+    chooseSite: Chat["chooseSite"];
+    chooseNewChats: Chat["chooseNewChats"];
+    openDropped?: Chat["openDropped"];
+  }
+</script>
+
 <script lang="ts">
   // The one boxed element in the chat, for tool approvals and questions. (A
   // plan is answered in the side panel.) Mouse only: no key approves or
   // denies, so a stray keypress can never approve a command.
-  import type { ApprovalItem, Chat } from "../state/chat.svelte";
+  import type { ApprovalItem } from "../state/chat.svelte";
   import { agentLabel } from "../ipc";
   import { diffLines, title } from "../tools";
   import Clipped from "./Clipped.svelte";
   import FileWord from "./FileWord.svelte";
   import Markdown from "./Markdown.svelte";
 
-  // `bare`: shown inside the sidebar's peek card, which draws the frame.
-  let { item, chat, bare = false, onanswer }: { item: ApprovalItem; chat: Chat; bare?: boolean; onanswer?: () => void } =
-    $props();
+  // `bare`: shown inside the sidebar's peek card or menu bar dropdown, which draws the frame.
+  let {
+    item,
+    chat,
+    bare = false,
+    onanswer,
+  }: { item: ApprovalItem; chat: ApprovalHost; bare?: boolean; onanswer?: () => void } = $props();
 
   const call = $derived({ toolId: "", name: item.toolName, input: item.input });
   const diff = $derived(diffLines(call));
@@ -117,7 +137,7 @@
       <div class="started">
         {#each item.started as c}
           {#if c.session_id}
-            <FileWord word={`[@${c.title}]`} path={`chat:${c.session_id}`} onopen={(p) => chat.openDropped(p)} />
+            <FileWord word={`[@${c.title}]`} path={`chat:${c.session_id}`} onopen={(p) => chat.openDropped?.(p)} />
           {:else}
             <div class="faint">{c.title} <span class="denied">couldn't start: {c.error}</span></div>
           {/if}

@@ -1646,6 +1646,12 @@ Object.assign(commands, {
   },
   update_check: () => null,
   update_install: () => {},
+  menubar_sync: () => {},
+  menubar_state: () => null,
+  menubar_pop: () => {},
+  menubar_hide: () => {},
+  menubar_resize: () => {},
+  menubar_action: () => {},
 });
 
 (window as any).__TAURI_INTERNALS__ = {

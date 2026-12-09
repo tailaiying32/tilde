@@ -60,6 +60,16 @@ export function markSvg(colour: string): string {
   );
 }
 
+/** `~/` centred on a square canvas for rasterising the macOS menu bar template icon. */
+export function traySvg(): string {
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="87.5 80 860 860">` +
+    `<defs><clipPath id="level"><polygon points="${LEVEL_CUT}"/></clipPath></defs>` +
+    glyphSvg("#000000") +
+    `</svg>`
+  );
+}
+
 /** The icon as a standalone SVG picture. */
 export function iconSvg(c: IconColours, { dev = false, bleed = false }: IconOptions = {}): string {
   const glyph = glyphSvg(c.accent);

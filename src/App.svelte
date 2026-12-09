@@ -60,6 +60,7 @@
   import { MAC, tabKeyFrom } from "./lib/state/tabKeys";
   import { closeFind, openFind, openFindIn } from "./lib/find";
   import { installHistoryKeys, runHistory } from "./lib/history";
+  import { mountMenubarBridge } from "./lib/menubar.svelte";
   import type { Chat } from "./lib/state/chat.svelte";
   import {
     applyAppIcon,
@@ -232,6 +233,7 @@
     }
   };
   $effect(() => installHistoryKeys());
+  $effect(() => (MAC ? mountMenubarBridge(app) : undefined));
   // Keys the terminal leaves to the window: the app's own Cmd shortcuts,
   // the tab keys among them (see tabKeys.ts), and Ctrl+Shift+F off Mac.
   terminals.keys = (e) =>
