@@ -12,6 +12,7 @@ mod images;
 mod keep_awake;
 mod locate;
 mod log;
+mod menubar;
 mod notes;
 mod panel;
 mod sessions;
@@ -64,6 +65,43 @@ struct AppState {
     docs: Arc<docs::Docs>,
     /// Holds the computer awake while the user is away.
     keep_awake: keep_awake::KeepAwake,
+    /// Mac menu bar icon and quick-act dropdown state.
+    menubar: menubar::MenubarState,
+}
+
+#[tauri::command]
+fn menubar_sync(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    snapshot: serde_json::Value,
+    count: usize,
+) {
+    menubar::sync(&app, &state.menubar, snapshot, count);
+}
+
+#[tauri::command]
+fn menubar_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
+    state.menubar.snapshot()
+}
+
+#[tauri::command]
+fn menubar_pop(app: tauri::AppHandle, request_id: String) {
+    menubar::pop(&app, request_id);
+}
+
+#[tauri::command]
+fn menubar_hide(app: tauri::AppHandle) {
+    menubar::hide(&app);
+}
+
+#[tauri::command]
+fn menubar_resize(app: tauri::AppHandle, width: f64, height: f64) {
+    menubar::resize(&app, width, height);
+}
+
+#[tauri::command]
+fn menubar_action(app: tauri::AppHandle, action: serde_json::Value) {
+    menubar::action(&app, action);
 }
 
 /// Starts keep awake, or changes the one running. Overnight takes its end
@@ -1965,13 +2003,21 @@ pub fn run() {
                 agents,
                 docs: Arc::default(),
                 keep_awake,
+                menubar: menubar::MenubarState::new(),
             });
+            if let Err(e) = menubar::setup(app.handle()) {
+                log::write(log::Level::Warn, "menubar", &format!("setup failed: {e}"));
+            }
             Ok(())
         })
         // Back in front: pull requests merged or closed meanwhile show at once.
         // The first focus, at launch, waits until startup has settled.
         .on_window_event(|window, event| {
+            if window.label() != "main" {
+                return;
+            }
             if let tauri::WindowEvent::Focused(true) = event {
+                menubar::hide(window.app_handle());
                 if let Some(state) = window.try_state::<AppState>() {
                     let sessions = state.sessions.clone();
                     let side = state.side.clone();
@@ -2100,6 +2146,12 @@ pub fn run() {
             autotest_report,
             update::update_check,
             update::update_install,
+            menubar_sync,
+            menubar_state,
+            menubar_pop,
+            menubar_hide,
+            menubar_resize,
+            menubar_action,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
@@ -2113,6 +2165,7 @@ pub fn run() {
 /// Quitting: asks every chat's process to finish up, and waits briefly. Also
 /// run by an update on Windows, which ends the app without a normal quit.
 pub(crate) fn finish_up(app: &tauri::AppHandle) {
+    menubar::hide(app);
     if let Some(state) = app.try_state::<AppState>() {
         state.keep_awake.shutdown();
         state.terminals.shutdown();

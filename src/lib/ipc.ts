@@ -793,3 +793,56 @@ export const diffPatchHunk = (
     replacementLines,
     expectedMtimeMs,
   });
+
+// ---- Mac menu bar quick-act dropdown ----
+
+export type MenubarItem = {
+  sessionId: string;
+  title: string;
+  projectName: string;
+  root: string;
+  agent: AgentId;
+  said: string;
+  ask: unknown;
+};
+
+export type MenubarSnapshot = {
+  items: MenubarItem[];
+  paused: boolean;
+  themeVars: Record<string, string>;
+  dark: boolean;
+  size: string;
+  fontSize: number;
+};
+
+export type MenubarAction =
+  | {
+      kind: "answer";
+      sessionId: string;
+      requestId: string;
+      decision: Decision;
+      message?: string;
+      answers?: Record<string, string>;
+    }
+  | { kind: "worktree"; sessionId: string; requestId: string; choice: WorktreeChoice }
+  | { kind: "site"; sessionId: string; requestId: string; decision: Decision }
+  | { kind: "new_chats"; sessionId: string; requestId: string; choice: NewChatsChoice }
+  | { kind: "open_plan"; sessionId: string }
+  | { kind: "open_chat"; sessionId: string }
+  | { kind: "open_doc"; sessionId: string; path: string }
+  | { kind: "open_image"; sessionId: string; path: string }
+  | { kind: "open_tilde" }
+  | { kind: "toggle_pause" };
+
+export type MenubarOpened = {
+  mode: "auto" | "manual";
+  focusRequestId: string | null;
+};
+
+export const menubarSync = (snapshot: MenubarSnapshot, count: number) =>
+  invoke<void>("menubar_sync", { snapshot, count });
+export const menubarState = () => invoke<MenubarSnapshot | null>("menubar_state");
+export const menubarPop = (requestId: string) => invoke<void>("menubar_pop", { requestId });
+export const menubarHide = () => invoke<void>("menubar_hide");
+export const menubarResize = (width: number, height: number) => invoke<void>("menubar_resize", { width, height });
+export const menubarAction = (action: MenubarAction) => invoke<void>("menubar_action", { action });

@@ -1,22 +1,28 @@
 import { mount } from "svelte";
 import App from "./App.svelte";
+import MenubarApp from "./lib/menubar/MenubarApp.svelte";
 import { logUi } from "./lib/ipc";
+
+const isMenubar = new URLSearchParams(window.location.search).get("window") === "menubar";
 
 // On a Mac the window draws into its own title bar (see tauri.conf.json), and
 // the sidebar leaves room at its top for the window buttons.
 if (navigator.userAgent.includes("Mac")) document.documentElement.classList.add("mac");
 if (navigator.userAgent.includes("Windows")) document.documentElement.classList.add("win");
+if (isMenubar) document.documentElement.classList.add("menubar");
 
 // Settings saved before the app was renamed from Harness keep working: each
 // `harness.` entry is copied to its `tilde.` name once, unless that is set.
-for (const key of Object.keys(localStorage)) {
-  if (!key.startsWith("harness.")) continue;
-  const renamed = "tilde." + key.slice("harness.".length);
-  if (localStorage.getItem(renamed) === null) localStorage.setItem(renamed, localStorage.getItem(key)!);
+if (!isMenubar) {
+  for (const key of Object.keys(localStorage)) {
+    if (!key.startsWith("harness.")) continue;
+    const renamed = "tilde." + key.slice("harness.".length);
+    if (localStorage.getItem(renamed) === null) localStorage.setItem(renamed, localStorage.getItem(key)!);
+  }
 }
 
 // Errors in the window's own code go to the app's log file.
 addEventListener("error", (e) => logUi("error", `${e.message} (${e.filename}:${e.lineno})`));
 addEventListener("unhandledrejection", (e) => logUi("error", `unhandled: ${e.reason?.stack ?? String(e.reason)}`));
 
-mount(App,{ target: document.getElementById("app")! });
+mount(isMenubar ? MenubarApp : App, { target: document.getElementById("app")! });

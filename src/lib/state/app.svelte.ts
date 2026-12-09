@@ -69,12 +69,20 @@ export class AppState {
     savePrefs({ inbox: on });
   }
 
-  /** Hovering a chat waiting on a prompt opens its peek card (a setting). */
+  /** Hovering a chat waiting on a prompt opens its peek card in the sidebar (a setting). */
   hoverPreview = $state(loadPrefs().hoverPreview);
 
   setHoverPreview(on: boolean): void {
     this.hoverPreview = on;
     savePrefs({ hoverPreview: on });
+  }
+
+  /** Mac menu bar card drops down briefly when a chat blocks while Tilde is in the background. */
+  menubarPopups = $state(loadPrefs().menubarPopups);
+
+  setMenubarPopups(on: boolean): void {
+    this.menubarPopups = on;
+    savePrefs({ menubarPopups: on });
   }
 
   /** How many recent chats each open project shows in the sidebar (a setting). */
@@ -230,6 +238,7 @@ export class AppState {
     }
     this.chats.get(id)?.handle(event);
     const needsYou = event.kind === "approval_request" || event.kind === "worktree_ask";
+    if (event.kind === "approval_request") this.needsAt[id] = Date.now();
     if (id !== this.current.sessionId && (event.kind === "turn_ended" || needsYou)) {
       this.unseen[id] = true;
       this.needsAt[id] = Date.now();
@@ -407,6 +416,17 @@ export class AppState {
         if (session.id === this.current.sessionId) continue;
         const dot = this.dot(session.id);
         if (dot === "waiting" || dot === "unseen") out.push({ session, project });
+      }
+    }
+    return out.sort((a, b) => (this.needsAt[b.session.id] ?? 0) - (this.needsAt[a.session.id] ?? 0));
+  }
+
+  /** Every chat currently blocked waiting on the user, the open one included; newest first. */
+  get waiting(): { session: SessionRow; project: ProjectRow }[] {
+    const out: { session: SessionRow; project: ProjectRow }[] = [];
+    for (const project of this.projects) {
+      for (const session of project.sessions) {
+        if (this.dot(session.id) === "waiting") out.push({ session, project });
       }
     }
     return out.sort((a, b) => (this.needsAt[b.session.id] ?? 0) - (this.needsAt[a.session.id] ?? 0));

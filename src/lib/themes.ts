@@ -7,7 +7,7 @@ import { iconUrl, type IconColours } from "./appIcon";
 import { devBuild, setAppIcon, titleBar } from "./ipc";
 import { themes, themeVars, type Theme } from "./themeData";
 
-export { themes, type Theme };
+export { themes, themeVars, type Theme };
 
 export const sizes = ["compact", "regular", "roomy"] as const;
 export type Size = (typeof sizes)[number];
@@ -181,6 +181,8 @@ type Prefs = {
   inbox: boolean;
   /** Hovering a chat waiting on a prompt opens its peek card in the sidebar. */
   hoverPreview: boolean;
+  /** Mac menu bar card drops down briefly when a chat blocks while Tilde is in the background. */
+  menubarPopups: boolean;
   /** How many recent chats each open project shows in the sidebar before "show more". */
   chatsPerProject: ChatsPerProject;
   /** The app's icon, one of `appIcons`. Picked by hand: it doesn't follow the theme on show. */
@@ -249,13 +251,14 @@ export function loadPrefs(): Prefs {
       commentButton: saved.commentButton !== false,
       inbox: saved.inbox !== false,
       hoverPreview: saved.hoverPreview !== false,
+      menubarPopups: saved.menubarPopups !== false,
       chatsPerProject: chatsPerProjectChoices.includes(saved.chatsPerProject as ChatsPerProject)
         ? (saved.chatsPerProject as ChatsPerProject)
         : DEFAULT_CHATS_PER_PROJECT,
       appIcon: appIcons.some((icon) => icon.id === saved.appIcon) ? saved.appIcon! : DEFAULT_APP_ICON,
     };
   } catch {
-    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, hoverPreview: true, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
+    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, hoverPreview: true, menubarPopups: true, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
   }
 }
 
