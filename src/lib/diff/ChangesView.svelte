@@ -677,7 +677,8 @@
       <CommentDock
         items={diffInOrder(chat.diffComments).map((c) => ({
           id: c.id,
-          quote: `${c.path}:${c.startLine}${c.endLine !== c.startLine ? `–${c.endLine}` : ""} · ${c.quote}`,
+          where: `${c.path}:${c.startLine}${c.endLine !== c.startLine ? `–${c.endLine}` : ""}`,
+          quote: c.quote,
           text: c.text,
         }))}
         onjump={(id) => {
@@ -772,7 +773,7 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 2ch;
-    padding: 0.5em var(--pane-x);
+    padding: calc(var(--gap) * 0.5) var(--pane-x);
     border-bottom: 1px solid var(--line);
     color: var(--dim);
     white-space: nowrap;

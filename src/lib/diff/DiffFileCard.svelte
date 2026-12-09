@@ -322,7 +322,7 @@
     gap: 2ch;
     /* The pane always keeps 10px for its scroll bar; it comes out of the
        right padding, so the buttons end where the row above's do. */
-    padding: 0.5em calc(var(--pane-x) - 10px) 0.5em var(--pane-x);
+    padding: calc(var(--gap) * 0.5) calc(var(--pane-x) - 10px) calc(var(--gap) * 0.5) var(--pane-x);
     background: var(--bg);
   }
   .file-card.single.titled .file-head {
@@ -355,7 +355,7 @@
     display: flex;
     align-items: baseline;
     gap: 1.2ch;
-    padding: 0.4em 1.2ch;
+    padding: calc(var(--gap) * 0.4) 1.2ch;
     background: var(--panel);
     border-bottom: 1px solid var(--line);
     user-select: none;
@@ -427,7 +427,7 @@
     color: var(--bright);
   }
   .file-err {
-    padding: 0.4em 1.2ch;
+    padding: calc(var(--gap) * 0.4) 1.2ch;
     color: var(--bad);
     border-bottom: 1px solid var(--line);
     background: color-mix(in srgb, var(--bad) 8%, transparent);

@@ -6,7 +6,7 @@
   // × removes it. Folded or open is kept across tabs, chats and restarts.
   import { loadPrefs, savePrefs } from "../themes";
 
-  type Entry = { id: string; quote: string; text: string; gone?: boolean };
+  type Entry = { id: string; where?: string; quote: string; text: string; gone?: boolean };
   let { items, onjump, ondrop }: { items: Entry[]; onjump: (id: string) => void; ondrop: (id: string) => void } = $props();
 
   let open = $state(loadPrefs().commentListOpen);
@@ -27,7 +27,10 @@
     <div class="comment-list">
       {#each items as c (c.id)}
         <div class="comment-row">
-          <button class="jump quote" disabled={c.gone} onclick={() => onjump(c.id)}>“{c.quote.replace(/\s+/g, " ").trim()}”</button>
+          <button class="jump quote" disabled={c.gone} onclick={() => onjump(c.id)}>
+            {#if c.where}<span class="where">{c.where}</span>{/if}
+            <span class="quoted">“{c.quote.replace(/\s+/g, " ").trim()}”</span>
+          </button>
           <div class="said-row">
             <button class="jump said" disabled={c.gone} onclick={() => onjump(c.id)}>{c.text}</button>
             <button class="drop" title="Remove" onclick={() => ondrop(c.id)}>×</button>
@@ -69,7 +72,18 @@
     text-align: left;
   }
   .quote {
+    display: flex;
+    align-items: baseline;
+    gap: 1.5ch;
     color: var(--faint);
+    min-width: 0;
+  }
+  .where {
+    flex-shrink: 0;
+    color: var(--dim);
+  }
+  .quoted {
+    min-width: 0;
     overflow: hidden;
     white-space: nowrap;
     text-overflow: ellipsis;

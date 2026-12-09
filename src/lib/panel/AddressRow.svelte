@@ -327,7 +327,6 @@
     display: block;
     white-space: nowrap;
     color: var(--faint);
-    font-size: var(--meta-size, inherit);
   }
   .size-chip.active {
     color: var(--accent);
@@ -344,7 +343,6 @@
     background: var(--panel);
     border: 1px solid var(--line);
     white-space: nowrap;
-    font-size: var(--meta-size, inherit);
   }
   .size-item {
     display: flex;

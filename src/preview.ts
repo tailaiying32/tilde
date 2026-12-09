@@ -473,8 +473,11 @@ const unseenChat: AgentEvent[] = [
   ended,
 ];
 
-/** The sites the preview's project lets the agent use. */
-let previewSites = ["*.vercel.app"];
+/** The sites each preview project lets the agent use. */
+const previewSites = new Map<string, string[]>([
+  [`${home}/code/tilde`, ["*.vercel.app", "docs.stripe.com"]],
+  [`${home}/code/a-rather-long-folder-name/website`, []],
+]);
 
 /** A chat whose agent reached a site the project doesn't allow yet. */
 const siteChat: AgentEvent[] = [
@@ -768,10 +771,37 @@ const looksChat: AgentEvent[] = [
   // Saved before the app was renamed, under the tool's old name: it reads like the calls beside it.
   tool("k6", "mcp__harness_browser__open", { url: "localhost:1420" }),
   result("k6", "Opened http://localhost:1420/ (Tilde)"),
+  tool("k6b", "mcp__tilde_browser__open", { url: "localhost:5173" }),
+  result("k6b", "Opened http://localhost:5173/ (My app)"),
   tool("k7", "mcp__tilde_browser__screenshot", {}),
   result("k7", ""),
   text("k-m4", "I opened the app in the browser and checked it: the chat's idle mark now clears on time."),
   ended,
+  { kind: "agent_switched", from: "claude-code", to: "codex", model: "gpt-5.4" },
+  { kind: "user_message", text: "What should we clean up next?" },
+  tool("k8", "AskUserQuestion", { questions: [] }),
+  {
+    kind: "approval_request",
+    request_id: "looks-q1",
+    approval: "question",
+    tool_name: "AskUserQuestion",
+    title: "Question",
+    input: {
+      questions: [
+        {
+          question: "Which polish items should go in this pass?",
+          multiSelect: true,
+          options: [
+            { label: "Settings layout", description: "Consolidate Usage under Providers and fix scrollbar air" },
+            { label: "Browser allowed sites", description: "Show localhost as always allowed and add the prompt marker" },
+            { label: "Preview data", description: "Seed sample limits and cards so every spot can be checked" },
+          ],
+        },
+      ],
+    },
+    tool_id: "k8",
+    always_label: null,
+  },
 ];
 
 /** Three hundred short turns, for checking that a long chat stays light. */
@@ -882,6 +912,16 @@ const commands: Record<string, (args: Args) => unknown> = {
       emit("command", { kind: "status", state: "waiting_approval" });
       emit("unseen", ended);
       emit("site", ended);
+      // Seed usage limits for connected providers so Settings → Providers shows them.
+      const hour = 3600;
+      const nowSec = Math.floor(Date.now() / 1000);
+      emit("planning", { kind: "usage_update", agent: "claude-code", window: "five_hour", utilization: 0.38, resets_at: nowSec + 3 * hour });
+      emit("planning", { kind: "usage_update", agent: "claude-code", window: "seven_day", utilization: 0.64, resets_at: nowSec + 72 * hour });
+      emit("planning", { kind: "usage_update", agent: "claude-code", window: "seven_day_overage_included", utilization: 0.18, resets_at: nowSec + 72 * hour });
+      emit("planning", { kind: "usage_update", agent: "codex", window: "5h", utilization: 0.12, resets_at: nowSec + 4 * hour });
+      emit("planning", { kind: "usage_update", agent: "codex", window: "week", utilization: 0.28, resets_at: nowSec + 96 * hour });
+      emit("planning", { kind: "usage_update", agent: "antigravity", window: "gemini 5h", utilization: 0.04, resets_at: nowSec + 4 * hour });
+      emit("planning", { kind: "usage_update", agent: "antigravity", window: "claude and gpt week", utilization: 0.21, resets_at: nowSec + 120 * hour });
     }, 50);
   },
   check_setup: () => previewSetup(),
@@ -931,18 +971,27 @@ const commands: Record<string, (args: Args) => unknown> = {
   },
   choose_site: (args) => {
     emit(args.sessionId, { kind: "site_chosen", request_id: args.requestId, decision: args.decision });
-    if (args.decision === "always_allow" && !previewSites.includes("docs.stripe.com")) previewSites = [...previewSites, "docs.stripe.com"];
+    if (args.decision === "always_allow") {
+      const folder = projectOf(args.sessionId);
+      const list = previewSites.get(folder) ?? [];
+      if (!list.includes("docs.stripe.com")) previewSites.set(folder, [...list, "docs.stripe.com"]);
+    }
   },
-  browser_sites: () => previewSites,
+  browser_sites: (args) => [...(previewSites.get(String(args.project ?? "")) ?? [])],
   add_browser_site: (args) => {
+    const folder = String(args.project ?? "");
     const site = String(args.site).trim().toLowerCase();
     if (!/^(\*\.)?[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(site)) throw `Not a site: ${site}. Type a host like docs.example.com or *.example.com.`;
-    if (!previewSites.includes(site)) previewSites = [...previewSites, site];
-    return previewSites;
+    const list = previewSites.get(folder) ?? [];
+    const next = list.includes(site) ? list : [...list, site];
+    previewSites.set(folder, next);
+    return [...next];
   },
   remove_browser_site: (args) => {
-    previewSites = previewSites.filter((s) => s !== args.site);
-    return previewSites;
+    const folder = String(args.project ?? "");
+    const next = (previewSites.get(folder) ?? []).filter((s) => s !== args.site);
+    previewSites.set(folder, next);
+    return [...next];
   },
   choose_worktree: (args) => {
     emit(args.sessionId, { kind: "worktree_chosen", choice: args.choice });

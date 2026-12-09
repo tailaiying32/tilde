@@ -133,7 +133,7 @@
   onclick={onClick}
 >
   {#if projectName !== undefined}
-    <div class="head"><span class="bright">{session.title || "untitled"}</span> · {projectName}</div>
+    <div class="head"><span class="bright">{session.title || "untitled"}</span><span class="proj">{projectName}</span></div>
   {/if}
   {#if failed}
     <div class="faint">couldn't read this chat</div>
@@ -163,21 +163,30 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    gap: 0.6em;
-    padding: 0.8em 1.25em;
+    gap: calc(var(--gap) * 0.6);
+    padding: calc(var(--gap) * 0.8) 1.5ch;
     /* The app's menus: a tinted panel with a hairline, nothing more. */
     background: var(--panel);
     border: 1px solid var(--line);
   }
   .head {
     flex-shrink: 0;
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 2ch;
+    min-width: 0;
+  }
+  .bright {
+    min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    color: var(--dim);
-  }
-  .bright {
     color: var(--bright);
+  }
+  .proj {
+    flex-shrink: 0;
+    color: var(--faint);
   }
   .peek.blank {
     display: none;
@@ -191,8 +200,8 @@
     max-height: min(10lh, 35vh);
     overflow-y: auto;
     overflow-x: hidden;
-    margin-right: -1.25em;
-    padding-right: 1.25em;
+    margin-right: -1.5ch;
+    padding-right: 1.5ch;
     color: var(--dim);
   }
   .said.long {
@@ -206,8 +215,8 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    margin-right: -1.25em;
-    padding-right: 1.25em;
+    margin-right: -1.5ch;
+    padding-right: 1.5ch;
   }
   .ask.guarded {
     pointer-events: none;

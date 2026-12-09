@@ -149,7 +149,7 @@
         <button role="menuitem" onclick={stop}>stop</button>
         {#if app.keepAwake?.mode !== "overnight"}
           {#if battery}
-            <button role="menuitem" disabled>overnight · plug in first</button>
+            <button role="menuitem" class="battery" disabled><span>overnight</span><span class="reason">plug in first</span></button>
           {:else}
             <button role="menuitem" onclick={() => (confirming = true)}>overnight until {clock(until)}</button>
           {/if}
@@ -205,6 +205,14 @@
   }
   .menu button:disabled {
     color: var(--faint);
+  }
+  .menu .battery {
+    display: flex;
+    justify-content: space-between;
+    gap: 2ch;
+  }
+  .menu .reason {
+    opacity: 0.75;
   }
   /* The overnight check: what it means, then start or cancel. */
   .ask {
