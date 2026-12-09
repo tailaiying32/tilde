@@ -8,6 +8,7 @@ import {
   menubarPop,
   menubarSync,
   type MenubarAction,
+  type MenubarActivity,
   type MenubarItem,
   type MenubarSnapshot,
 } from "./ipc";
@@ -102,10 +103,36 @@ export function mountMenubarBridge(app: AppState): () => void {
         });
       }
 
+      // What the other chats are doing, for the dropdown when nothing waits.
+      const activity: MenubarActivity = { working: [], unseen: [] };
+      let currentListed = false;
+      for (const project of app.projects) {
+        for (const session of project.sessions) {
+          if (session.id === currentChat.sessionId) currentListed = true;
+          const dot = app.dot(session.id);
+          if (dot !== "working" && dot !== "unseen") continue;
+          activity[dot].push({
+            sessionId: session.id,
+            title: session.title || "untitled",
+            projectName: folderName(project.path),
+          });
+        }
+      }
+      // A brand-new chat works through its first turn before the sidebar lists it.
+      if (!currentListed && app.dot(currentChat.sessionId) === "working") {
+        activity.working.unshift({
+          sessionId: currentChat.sessionId,
+          title: currentChat.title || "untitled",
+          projectName: folderName(currentChat.projectPath),
+        });
+      }
+      activity.unseen.sort((a, b) => (app.needsAt[b.sessionId] ?? 0) - (app.needsAt[a.sessionId] ?? 0));
+
       const theme = currentTheme();
       const prefs = loadPrefs();
       const snapshot: MenubarSnapshot = {
         items,
+        activity,
         paused,
         themeVars: themeVars(theme),
         dark: theme.dark,

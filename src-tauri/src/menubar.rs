@@ -85,9 +85,9 @@ mod macos {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBitmapImageRep, NSColor, NSEvent, NSEventMask, NSEventType, NSPanel,
-        NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSStatusItem, NSWindow,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationOptions, NSBitmapImageRep, NSColor, NSEvent,
+        NSEventMask, NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen,
+        NSStatusItem, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{NSData, NSObject, NSPoint, NSRect, NSSize, NSString};
     use tauri::image::Image;
@@ -245,6 +245,9 @@ mod macos {
             ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
             ns_win.setHasShadow(true);
             ns_win.setAcceptsMouseMovedEvents(true);
+            // The page sets its own cursor. Left on, AppKit's cursor rects put the plain
+            // arrow back at every resize, and the hand over a button blinks.
+            ns_win.disableCursorRects();
             ns_win.setLevel(NSPopUpMenuWindowLevel);
             ns_win.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -259,6 +262,15 @@ mod macos {
                 let panel = &*(raw as *const NSPanel);
                 panel.setFloatingPanel(true);
                 panel.setBecomesKeyOnlyIfNeeded(false);
+                // AppKit tells the window server "clicks here don't activate the app" only
+                // when a panel is created with the non-activating style. This window got the
+                // style afterwards, so say it directly, or a click in the dropdown brings
+                // Tilde forward.
+                let sel = objc2::sel!(_setPreventsActivation:);
+                let responds: bool = msg_send![ns_win, respondsToSelector: sel];
+                if responds {
+                    let _: () = msg_send![ns_win, _setPreventsActivation: true];
+                }
             }
         }
     }
@@ -327,6 +339,44 @@ mod macos {
         unsafe {
             let ns_win = &*(raw as *const NSWindow);
             ns_win.setFrame_display(frame, true);
+            // The shadow follows the card's shape, which just changed.
+            ns_win.invalidateShadow();
+        }
+    }
+
+    /// Tells the page where the pointer is, as if it had just moved. A resize
+    /// puts the plain arrow back, and the page sets its own cursor (the hand
+    /// over a button) only on a move, so a still pointer would keep the arrow.
+    fn nudge_pointer(app: &AppHandle) {
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
+        let Ok(raw) = window.ns_window() else { return };
+        unsafe {
+            let ns_win = &*(raw as *const NSWindow);
+            if !ns_win.isVisible() {
+                return;
+            }
+            let at = ns_win.mouseLocationOutsideOfEventStream();
+            let size = ns_win.frame().size;
+            if at.x < 0.0 || at.y < 0.0 || at.x > size.width || at.y > size.height {
+                return;
+            }
+            let uptime = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+            let no_context: *const AnyObject = std::ptr::null();
+            let event: Option<Retained<NSEvent>> = msg_send![
+                NSEvent::class(),
+                mouseEventWithType: NSEventType::MouseMoved,
+                location: at,
+                modifierFlags: 0usize,
+                timestamp: uptime,
+                windowNumber: ns_win.windowNumber(),
+                context: no_context,
+                eventNumber: 0isize,
+                clickCount: 0isize,
+                pressure: 0.0f32,
+            ];
+            if let Some(event) = event {
+                ns_win.sendEvent(&event);
+            }
         }
     }
 
@@ -362,7 +412,7 @@ mod macos {
                     return;
                 }
             }
-            hide_on_main_thread(&app_handle);
+            hide_on_main_thread(&app_handle, true);
         });
         let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
         if watch_hover {
@@ -423,7 +473,10 @@ mod macos {
         );
     }
 
-    fn hide_on_main_thread(app: &AppHandle) {
+    /// `hand_back`: the user is done in the dropdown and stays in the app they were in.
+    /// Ordering the key window out makes AppKit pass the keyboard to Tilde's main window,
+    /// so the app in front is given it back. Off when the dropdown closes to open Tilde.
+    fn hide_on_main_thread(app: &AppHandle, hand_back: bool) {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         remove_outside_monitor();
         set_button_highlight(mtm, false);
@@ -433,7 +486,21 @@ mod macos {
             if let Ok(raw) = window.ns_window() {
                 unsafe {
                     let ns_win = &*(raw as *const NSWindow);
+                    let in_front = if hand_back
+                        && ns_win.isKeyWindow()
+                        && !NSApplication::sharedApplication(mtm).isActive()
+                    {
+                        NSWorkspace::sharedWorkspace().frontmostApplication()
+                    } else {
+                        None
+                    };
                     ns_win.orderOut(None);
+                    if let Some(other) = in_front {
+                        let pid: i32 = msg_send![&*other, processIdentifier];
+                        if pid as u32 != std::process::id() {
+                            other.activateWithOptions(NSApplicationActivationOptions(0));
+                        }
+                    }
                 }
             }
         }
@@ -450,7 +517,7 @@ mod macos {
                 .map(|s| s.menubar.visible.load(Ordering::SeqCst))
                 .unwrap_or(false);
             if is_visible {
-                hide_on_main_thread(&app_handle);
+                hide_on_main_thread(&app_handle, true);
             } else {
                 show_on_main_thread(&app_handle, "manual", None);
             }
@@ -470,7 +537,7 @@ mod macos {
 
     pub fn hide(app: &AppHandle) {
         let app_handle = app.clone();
-        let _ = app.run_on_main_thread(move || hide_on_main_thread(&app_handle));
+        let _ = app.run_on_main_thread(move || hide_on_main_thread(&app_handle, true));
     }
 
     pub fn set_count(app: &AppHandle, count: usize) {
@@ -498,13 +565,21 @@ mod macos {
         let _ = app.run_on_main_thread(move || {
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
             position_under_tray(&app_handle, mtm, clamped_w, clamped_h);
+            nudge_pointer(&app_handle);
+        });
+        // Once more when the page has drawn at its new size.
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let inner = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || nudge_pointer(&inner));
         });
     }
 
     pub fn activate_main(app: &AppHandle) {
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            hide_on_main_thread(&app_handle);
+            hide_on_main_thread(&app_handle, false);
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);

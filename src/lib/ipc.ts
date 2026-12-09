@@ -806,8 +806,20 @@ export type MenubarItem = {
   ask: unknown;
 };
 
+/** One chat's line in the dropdown's activity list. */
+export type MenubarChat = { sessionId: string; title: string; projectName: string };
+
+/** What every chat is up to, shown when nothing waits on the user. */
+export type MenubarActivity = {
+  /** Chats with a turn running. */
+  working: MenubarChat[];
+  /** Chats that finished while the user looked elsewhere. */
+  unseen: MenubarChat[];
+};
+
 export type MenubarSnapshot = {
   items: MenubarItem[];
+  activity: MenubarActivity;
   paused: boolean;
   themeVars: Record<string, string>;
   dark: boolean;

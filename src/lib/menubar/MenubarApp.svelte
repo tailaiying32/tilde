@@ -12,6 +12,8 @@
     menubarHide,
     menubarResize,
     menubarState,
+    type MenubarActivity,
+    type MenubarChat,
     type MenubarItem,
     type MenubarOpened,
     type MenubarSnapshot,
@@ -37,9 +39,13 @@
   const LEAVE_HIDE_MS = 2000;
   const SWITCH_GUARD_MS = 400;
   const EMPTY_WIDTH = 210;
+  const ACTIVITY_WIDTH = 380;
+  /** The most chats listed under each heading; the rest are counted. */
+  const MAX_ROWS = 6;
   const CARD_WIDTH = 380;
 
   let items = $state<MenubarItem[]>([]);
+  let activity = $state<MenubarActivity>({ working: [], unseen: [] });
   let paused = $state(!initialPrefs.menubarPopups);
   let mode = $state<"auto" | "manual">("manual");
   let selectedId = $state<string | null>(null);
@@ -52,6 +58,9 @@
   let hideTimer = 0;
   let guardTimer = 0;
   let lastReportedSize = "";
+  /** The height the window was last made, and which resize is the latest. */
+  let windowHeight = 0;
+  let resizeTurn = 0;
   let cardEl = $state<HTMLElement>();
 
   const currentIndex = $derived.by(() => {
@@ -67,7 +76,17 @@
   const currentAsk = $derived((current?.ask as ApprovalItem | undefined) ?? null);
   const isPlan = $derived(currentAsk?.approval === "plan");
   const hasCard = $derived(Boolean(current && currentAsk));
-  const targetWidth = $derived(hasCard ? CARD_WIDTH : EMPTY_WIDTH);
+  const busy = $derived(activity.working.length + activity.unseen.length > 0);
+  const targetWidth = $derived(hasCard ? CARD_WIDTH : busy ? ACTIVITY_WIDTH : EMPTY_WIDTH);
+  /** One line for everything going on: "2 working · 1 finished". */
+  const summary = $derived(
+    [
+      activity.working.length ? `${activity.working.length} working` : "",
+      activity.unseen.length ? `${activity.unseen.length} finished` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
 
   // Proxy host forwarding ApprovalCard actions back to the main window via Rust.
   const host = $derived.by<ApprovalHost | null>(() => {
@@ -113,6 +132,7 @@
 
     const prevCount = items.length;
     items = snap.items;
+    activity = snap.activity ?? { working: [], unseen: [] };
     paused = snap.paused;
 
     // Keep selection valid; if the user just answered the final card, close cleanly.
@@ -162,21 +182,38 @@
   });
 
   // Keep native panel width and height snug to the rendered menu or card.
+  // A taller card waits at the window's old height until the window has grown,
+  // so its lower edge is never drawn cut off.
   $effect(() => {
     const w = targetWidth;
     if (!cardEl) return;
+    const el = cardEl;
     const report = () => {
-      if (!cardEl) return;
-      const h = Math.ceil(cardEl.getBoundingClientRect().height);
+      const held = el.style.maxHeight;
+      const hold = (height: string) => {
+        el.style.maxHeight = height;
+        el.classList.toggle("held", height !== "");
+      };
+      hold("");
+      const h = Math.ceil(el.getBoundingClientRect().height);
       const key = `${w}x${h}`;
-      if (h > 0 && key !== lastReportedSize) {
-        lastReportedSize = key;
-        void menubarResize(w, h).catch(() => {});
+      if (h <= 0 || key === lastReportedSize) {
+        hold(held);
+        return;
       }
+      lastReportedSize = key;
+      if (windowHeight > 0 && h > windowHeight) hold(`${windowHeight}px`);
+      const turn = ++resizeTurn;
+      void menubarResize(w, h)
+        .catch(() => {})
+        .then(() => {
+          windowHeight = h;
+          if (turn === resizeTurn) hold("");
+        });
     };
     report();
     const ro = new ResizeObserver(report);
-    ro.observe(cardEl);
+    ro.observe(el);
     return () => ro.disconnect();
   });
 
@@ -186,6 +223,8 @@
     clearHideTimer();
     const next = (currentIndex + delta + items.length) % items.length;
     selectedId = items[next].sessionId;
+    // The user's own move: no lock on the next card's buttons.
+    shownAskId = (items[next].ask as ApprovalItem | undefined)?.requestId ?? null;
   }
 
   function onCardAnswer() {
@@ -197,6 +236,11 @@
     if (!current) return;
     clearHideTimer();
     void menubarAction({ kind: "open_chat", sessionId: current.sessionId });
+  }
+
+  function openRow(chat: MenubarChat) {
+    clearHideTimer();
+    void menubarAction({ kind: "open_chat", sessionId: chat.sessionId });
   }
 
   function openPlan() {
@@ -310,6 +354,19 @@
 
 <svelte:window onkeydown={onKeyDown} />
 
+<!-- One heading's chats in the activity list: `kind` colours the mark as the sidebar does. -->
+{#snippet chatRows(chats: MenubarChat[], kind: "working" | "unseen")}
+  {#each chats.slice(0, MAX_ROWS) as chat (chat.sessionId)}
+    <button class="row chat" onclick={() => openRow(chat)} title="Open in Tilde">
+      <span class="dot {kind}">●</span>
+      <span class="name">{chat.title}{#if chat.projectName}<span class="sep">·</span><span class="proj">{chat.projectName}</span>{/if}</span>
+    </button>
+  {/each}
+  {#if chats.length > MAX_ROWS}
+    <div class="more">+{chats.length - MAX_ROWS} more</div>
+  {/if}
+{/snippet}
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   class="card"
@@ -324,7 +381,7 @@
   {#if current && currentAsk && host}
     <div class="bar">
       <button class="title" onclick={openChat} title="Open in Tilde">
-        <span class="bright">{current.title}</span>{#if current.projectName}<span class="dim"> · {current.projectName}</span>{/if}
+        <span class="bright">{current.title}</span>{#if current.projectName}<span class="sep">·</span><span class="dim">{current.projectName}</span>{/if}
       </button>
       {#if items.length > 1}
         <span class="pager">
@@ -358,7 +415,14 @@
       <button class="quiet" onclick={openChat}>open chat</button>
     </div>
   {:else}
-    <div class="status">nothing waiting</div>
+    <div class="status">{summary || "all quiet"}</div>
+    {#if busy}
+      <div class="rule"></div>
+      <div class="list">
+        {@render chatRows(activity.working, "working")}
+        {@render chatRows(activity.unseen, "unseen")}
+      </div>
+    {/if}
     <div class="rule"></div>
     <button class="row" class:paused onclick={togglePause} title={paused ? "Resume auto pop-ups" : "Pause auto pop-ups"}>
       {paused ? "paused" : "pause"}
@@ -379,6 +443,12 @@
     padding: 0.8em 1.25em;
     background: var(--panel);
     border: 1px solid var(--line);
+  }
+
+  /* Held at the window's old height while it grows: the squeezed parts show no scroll bar. */
+  .card:global(.held) .said,
+  .card:global(.held) .ask {
+    overflow: hidden;
   }
 
   .card.menu {
@@ -416,6 +486,45 @@
     color: var(--accent);
   }
 
+  /* The activity list: one chat a line, marked as in the sidebar. */
+  .list {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .row.chat {
+    justify-content: flex-start;
+    gap: 0;
+  }
+  .dot {
+    width: 2ch;
+    flex-shrink: 0;
+  }
+  .dot.working {
+    color: var(--dim);
+  }
+  .dot.unseen {
+    color: var(--blue);
+  }
+  /* Title · project in full, wrapping under itself when long. */
+  .name {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .proj {
+    color: var(--faint);
+  }
+  .sep {
+    margin: 0 1ch;
+  }
+  .name .sep {
+    color: var(--faint);
+  }
+  .more {
+    padding: 0.22em 1.4ch 0.22em calc(1.4ch + 2ch);
+    color: var(--faint);
+  }
+
   .bar {
     flex-shrink: 0;
     display: flex;
@@ -427,9 +536,7 @@
 
   .title {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     text-align: left;
     color: var(--dim);
     padding: 0;
