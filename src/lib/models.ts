@@ -99,8 +99,9 @@ export const agentModes: Record<AgentId, { id: string; label: string }[]> = {
 /** The same mode under another agent's name for it. */
 const SAME_MODE: Record<string, string> = { acceptEdits: "accept-edits", "accept-edits": "acceptEdits" };
 
-/** The mode a chat moving to `agent` (before its first message) takes: plan stays plan. */
+/** The mode a chat moving to `agent` (before its first message) takes: plan and yolo stay as picked. */
 export function modeFor(agent: AgentId, mode: string, saved: string): string {
+  if (mode === "yolo") return "yolo";
   if (agentModes[agent].some((m) => m.id === mode)) return mode;
   const same = SAME_MODE[mode];
   if (same && agentModes[agent].some((m) => m.id === same)) return same;

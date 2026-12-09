@@ -54,7 +54,7 @@ const DECLINED: &str = "The user declined to start the chats you proposed.";
 
 /// The agent asked to start chats; the question waits for the user.
 pub(super) struct ChatsAsk {
-    card: String,
+    pub(super) card: String,
     from: String,
     parts: Vec<NewChatPart>,
     repo_root: PathBuf,

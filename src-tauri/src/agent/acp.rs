@@ -843,9 +843,10 @@ async fn drive(
         }
     }
     apply_effort(&shared, &session_id).await;
-    let mode = opts.mode.clone().filter(|m| {
+    let mode = opts.mode.as_deref().and_then(|m| {
         let state = shared.state.lock().unwrap();
-        state.config.modes.contains(m) && state.mode.as_ref() != Some(m)
+        let target = native_mode(m, &state.config.modes)?;
+        (state.mode.as_deref() != Some(target.as_str())).then_some(target)
     });
     if let Some(mode) = mode {
         if shared
@@ -1122,6 +1123,18 @@ fn instructions(opts: &SpawnOptions, plan: &str) -> Option<String> {
     }
     let lines: Vec<String> = lines.into_iter().filter(|l| !l.trim().is_empty()).collect();
     (!lines.is_empty()).then(|| format!("(Notes from the app you run in, not from the user.)\n{}", lines.join("\n")))
+}
+
+/// Resolves an app mode into an ACP mode ID the agent actually advertises.
+/// Universal yolo maps to the agent's most permissive native mode ("auto" or "agent").
+fn native_mode(mode: &str, available: &[String]) -> Option<String> {
+    if mode == crate::sessions::YOLO_MODE {
+        return ["auto", "agent"]
+            .iter()
+            .find(|m| available.iter().any(|a| a == *m))
+            .map(|m| (*m).to_string());
+    }
+    available.iter().find(|a| a.as_str() == mode).cloned()
 }
 
 async fn set_model(shared: &Shared, session_id: &str, model: &str) -> Result<(), RpcError> {
@@ -1999,11 +2012,21 @@ not your original:\n\n{plan}"
 
     fn set_mode(&self, mode: &str) -> Result<(), String> {
         let session_id = self.session_id().ok_or("Not started yet")?;
-        let mode = mode.to_string();
+        let target = {
+            let state = self.shared.state.lock().unwrap();
+            if mode == crate::sessions::YOLO_MODE {
+                match native_mode(mode, &state.config.modes) {
+                    Some(m) if state.mode.as_deref() != Some(m.as_str()) => m,
+                    _ => return Ok(()),
+                }
+            } else {
+                mode.to_string()
+            }
+        };
         self.background(
             "session/set_mode",
-            json!({ "sessionId": session_id, "modeId": mode }),
-            move |shared, _| shared.state.lock().unwrap().mode = Some(mode),
+            json!({ "sessionId": session_id, "modeId": target }),
+            move |shared, _| shared.state.lock().unwrap().mode = Some(target),
         );
         Ok(())
     }

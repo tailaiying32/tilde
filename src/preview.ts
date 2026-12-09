@@ -1257,6 +1257,9 @@ const commands: Record<string, (args: Args) => unknown> = {
     if (bytes) return bytes;
     throw "The preview can't read files.";
   },
+  open_shown_video: () => {
+    throw "The preview can't play local video files.";
+  },
   save_image: (args: Args) => {
     const id = String(args.sessionId);
     const list = pasted.get(id) ?? [];
@@ -1388,11 +1391,20 @@ const commands: Record<string, (args: Args) => unknown> = {
         .filter((path) => !(isUntitled(path) && isBlankDoc(docsByPath.get(path) ?? "")))
         .map((path) => docEntry(project, path))
         .sort((a, b) => b.modified - a.modified);
-    return { chat: inside(chatFolder(project, String(args.chatId))), project: inside(`${projectHome(project)}/docs`) };
+    return {
+      chat: inside(chatFolder(project, String(args.chatId))),
+      project: inside(`${projectHome(project)}/docs`),
+      memory: inside(`${projectHome(project)}/memory`),
+    };
   },
   create_doc: (args: Args) => {
     const project = String(args.project) || projectOf(String(args.chatId));
-    const folder = args.group === "project" ? `${projectHome(project)}/docs` : chatFolder(project, String(args.chatId));
+    const folder =
+      args.group === "project"
+        ? `${projectHome(project)}/docs`
+        : args.group === "memory"
+          ? `${projectHome(project)}/memory`
+          : chatFolder(project, String(args.chatId));
     const path = freePath(folder, "untitled");
     docsByPath.set(path, NEW_DOC);
     goneDocs.delete(path);

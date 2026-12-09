@@ -87,6 +87,7 @@ import { terminals } from "./terminals.svelte";
 import { pins } from "./pins.svelte";
 import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./docTitle";
 import { saveStagedImages } from "../chat/docImages";
+import { SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
 
 /** What the side panel shows. */
 export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
@@ -999,7 +1000,7 @@ export class Chat {
    */
   private async showOwnDocs(): Promise<void> {
     if (this.owner) return;
-    let lists: { chat: DocEntry[]; project: DocEntry[] };
+    let lists: { chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] };
     try {
       lists = await listDocs(this.sessionId, this.projectPath.trim());
     } catch {
@@ -1007,7 +1008,7 @@ export class Chat {
     }
     // History records renames, not the creation of a new file under an old
     // name. Links to files that actually exist open those files.
-    for (const { path } of [...lists.chat, ...lists.project]) this.savedTo.delete(path);
+    for (const { path } of [...lists.chat, ...lists.project, ...(lists.memory ?? [])]) this.savedTo.delete(path);
     const plain = (path: string) => path.replace(/\\/g, "/");
     for (const { path } of lists.chat) {
       if (this.docs.some((d) => plain(d.path) === plain(path))) continue;
@@ -1020,13 +1021,13 @@ export class Chat {
   flushTyping: (() => Promise<void> | undefined) | null = null;
 
   /** The docs menu's lists, read fresh: none if they can't be read. */
-  async listDocs(): Promise<{ chat: DocEntry[]; project: DocEntry[] }> {
+  async listDocs(): Promise<{ chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] }> {
     if (this.owner) return this.owner.listDocs();
     try {
       return await listDocs(this.sessionId, this.projectPath.trim());
     } catch (e) {
       this.showError(`Couldn't list the docs: ${e}`);
-      return { chat: [], project: [] };
+      return { chat: [], project: [], memory: [] };
     }
   }
 
@@ -1675,6 +1676,7 @@ export class Chat {
     // A chat picked with @ is kept like a file, with `chat:<id>` as its path.
     if (path.startsWith(CHAT_PATH)) this.onOpenChat?.(path.slice(CHAT_PATH.length));
     else if (/\.(md|markdown)$/i.test(path)) void this.openFile(path);
+    else if (SHOWN_IMAGE.test(path) || SHOWN_VIDEO.test(path)) this.openImage({ path });
     else openFile(path).catch((e) => this.showError(String(e)));
   }
 

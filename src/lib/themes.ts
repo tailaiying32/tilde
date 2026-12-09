@@ -179,6 +179,8 @@ type Prefs = {
   commentButton: boolean;
   /** The sidebar's inbox: chats that need you, gathered in a section of their own. */
   inbox: boolean;
+  /** Labs: adds a universal yolo mode across all agents (per chat, off by default). */
+  yoloMode: boolean;
   /** Hovering a chat waiting on a prompt opens its peek card in the sidebar. */
   hoverPreview: boolean;
   /** Mac menu bar card drops down briefly when a chat blocks while Tilde is in the background. */
@@ -250,6 +252,7 @@ export function loadPrefs(): Prefs {
       commentListOpen: saved.commentListOpen === true,
       commentButton: saved.commentButton !== false,
       inbox: saved.inbox !== false,
+      yoloMode: saved.yoloMode === true,
       hoverPreview: saved.hoverPreview !== false,
       menubarPopups: saved.menubarPopups !== false,
       chatsPerProject: chatsPerProjectChoices.includes(saved.chatsPerProject as ChatsPerProject)
@@ -258,7 +261,7 @@ export function loadPrefs(): Prefs {
       appIcon: appIcons.some((icon) => icon.id === saved.appIcon) ? saved.appIcon! : DEFAULT_APP_ICON,
     };
   } catch {
-    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, hoverPreview: true, menubarPopups: true, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
+    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, yoloMode: false, hoverPreview: true, menubarPopups: true, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
   }
 }
 

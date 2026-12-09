@@ -3,7 +3,7 @@
 import { homeDir } from "@tauri-apps/api/path";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { imageLoaded } from "./markdown";
-import { localPath, SHOWN_IMAGE } from "./paths";
+import { localPath, SHOWN_IMAGE, SHOWN_VIDEO } from "./paths";
 
 /**
  * Where a click's links go: the folder relative links start from, how to
@@ -72,7 +72,7 @@ export function contentClick(target: LinkTarget): (e: MouseEvent) => Promise<voi
     const path = localPath(href, target.base(), href.startsWith("~") ? await homeDir() : "");
     if (!path) return;
     if (/\.(md|markdown)$/i.test(path)) target.openDoc(path);
-    else if (SHOWN_IMAGE.test(path)) target.openImage(path);
+    else if (SHOWN_IMAGE.test(path) || SHOWN_VIDEO.test(path)) target.openImage(path);
     else revealItemInDir(path).catch((err) => target.showError(`Couldn't show ${path}: ${err}`));
   };
 }

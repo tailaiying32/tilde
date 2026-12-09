@@ -744,7 +744,7 @@
         noProviders={setup !== null && setup.agents.length === 0 && !setup.problem}
         onOpenProviders={() => openSettings("providers")}
       />
-      <Composer {chat} chats={otherChats} ready={!!setup?.agents.length} agents={app.agents} home={app.home} models={menuModels} allModels={models} focus={app.focusBox} drops={!showSettings && !chat.viewing} onModel={(agent, model) => app.rememberModel(chat, agent, model)} onNew={() => app.newChat()} />
+      <Composer {chat} chats={otherChats} ready={!!setup?.agents.length} agents={app.agents} home={app.home} models={menuModels} allModels={models} focus={app.focusBox} drops={!showSettings && !chat.viewing} yoloMode={app.yoloMode} onModel={(agent, model) => app.rememberModel(chat, agent, model)} onNew={() => app.newChat()} />
     {/key}
   </main>
   {#if panelOpen}
