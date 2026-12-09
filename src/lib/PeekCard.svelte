@@ -1,7 +1,7 @@
 <script lang="ts">
-  // A look into a chat that needs the user, without opening it: opens under
-  // the pointer on its sidebar row with what the agent last said and, when it asked
-  // something, the same card the chat shows. Mouse only, like that card.
+  // A look into a chat waiting on the user, without opening it: opens under
+  // the pointer on its sidebar row with what the agent last said and the same
+  // prompt card the chat shows. Mouse only, like that card.
   import { onDestroy } from "svelte";
   import type { AppState } from "./state/app.svelte";
   import { PLAN_TAB, type Chat } from "./state/chat.svelte";
@@ -54,9 +54,8 @@
   const ask = $derived(chat?.openAsk ?? null);
   const isPlan = $derived(ask?.approval === "plan");
   const said = $derived(chat?.lastSaid ?? "");
-  const finished = $derived(!ask && app.dot(session.id) === "unseen");
-  /** Nothing to show yet (still being read) or at all: no empty box. */
-  const blank = $derived(!failed && (!chat || (!said && !ask && !finished)));
+  /** Nothing to show yet (still being read) or no open prompt: no empty box. */
+  const blank = $derived(!failed && (!chat || !ask));
 
   // A question that replaces the one just answered appears under the pointer:
   // its buttons wait a moment, so a double click can't answer both.
@@ -107,11 +106,6 @@
     showError: (text) => app.current.showError(text),
   });
 
-  function markRead() {
-    app.markRead(session.id);
-    onclose();
-  }
-
   /** A press on the card leaves the typing cursor where it was, except in its own text box or scrollable text. */
   function keepFocus(e: MouseEvent) {
     const target = e.target;
@@ -146,7 +140,7 @@
   {:else if chat}
     {#if said}
       {#key session.id}
-        <div class="said" class:long={!ask || isPlan}><Markdown text={said} /></div>
+        <div class="said" class:long={isPlan}><Markdown text={said} /></div>
       {/key}
     {/if}
     {#if ask && isPlan}
@@ -156,8 +150,6 @@
       {#key ask.requestId}
         <div class="ask" class:guarded><ApprovalCard item={ask} {chat} bare onanswer={onclose} /></div>
       {/key}
-    {:else if finished}
-      <div class="actions"><button class="primary" onclick={markRead}>Mark read</button></div>
     {/if}
   {/if}
 </div>

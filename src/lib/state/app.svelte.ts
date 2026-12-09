@@ -69,7 +69,7 @@ export class AppState {
     savePrefs({ inbox: on });
   }
 
-  /** Hovering a chat that needs the user opens its peek card (a setting). */
+  /** Hovering a chat waiting on a prompt opens its peek card (a setting). */
   hoverPreview = $state(loadPrefs().hoverPreview);
 
   setHoverPreview(on: boolean): void {
@@ -397,11 +397,6 @@ export class AppState {
     } catch {
       return null;
     }
-  }
-
-  /** A finished chat the user has seen enough of without opening it. */
-  markRead(sessionId: string): void {
-    delete this.unseen[sessionId];
   }
 
   /** Chats waiting on the user or finished unseen, the open one left out; newest first. */

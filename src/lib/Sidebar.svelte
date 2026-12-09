@@ -177,13 +177,12 @@
 
   // ---- The inbox: chats that need the user ----
   // Waiting on an answer or finished unseen: these leave their folders for a
-  // section of their own, newest first, until answered, read or opened. It
+  // section of their own, newest first, until answered or opened. It
   // folds and drags like a project. Folded, the chats go back to their
   // folders, which show them even when folded: nothing that needs you hides.
   // The same goes with the inbox turned off in settings.
   const inboxFolded = $derived(folded.includes(INBOX));
   const waiting = $derived(app.needing);
-  const waitingIds = $derived(new Set(waiting.map((n) => n.session.id)));
   const needing = $derived(app.inbox && !inboxFolded ? waiting : []);
   /** How many projects come before the inbox. */
   const inboxAt = $derived.by(() => {
@@ -193,8 +192,12 @@
   const needingIds = $derived(new Set(needing.map((n) => n.session.id)));
   const folderName = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? "";
 
-  // Resting the pointer on one of them, in the inbox or in its folder, opens
+  // Resting the pointer on a chat waiting on a prompt, in the inbox or in its folder, opens
   // its peek card right there, by the pointer; it stays while the pointer is on the row or the card.
+  /** Only chats waiting on a prompt or card open a peek card, never the open chat or finished unread ones. */
+  function canPeek(sessionId: string): boolean {
+    return app.hoverPreview && sessionId !== app.current.sessionId && app.dot(sessionId) === "waiting";
+  }
   /** `projectName`: set for a row in the inbox, whose card then names the chat and its project. */
   type Peek = { session: SessionRow; projectName?: string; top: number; left: number };
   let peek = $state<Peek | null>(null);
@@ -212,7 +215,7 @@
     // Sliding from one row to the next swaps the card at once.
     openTimer = window.setTimeout(
       () => {
-        if (!row.isConnected) return;
+        if (!row.isConnected || !canPeek(session.id)) return;
         // Its corner straight under the pointer's tip, a little below, so the
         // pointer stays on the row and a click still opens the chat.
         peek = { session, projectName, top: pointer.y + 10, left: pointer.x };
@@ -233,10 +236,10 @@
     peek = null;
   }
 
-  // Its chat was answered or read, or hover preview was turned off: close right away.
+  // Its prompt was answered, the chat opened, or hover preview was turned off: close right away.
   $effect(() => {
     if (!peek) return;
-    if (!app.hoverPreview || !waitingIds.has(peek.session.id)) closePeek();
+    if (!canPeek(peek.session.id)) closePeek();
   });
 
   onDestroy(closePeek);
@@ -303,7 +306,7 @@
 <!-- One chat's row. In the inbox, where rows from every project mix, it names its project. -->
 {#snippet chatRow(session: SessionRow, projectName: string, inInbox = false)}
   {@const dot = app.dot(session.id)}
-  {@const peekable = app.hoverPreview && waitingIds.has(session.id)}
+  {@const peekable = canPeek(session.id)}
   <div
     class="row chat"
     class:active={session.id === app.current.sessionId}
