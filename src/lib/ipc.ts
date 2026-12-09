@@ -849,12 +849,15 @@ export type MenubarAction =
 export type MenubarOpened = {
   mode: "auto" | "manual";
   focusRequestId: string | null;
+  seq: number | null;
 };
 
 export const menubarSync = (snapshot: MenubarSnapshot, count: number) =>
   invoke<void>("menubar_sync", { snapshot, count });
 export const menubarState = () => invoke<MenubarSnapshot | null>("menubar_state");
 export const menubarPop = (requestId: string) => invoke<void>("menubar_pop", { requestId });
+export const menubarShow = (seq: number, width: number, height: number) =>
+  invoke<void>("menubar_show", { seq, width, height });
 export const menubarHide = () => invoke<void>("menubar_hide");
 export const menubarResize = (width: number, height: number) => invoke<void>("menubar_resize", { width, height });
 export const menubarAction = (action: MenubarAction) => invoke<void>("menubar_action", { action });

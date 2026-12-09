@@ -1652,6 +1652,7 @@ Object.assign(commands, {
   menubar_sync: (args: Args) => localStorage.setItem("preview.menubar", JSON.stringify(args.snapshot)),
   menubar_state: () => JSON.parse(localStorage.getItem("preview.menubar") ?? "null"),
   menubar_pop: () => {},
+  menubar_show: () => {},
   menubar_hide: () => {},
   menubar_resize: () => {},
   menubar_action: () => {},

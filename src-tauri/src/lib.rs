@@ -90,6 +90,11 @@ fn menubar_pop(app: tauri::AppHandle, request_id: String) {
 }
 
 #[tauri::command]
+fn menubar_show(app: tauri::AppHandle, seq: u64, width: f64, height: f64) {
+    menubar::show(&app, seq, width, height);
+}
+
+#[tauri::command]
 fn menubar_hide(app: tauri::AppHandle) {
     menubar::hide(&app);
 }
@@ -2149,6 +2154,7 @@ pub fn run() {
             menubar_sync,
             menubar_state,
             menubar_pop,
+            menubar_show,
             menubar_hide,
             menubar_resize,
             menubar_action,
