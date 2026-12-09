@@ -1649,7 +1649,7 @@ Object.assign(commands, {
   update_install: () => {},
   // The dropdown is a second page here (`/preview.html?window=menubar`), fed by
   // what the main page last sent, as the core passes it on.
-  menubar_sync: (args) => localStorage.setItem("preview.menubar", JSON.stringify(args.snapshot)),
+  menubar_sync: (args: Args) => localStorage.setItem("preview.menubar", JSON.stringify(args.snapshot)),
   menubar_state: () => JSON.parse(localStorage.getItem("preview.menubar") ?? "null"),
   menubar_pop: () => {},
   menubar_hide: () => {},
