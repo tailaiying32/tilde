@@ -141,9 +141,10 @@ export function mountMenubarBridge(app: AppState): () => void {
       };
 
       const key = JSON.stringify(snapshot);
+      let synced: Promise<void> | null = null;
       if (key !== lastSyncKey) {
         lastSyncKey = key;
-        void menubarSync(snapshot, items.length).catch(() => {});
+        synced = menubarSync(snapshot, items.length).catch(() => {});
       }
 
       // Seed existing requests once startup finishes so old asks never pop on launch.
@@ -158,7 +159,7 @@ export function mountMenubarBridge(app: AppState): () => void {
         return;
       }
 
-      // Trigger auto-drop for any newly arriving blocked ask.
+      // Trigger auto-drop for any newly arriving blocked ask after the snapshot syncs.
       let newestFresh: string | null = null;
       for (const item of items) {
         const ask = item.ask as ApprovalItem;
@@ -168,7 +169,9 @@ export function mountMenubarBridge(app: AppState): () => void {
         }
       }
       if (newestFresh && !paused) {
-        void menubarPop(newestFresh).catch(() => {});
+        const reqId = newestFresh;
+        if (synced) void synced.then(() => menubarPop(reqId).catch(() => {}));
+        else void menubarPop(reqId).catch(() => {});
       }
     });
   });

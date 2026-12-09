@@ -10,6 +10,8 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
@@ -35,6 +37,12 @@ const GAP_BELOW_BAR: f64 = 0.0;
 #[cfg(target_os = "macos")]
 const SCREEN_MARGIN: f64 = 8.0;
 
+#[cfg(target_os = "macos")]
+struct PendingOpen {
+    seq: u64,
+    mode: &'static str,
+}
+
 #[derive(Default)]
 pub struct MenubarState {
     snapshot: Mutex<Option<serde_json::Value>>,
@@ -42,6 +50,10 @@ pub struct MenubarState {
     width: Mutex<f64>,
     height: Mutex<f64>,
     count: AtomicUsize,
+    #[cfg(target_os = "macos")]
+    open_seq: AtomicU64,
+    #[cfg(target_os = "macos")]
+    pending_open: Mutex<Option<PendingOpen>>,
 }
 
 impl MenubarState {
@@ -52,6 +64,10 @@ impl MenubarState {
             width: Mutex::new(210.0),
             height: Mutex::new(96.0),
             count: AtomicUsize::new(0),
+            #[cfg(target_os = "macos")]
+            open_seq: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            pending_open: Mutex::new(None),
         }
     }
 
@@ -87,7 +103,8 @@ mod macos {
     use objc2_app_kit::{
         NSApplication, NSApplicationActivationOptions, NSBitmapImageRep, NSColor, NSEvent,
         NSEventMask, NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen,
-        NSStatusItem, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
+        NSStatusItem, NSWindow, NSWindowAnimationBehavior, NSWindowCollectionBehavior,
+        NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{NSData, NSObject, NSPoint, NSRect, NSSize, NSString};
     use tauri::image::Image;
@@ -95,8 +112,8 @@ mod macos {
     use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
     use super::{
-        DEFAULT_WIDTH, GAP_BELOW_BAR, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, SCREEN_MARGIN,
-        TRAY_ID, WINDOW_LABEL,
+        DEFAULT_WIDTH, GAP_BELOW_BAR, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, PendingOpen,
+        SCREEN_MARGIN, TRAY_ID, WINDOW_LABEL,
     };
     use crate::AppState;
 
@@ -244,6 +261,7 @@ mod macos {
             ns_win.setOpaque(false);
             ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
             ns_win.setHasShadow(true);
+            ns_win.setAnimationBehavior(NSWindowAnimationBehavior::None);
             ns_win.setAcceptsMouseMovedEvents(true);
             // The page sets its own cursor. Left on, AppKit's cursor rects put the plain
             // arrow back at every resize, and the hand over a button blinks.
@@ -302,9 +320,11 @@ mod macos {
         NSScreen::mainScreen(mtm)
     }
 
-    fn position_under_tray(app: &AppHandle, mtm: MainThreadMarker, width: f64, height: f64) {
-        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
-        let Ok(raw) = window.ns_window() else { return };
+    /// Sizes and positions the dropdown beneath the menu bar icon. Returns true
+    /// if the window frame actually changed.
+    fn position_under_tray(app: &AppHandle, mtm: MainThreadMarker, width: f64, height: f64) -> bool {
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return false };
+        let Ok(raw) = window.ns_window() else { return false };
         let width = width.clamp(MIN_WIDTH, MAX_WIDTH);
         let height = height.clamp(MIN_HEIGHT, MAX_HEIGHT);
 
@@ -328,19 +348,28 @@ mod macos {
             let vf = screen.visibleFrame();
             let min_x = vf.origin.x + SCREEN_MARGIN;
             let max_x = (vf.origin.x + vf.size.width - width - SCREEN_MARGIN).max(min_x);
-            x = x.clamp(min_x, max_x);
+            x = x.clamp(min_x, max_x).round();
 
             // Sit flush against the bottom border of the menu bar (where app windows begin).
             let anchor_top = vf.origin.y + vf.size.height - GAP_BELOW_BAR;
-            y = (anchor_top - height).max(vf.origin.y + SCREEN_MARGIN);
+            y = (anchor_top - height).max(vf.origin.y + SCREEN_MARGIN).round();
         }
 
         let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, height));
         unsafe {
             let ns_win = &*(raw as *const NSWindow);
+            let cur = ns_win.frame();
+            let same = (cur.origin.x - frame.origin.x).abs() < 0.5
+                && (cur.origin.y - frame.origin.y).abs() < 0.5
+                && (cur.size.width - frame.size.width).abs() < 0.5
+                && (cur.size.height - frame.size.height).abs() < 0.5;
+            if same {
+                return false;
+            }
             ns_win.setFrame_display(frame, true);
             // The shadow follows the card's shape, which just changed.
             ns_win.invalidateShadow();
+            true
         }
     }
 
@@ -440,9 +469,85 @@ mod macos {
         });
     }
 
-    fn show_on_main_thread(app: &AppHandle, mode: &'static str, focus_request_id: Option<String>) {
+    /// Prepares the dropdown to open: when hidden, asks the page to render and
+    /// report its exact size first so the window appears at its final size with
+    /// no post-open jump. When already visible, notifies the page directly.
+    fn request_open_on_main_thread(
+        app: &AppHandle,
+        mode: &'static str,
+        focus_request_id: Option<String>,
+    ) {
+        let Some(state) = app.try_state::<AppState>() else { return };
+        if state.menubar.visible.load(Ordering::SeqCst) {
+            let _ = app.emit_to(
+                WINDOW_LABEL,
+                "menubar:opened",
+                serde_json::json!({
+                    "mode": mode,
+                    "focusRequestId": focus_request_id,
+                    "seq": serde_json::Value::Null,
+                }),
+            );
+            return;
+        }
+
+        let seq = state.menubar.open_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut slot = state.menubar.pending_open.lock().unwrap();
+            let effective_mode = match slot.as_ref() {
+                Some(prev) if prev.mode == "manual" => "manual",
+                _ => mode,
+            };
+            *slot = Some(PendingOpen {
+                seq,
+                mode: effective_mode,
+            });
+        }
+
+        let _ = app.emit_to(
+            WINDOW_LABEL,
+            "menubar:opened",
+            serde_json::json!({
+                "mode": mode,
+                "focusRequestId": focus_request_id,
+                "seq": seq,
+            }),
+        );
+
+        // Fallback if the webview is still booting and misses the first event.
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let inner = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                reveal_if_pending(&inner, seq, None);
+            });
+        });
+    }
+
+    fn reveal_if_pending(app: &AppHandle, seq: u64, size: Option<(f64, f64)>) {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let Some(state) = app.try_state::<AppState>() else { return };
+        let mode = {
+            let mut slot = state.menubar.pending_open.lock().unwrap();
+            match slot.as_ref() {
+                Some(pending) if pending.seq == seq => slot.take().unwrap().mode,
+                _ => return,
+            }
+        };
+
+        // Re-check activation for auto-pop in case Tilde came forward mid-prepare.
+        if mode == "auto" && NSApplication::sharedApplication(mtm).isActive() {
+            return;
+        }
+
+        if let Some((w, h)) = size {
+            if w >= MIN_WIDTH && h >= MIN_HEIGHT {
+                *state.menubar.width.lock().unwrap() = w.clamp(MIN_WIDTH, MAX_WIDTH);
+                *state.menubar.height.lock().unwrap() = h.clamp(MIN_HEIGHT, MAX_HEIGHT);
+            }
+        }
+
         let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
         let Ok(raw) = window.ns_window() else { return };
 
@@ -462,15 +567,6 @@ mod macos {
         state.menubar.visible.store(true, Ordering::SeqCst);
         set_button_highlight(mtm, true);
         install_outside_monitor(app, mode == "auto");
-
-        let _ = app.emit_to(
-            WINDOW_LABEL,
-            "menubar:opened",
-            serde_json::json!({
-                "mode": mode,
-                "focusRequestId": focus_request_id,
-            }),
-        );
     }
 
     /// `hand_back`: the user is done in the dropdown and stays in the app they were in.
@@ -481,6 +577,9 @@ mod macos {
         remove_outside_monitor();
         set_button_highlight(mtm, false);
         let Some(state) = app.try_state::<AppState>() else { return };
+        // Cancel any in-flight open so a late reply never pops the window back up.
+        state.menubar.open_seq.fetch_add(1, Ordering::SeqCst);
+        *state.menubar.pending_open.lock().unwrap() = None;
         let was_visible = state.menubar.visible.swap(false, Ordering::SeqCst);
         if let Some(window) = app.get_webview_window(WINDOW_LABEL) {
             if let Ok(raw) = window.ns_window() {
@@ -512,14 +611,17 @@ mod macos {
     pub fn toggle(app: &AppHandle) {
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            let is_visible = app_handle
+            let is_open = app_handle
                 .try_state::<AppState>()
-                .map(|s| s.menubar.visible.load(Ordering::SeqCst))
+                .map(|s| {
+                    s.menubar.visible.load(Ordering::SeqCst)
+                        || s.menubar.pending_open.lock().unwrap().is_some()
+                })
                 .unwrap_or(false);
-            if is_visible {
+            if is_open {
                 hide_on_main_thread(&app_handle, true);
             } else {
-                show_on_main_thread(&app_handle, "manual", None);
+                request_open_on_main_thread(&app_handle, "manual", None);
             }
         });
     }
@@ -531,7 +633,14 @@ mod macos {
             if NSApplication::sharedApplication(mtm).isActive() {
                 return;
             }
-            show_on_main_thread(&app_handle, "auto", Some(request_id));
+            request_open_on_main_thread(&app_handle, "auto", Some(request_id));
+        });
+    }
+
+    pub fn show(app: &AppHandle, seq: u64, width: f64, height: f64) {
+        let app_handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            reveal_if_pending(&app_handle, seq, Some((width, height)));
         });
     }
 
@@ -564,15 +673,21 @@ mod macos {
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            position_under_tray(&app_handle, mtm, clamped_w, clamped_h);
-            nudge_pointer(&app_handle);
-        });
-        // Once more when the page has drawn at its new size.
-        let app_handle = app.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(120));
-            let inner = app_handle.clone();
-            let _ = app_handle.run_on_main_thread(move || nudge_pointer(&inner));
+            let changed = position_under_tray(&app_handle, mtm, clamped_w, clamped_h);
+            let is_visible = app_handle
+                .try_state::<AppState>()
+                .map(|s| s.menubar.visible.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            if changed && is_visible {
+                nudge_pointer(&app_handle);
+                // Once more when the page has drawn at its new size.
+                let inner = app_handle.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    let inner2 = inner.clone();
+                    let _ = inner.run_on_main_thread(move || nudge_pointer(&inner2));
+                });
+            }
         });
     }
 
@@ -626,6 +741,13 @@ pub fn pop(app: &AppHandle, request_id: String) {
     macos::pop(app, request_id);
     #[cfg(not(target_os = "macos"))]
     let _ = (app, request_id);
+}
+
+pub fn show(app: &AppHandle, seq: u64, width: f64, height: f64) {
+    #[cfg(target_os = "macos")]
+    macos::show(app, seq, width, height);
+    #[cfg(not(target_os = "macos"))]
+    let _ = (app, seq, width, height);
 }
 
 pub fn resize(app: &AppHandle, width: f64, height: f64) {

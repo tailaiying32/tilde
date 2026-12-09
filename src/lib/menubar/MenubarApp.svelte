@@ -1,7 +1,7 @@
 <script lang="ts">
   // The themed Mac menu bar dropdown: renders the active blocked chat with the
   // same quick-act approval/question card used in the sidebar hover preview.
-  import { onDestroy, onMount } from "svelte";
+  import { onDestroy, onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import "../../app.css";
   import ApprovalCard, { type ApprovalHost } from "../chat/ApprovalCard.svelte";
@@ -11,6 +11,7 @@
     menubarAction,
     menubarHide,
     menubarResize,
+    menubarShow,
     menubarState,
     type MenubarActivity,
     type MenubarChat,
@@ -58,9 +59,8 @@
   let hideTimer = 0;
   let guardTimer = 0;
   let lastReportedSize = "";
-  /** The height the window was last made, and which resize is the latest. */
-  let windowHeight = 0;
-  let resizeTurn = 0;
+  let prepareDepth = 0;
+  let snapTick = $state(0);
   let cardEl = $state<HTMLElement>();
 
   const currentIndex = $derived.by(() => {
@@ -134,6 +134,7 @@
     items = snap.items;
     activity = snap.activity ?? { working: [], unseen: [] };
     paused = snap.paused;
+    snapTick++;
 
     // Keep selection valid; if the user just answered the final card, close cleanly.
     if (!items.length) {
@@ -181,39 +182,40 @@
     shownAskId = id;
   });
 
-  // Keep native panel width and height snug to the rendered menu or card.
-  // A taller card waits at the window's old height until the window has grown,
-  // so its lower edge is never drawn cut off.
+  function measure(): { width: number; height: number } | null {
+    if (!cardEl) return null;
+    const height = Math.ceil(cardEl.getBoundingClientRect().height);
+    if (height <= 0) return null;
+    return { width: targetWidth, height };
+  }
+
+  function syncSize() {
+    if (prepareDepth > 0) return;
+    const size = measure();
+    if (!size) return;
+    const key = `${size.width}x${size.height}`;
+    if (key === lastReportedSize) return;
+    lastReportedSize = key;
+    void menubarResize(size.width, size.height).catch(() => {});
+  }
+
+  // Keep native panel width and height snug right after any state update (including while hidden).
   $effect(() => {
-    const w = targetWidth;
+    void targetWidth;
+    void current;
+    void items;
+    void activity;
+    void paused;
+    void snapTick;
+    void cardEl;
+    syncSize();
+  });
+
+  // Also catch internal height changes (e.g. expanding a clipped diff or toggling a brief).
+  $effect(() => {
     if (!cardEl) return;
-    const el = cardEl;
-    const report = () => {
-      const held = el.style.maxHeight;
-      const hold = (height: string) => {
-        el.style.maxHeight = height;
-        el.classList.toggle("held", height !== "");
-      };
-      hold("");
-      const h = Math.ceil(el.getBoundingClientRect().height);
-      const key = `${w}x${h}`;
-      if (h <= 0 || key === lastReportedSize) {
-        hold(held);
-        return;
-      }
-      lastReportedSize = key;
-      if (windowHeight > 0 && h > windowHeight) hold(`${windowHeight}px`);
-      const turn = ++resizeTurn;
-      void menubarResize(w, h)
-        .catch(() => {})
-        .then(() => {
-          windowHeight = h;
-          if (turn === resizeTurn) hold("");
-        });
-    };
-    report();
-    const ro = new ResizeObserver(report);
-    ro.observe(el);
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(cardEl);
     return () => ro.disconnect();
   });
 
@@ -316,7 +318,7 @@
 
     unlisteners.push(
       await listen<MenubarSnapshot>("menubar:state", (e) => applySnapshot(e.payload)),
-      await listen<MenubarOpened>("menubar:opened", (e) => {
+      await listen<MenubarOpened>("menubar:opened", async (e) => {
         answeredHere = false;
         const nextMode = e.payload.mode;
         if (nextMode === "manual") {
@@ -325,15 +327,27 @@
           if (items.length && (!selectedId || !items.some((i) => i.sessionId === selectedId))) {
             selectedId = items[0].sessionId;
           }
-          return;
-        }
-        // Auto-drop: don't rip the active card out from under a hovering or typing user.
-        if (!hovering && !inputFocused) {
+        } else if (!hovering && !inputFocused) {
+          // Auto-drop: don't rip the active card out from under a hovering or typing user.
           mode = "auto";
           const focusId = e.payload.focusRequestId;
           const match = focusId ? items.find((i) => (i.ask as ApprovalItem)?.requestId === focusId) : null;
           selectedId = match?.sessionId ?? items[0]?.sessionId ?? null;
           scheduleAutoHide(AUTO_HIDE_MS);
+        }
+
+        const seq = e.payload.seq;
+        if (seq != null) {
+          prepareDepth++;
+          let size: { width: number; height: number } | null = null;
+          try {
+            await tick();
+            size = measure();
+            if (size) lastReportedSize = `${size.width}x${size.height}`;
+          } finally {
+            prepareDepth--;
+          }
+          await menubarShow(seq, size?.width ?? targetWidth, size?.height ?? 0).catch(() => {});
         }
       }),
       await listen("menubar:closed", () => {
@@ -371,6 +385,7 @@
 <div
   class="card"
   class:menu={!hasCard}
+  style:width="{targetWidth}px"
   bind:this={cardEl}
   onpointerenter={onEnter}
   onpointerleave={onLeave}
@@ -434,7 +449,6 @@
 <style>
   .card {
     box-sizing: border-box;
-    width: 100%;
     max-height: 520px;
     overflow: hidden;
     display: flex;
@@ -443,12 +457,6 @@
     padding: 0.8em 1.25em;
     background: var(--panel);
     border: 1px solid var(--line);
-  }
-
-  /* Held at the window's old height while it grows: the squeezed parts show no scroll bar. */
-  .card:global(.held) .said,
-  .card:global(.held) .ask {
-    overflow: hidden;
   }
 
   .card.menu {
