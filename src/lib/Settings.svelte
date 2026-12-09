@@ -1,10 +1,10 @@
 <script module lang="ts">
-  export type SettingsTab = "appearance" | "providers" | "usage" | "workspace" | "labs" | "trash";
+  export type SettingsTab = "appearance" | "providers" | "workspace" | "labs" | "trash";
 </script>
 
 <script lang="ts">
   // Settings, drawn over everything but the sidebar: top bar, chat and side panel. A choice applies at once and
-  // is remembered. Organized by category into Appearance, Providers, Usage, Workspace, and Trash.
+  // is remembered. Organized by category into Appearance, Providers, Workspace, and Trash.
   import BarIcon from "./BarIcon.svelte";
   import FindBar from "./FindBar.svelte";
   import Preferences from "./Preferences.svelte";
@@ -28,7 +28,6 @@
     removeBrowserSite,
     removeSkill,
     showLogs,
-    signIn,
     type AgentId,
     type ModelInfo,
     type SkillInfo,
@@ -90,7 +89,6 @@
   const TABS: { id: SettingsTab; label: string }[] = [
     { id: "appearance", label: "Appearance" },
     { id: "providers", label: "Providers" },
-    { id: "usage", label: "Usage" },
     { id: "workspace", label: "Workspace" },
     { id: "labs", label: "Labs" },
     { id: "trash", label: "Trash" },
@@ -104,7 +102,7 @@
   let openPicker = $state<HTMLElement>();
 
   // Per-provider action state and error feedback.
-  let busyProvider = $state<Partial<Record<AgentId, "connect" | "disconnect" | "sign_in">>>({});
+  let busyProvider = $state<Partial<Record<AgentId, "connect" | "disconnect">>>({});
   let providerError = $state<Partial<Record<AgentId, string>>>({});
 
   async function runConnect(agent: AgentId) {
@@ -127,19 +125,6 @@
     busyProvider = { ...busyProvider, [agent]: "disconnect" };
     try {
       await onDisconnect(agent);
-    } catch (e) {
-      providerError = { ...providerError, [agent]: String(e) };
-    } finally {
-      busyProvider = { ...busyProvider, [agent]: undefined };
-    }
-  }
-
-  async function runSignIn(agent: AgentId) {
-    if (busyProvider[agent]) return;
-    providerError = { ...providerError, [agent]: undefined };
-    busyProvider = { ...busyProvider, [agent]: "sign_in" };
-    try {
-      await signIn(agent);
     } catch (e) {
       providerError = { ...providerError, [agent]: String(e) };
     } finally {
@@ -256,31 +241,41 @@
     const others = Object.keys(read)
       .filter((window) => !CLAUDE_WINDOWS.some(([w]) => w === window))
       .map((window): [string, string] => [window, window.replaceAll("_", " ")]);
-    return [...known, ...others].map(([window, name]) => ({ name, text: limitText(read[window]) }));
+    return [...known, ...others].map(([window, name]) => ({ name, ...limitParts(read[window]) }));
   });
 
   // Codex's and Antigravity's limits, as many as the plan has, by the names
   // the app gives them: Codex's by window ("5h", "week"), Antigravity's by
   // model group and window ("gemini 5h", "claude and gpt week").
   const agentLimits = (agent: AgentId) =>
-    Object.entries(app.limits[agent] ?? {}).map(([name, limit]) => ({ name, text: limitText(limit) }));
-  const connectedUsage = $derived([CLAUDE, CODEX, ANTIGRAVITY].filter((agent) => app.agents.includes(agent)));
-  const otherLimits = $derived(
-    [CODEX, ANTIGRAVITY]
-      .filter((agent) => app.agents.includes(agent))
-      .map((agent) => ({ agent, label: agentLabel(agent), limits: agentLimits(agent) })),
-  );
+    Object.entries(app.limits[agent] ?? {}).map(([name, limit]) => ({ name, ...limitParts(limit) }));
 
-  /** "64% · resets Sun 4:59 PM"; unknown before any reading. Once the limit has
+  const usageGroups = $derived.by(() => {
+    const out: { agent: AgentId; label: string; limits: { name: string; percent: string; resets: string }[] }[] = [];
+    for (const agent of [CLAUDE, CODEX, ANTIGRAVITY] as AgentId[]) {
+      if (!app.agents.includes(agent)) continue;
+      const limits =
+        agent === CLAUDE
+          ? claudeLimits
+          : (() => {
+              const list = agentLimits(agent);
+              return list.length ? list : [{ name: "all models", percent: "unknown", resets: "" }];
+            })();
+      out.push({ agent, label: agentLabel(agent), limits });
+    }
+    return out;
+  });
+
+  /** Percentage and reset time; unknown before any reading. Once the limit has
    *  started over it reads 0% (use elsewhere since then isn't known) until the
    *  next reading, which also brings the next reset time. */
-  function limitText(limit: Limit | undefined): string {
-    if (!limit) return "unknown";
-    if (limit.resetsAt !== null && limit.resetsAt * 1000 < Date.now()) return "0%";
+  function limitParts(limit: Limit | undefined): { percent: string; resets: string } {
+    if (!limit) return { percent: "unknown", resets: "" };
+    if (limit.resetsAt !== null && limit.resetsAt * 1000 < Date.now()) return { percent: "0%", resets: "" };
     const percent = `${Math.round(limit.utilization * 100)}%`;
-    if (limit.resetsAt === null) return percent;
+    if (limit.resetsAt === null) return { percent, resets: "" };
     const when = new Date(limit.resetsAt * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
-    return `${percent} · resets ${when}`;
+    return { percent, resets: `resets ${when}` };
   }
 
   /** How long a trashed chat has left before it is deleted for good. */
@@ -386,45 +381,77 @@
     showLogs().catch((e) => (logProblem = String(e)));
   }
 
-  // The sites the browser lets the agent use in the shown chat's project,
-  // besides localhost.
-  const project = $derived(app.current.projectPath.trim());
-  const projectName = $derived(project.split(/[\\/]/).filter(Boolean).pop() ?? project);
-  let sites = $state<string[]>([]);
-  let newSite = $state("");
-  let siteProblem = $state("");
-  /** The site whose "remove" was clicked, asking to be sure. */
-  let removingSite = $state<string | null>(null);
-
-  $effect(() => {
-    const folder = project;
-    sites = [];
-    if (!folder) return;
-    browserSites(folder)
-      .then((list) => {
-        if (folder === project) sites = list;
-      })
-      .catch((e) => (siteProblem = String(e)));
+  // The sites the browser lets the agent use per project, besides localhost.
+  const siteProjects = $derived.by(() => {
+    const raw: string[] = [];
+    const seen = new Set<string>();
+    const add = (path: string) => {
+      const clean = path.trim();
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      raw.push(clean);
+    };
+    add(app.current.projectPath);
+    for (const p of app.projects) {
+      if (!p.missing) add(p.path);
+    }
+    const base = (path: string) => path.split(/[\\/]/).filter(Boolean).pop() ?? path;
+    const counts = new Map<string, number>();
+    for (const path of raw) {
+      const name = base(path);
+      counts.set(name, (counts.get(name) ?? 0) + 1);
+    }
+    return raw.map((path) => {
+      const name = base(path);
+      const label = (counts.get(name) ?? 0) > 1 ? path.split(/[\\/]/).filter(Boolean).slice(-2).join("/") : name;
+      return { path, name: label };
+    });
   });
 
-  async function addSite() {
-    siteProblem = "";
-    if (!newSite.trim()) return;
+  let sitesByProject = $state<Record<string, string[]>>({});
+  let newSiteByProject = $state<Record<string, string>>({});
+  let siteProblemByProject = $state<Record<string, string>>({});
+  /** The project+site whose "remove" was clicked, asking to be sure. */
+  let removingSite = $state<{ project: string; site: string } | null>(null);
+
+  $effect(() => {
+    const list = siteProjects;
+    let stale = false;
+    for (const { path } of list) {
+      browserSites(path)
+        .then((sites) => {
+          if (!stale) sitesByProject = { ...sitesByProject, [path]: sites };
+        })
+        .catch((e) => {
+          if (!stale) siteProblemByProject = { ...siteProblemByProject, [path]: String(e) };
+        });
+    }
+    return () => {
+      stale = true;
+    };
+  });
+
+  async function addSite(folder: string) {
+    siteProblemByProject = { ...siteProblemByProject, [folder]: "" };
+    const value = (newSiteByProject[folder] ?? "").trim();
+    if (!value) return;
     try {
-      sites = await addBrowserSite(project, newSite);
-      newSite = "";
+      const next = await addBrowserSite(folder, value);
+      sitesByProject = { ...sitesByProject, [folder]: next };
+      newSiteByProject = { ...newSiteByProject, [folder]: "" };
     } catch (e) {
-      siteProblem = String(e);
+      siteProblemByProject = { ...siteProblemByProject, [folder]: String(e) };
     }
   }
 
-  async function removeSite(site: string) {
-    siteProblem = "";
+  async function removeSite(folder: string, site: string) {
+    siteProblemByProject = { ...siteProblemByProject, [folder]: "" };
     removingSite = null;
     try {
-      sites = await removeBrowserSite(project, site);
+      const next = await removeBrowserSite(folder, site);
+      sitesByProject = { ...sitesByProject, [folder]: next };
     } catch (e) {
-      siteProblem = String(e);
+      siteProblemByProject = { ...siteProblemByProject, [folder]: String(e) };
     }
   }
 
@@ -580,76 +607,77 @@
                     {@const isOpen = openAgent === agent}
                     <div class="provider-item">
                       <div class="row provider-row">
-                        <span class="status" class:on={connected}>{connected ? "●" : "○"}</span>
-                        <span class="name" class:dim={!connected}>{agentLabel(agent)}</span>
-                        {#if connected}
-                          {#if hasModels}
-                            <div class="model-picker">
-                              {#if isOpen}
-                                <div bind:this={openPicker}>
+                        <span class="provider-id">
+                          <span class="status" class:on={connected}>{connected ? "●" : "○"}</span>
+                          <span class="name" class:dim={!connected}>{agentLabel(agent)}</span>
+                        </span>
+                        <span class="provider-actions">
+                          {#if connected}
+                            {#if hasModels}
+                              <div class="model-picker">
+                                {#if isOpen}
+                                  <div bind:this={openPicker}>
+                                    <button
+                                      class="act open"
+                                      aria-haspopup="menu"
+                                      aria-expanded="true"
+                                      onclick={() => toggleModels(agent)}
+                                    >
+                                      models ▾
+                                    </button>
+                                    <div class="model-menu" role="menu">
+                                      {#each openModels.top as m (m.value)}
+                                        {@const on = shownModels[agent].includes(m.value)}
+                                        <button
+                                          class="model-item"
+                                          class:on
+                                          role="menuitemcheckbox"
+                                          aria-checked={on}
+                                          disabled={on && count <= 1}
+                                          onclick={() => toggleModel(agent, m.value)}
+                                        >
+                                          <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
+                                        </button>
+                                      {/each}
+                                      {#if openModels.top.length && openModels.rest.length}
+                                        <div class="model-sep"></div>
+                                      {/if}
+                                      {#each openModels.rest as m (m.value)}
+                                        {@const on = shownModels[agent].includes(m.value)}
+                                        <button
+                                          class="model-item"
+                                          class:on
+                                          role="menuitemcheckbox"
+                                          aria-checked={on}
+                                          disabled={on && count <= 1}
+                                          onclick={() => toggleModel(agent, m.value)}
+                                        >
+                                          <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
+                                        </button>
+                                      {/each}
+                                    </div>
+                                  </div>
+                                {:else}
                                   <button
-                                    class="act open"
+                                    class="act"
                                     aria-haspopup="menu"
-                                    aria-expanded="true"
+                                    aria-expanded="false"
                                     onclick={() => toggleModels(agent)}
                                   >
                                     models ▾
                                   </button>
-                                  <div class="model-menu" role="menu">
-                                    {#each openModels.top as m (m.value)}
-                                      {@const on = shownModels[agent].includes(m.value)}
-                                      <button
-                                        class="model-item"
-                                        class:on
-                                        role="menuitemcheckbox"
-                                        aria-checked={on}
-                                        disabled={on && count <= 1}
-                                        onclick={() => toggleModel(agent, m.value)}
-                                      >
-                                        <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
-                                      </button>
-                                    {/each}
-                                    {#if openModels.top.length && openModels.rest.length}
-                                      <div class="model-sep"></div>
-                                    {/if}
-                                    {#each openModels.rest as m (m.value)}
-                                      {@const on = shownModels[agent].includes(m.value)}
-                                      <button
-                                        class="model-item"
-                                        class:on
-                                        role="menuitemcheckbox"
-                                        aria-checked={on}
-                                        disabled={on && count <= 1}
-                                        onclick={() => toggleModel(agent, m.value)}
-                                      >
-                                        <span class="mark">{on ? "[x]" : "[ ]"}</span><span class="model-name">{m.name}</span>
-                                      </button>
-                                    {/each}
-                                  </div>
-                                </div>
-                              {:else}
-                                <button
-                                  class="act"
-                                  aria-haspopup="menu"
-                                  aria-expanded="false"
-                                  onclick={() => toggleModels(agent)}
-                                >
-                                  models ▾
-                                </button>
-                              {/if}
-                            </div>
+                                {/if}
+                              </div>
+                            {/if}
+                            <button class="act" disabled={!!busy} onclick={() => void runDisconnect(agent)}>
+                              {busy === "disconnect" ? "disconnecting…" : "disconnect"}
+                            </button>
+                          {:else}
+                            <button class="act connect" disabled={!!busy} onclick={() => void runConnect(agent)}>
+                              {busy === "connect" ? "connecting…" : "connect"}
+                            </button>
                           {/if}
-                          <button class="act" disabled={!!busy} onclick={() => void runSignIn(agent)}>
-                            {busy === "sign_in" ? "signing in…" : "sign in"}
-                          </button>
-                          <button class="act" disabled={!!busy} onclick={() => void runDisconnect(agent)}>
-                            {busy === "disconnect" ? "disconnecting…" : "disconnect"}
-                          </button>
-                        {:else}
-                          <button class="act connect" disabled={!!busy} onclick={() => void runConnect(agent)}>
-                            {busy === "connect" ? "connecting…" : "connect"}
-                          </button>
-                        {/if}
+                        </span>
                       </div>
                       {#if err}
                         <div class="provider-err">{err}</div>
@@ -658,6 +686,24 @@
                   {/each}
                 </div>
               </section>
+
+              {#if usageGroups.length}
+                <section>
+                  <div class="label">Usage</div>
+                  {#each usageGroups as group (group.agent)}
+                    <div class="sub">{group.label}</div>
+                    {#each group.limits as limit (limit.name)}
+                      <div class="row">
+                        <span class="usage-name">{limit.name}</span>
+                        <span class="left">
+                          <span class:pct={limit.percent !== "unknown"}>{limit.percent}</span>
+                          {#if limit.resets}<span class="resets">{limit.resets}</span>{/if}
+                        </span>
+                      </div>
+                    {/each}
+                  {/each}
+                </section>
+              {/if}
 
               <section>
                 <div class="label">Preferences</div>
@@ -688,34 +734,6 @@
                 </div>
                 {#if skillProblem}
                   <div class="sub">{skillProblem}</div>
-                {/if}
-              </section>
-            {:else if tab === "usage"}
-              <section>
-                <div class="label">Usage</div>
-                {#if connectedUsage.length === 0}
-                  <div class="sub">No connected providers report usage.</div>
-                {:else}
-                  {#if app.agents.includes(CLAUDE)}
-                    <div class="sub">Claude Code</div>
-                    {#each claudeLimits as limit (limit.name)}
-                      <div class="row">
-                        <span class="name">{limit.name}</span>
-                        <span class="left">{limit.text}</span>
-                      </div>
-                    {/each}
-                  {/if}
-                  {#each otherLimits as { agent, label, limits } (agent)}
-                    <div class="sub">{label}</div>
-                    {#each limits as limit (limit.name)}
-                      <div class="row">
-                        <span class="name">{limit.name}</span>
-                        <span class="left">{limit.text}</span>
-                      </div>
-                    {:else}
-                      <div class="row"><span class="name">all models</span><span class="left">unknown</span></div>
-                    {/each}
-                  {/each}
                 {/if}
               </section>
             {:else if tab === "workspace"}
@@ -788,37 +806,49 @@
                 </div>
               </section>
 
-              {#if project}
+              {#if siteProjects.length}
                 <section>
-                  <div class="label">Allowed sites <span class="faint">· {projectName}</span></div>
-                  {#each sites as site (site)}
-                    <div class="row">
-                      <span class="name">{site}</span>
-                      {#if removingSite === site}
-                        <span class="warn">Remove {site}?</span>
-                        <button class="danger" onclick={() => removeSite(site)}>yes</button>
-                        <button class="act" onclick={() => (removingSite = null)}>no</button>
-                      {:else}
-                        <button class="act" onclick={() => (removingSite = site)}>remove</button>
-                      {/if}
-                    </div>
-                  {/each}
-                  <div class="empty">
-                    <input
-                      class="site-input"
-                      bind:value={newSite}
-                      placeholder="docs.example.com or *.example.com"
-                      spellcheck="false"
-                      autocapitalize="off"
-                      onkeydown={(e) => {
-                        if (e.key === "Enter") void addSite();
-                      }}
-                    />
-                    <button class="act" onclick={addSite}>add</button>
+                  <div class="label">Browser allowed sites</div>
+                  <div class="row">
+                    <span class="name dim">localhost</span>
+                    <span class="left">always</span>
                   </div>
-                  {#if siteProblem}
-                    <div class="sub">{siteProblem}</div>
-                  {/if}
+                  {#each siteProjects as proj (proj.path)}
+                    {@const list = sitesByProject[proj.path] ?? []}
+                    {@const draft = newSiteByProject[proj.path] ?? ""}
+                    {@const problem = siteProblemByProject[proj.path] ?? ""}
+                    <div class="sub">{proj.name}</div>
+                    {#each list as site (site)}
+                      <div class="row">
+                        <span class="name">{site}</span>
+                        {#if removingSite?.project === proj.path && removingSite?.site === site}
+                          <span class="warn">Remove {site}?</span>
+                          <button class="danger" onclick={() => removeSite(proj.path, site)}>yes</button>
+                          <button class="act" onclick={() => (removingSite = null)}>no</button>
+                        {:else}
+                          <button class="act" onclick={() => (removingSite = { project: proj.path, site })}>remove</button>
+                        {/if}
+                      </div>
+                    {/each}
+                    <label class="site-add">
+                      <span class="prompt-mark">&gt;</span>
+                      <input
+                        class="site-input"
+                        value={draft}
+                        oninput={(e) => (newSiteByProject = { ...newSiteByProject, [proj.path]: e.currentTarget.value })}
+                        placeholder="docs.example.com or *.example.com"
+                        spellcheck="false"
+                        autocapitalize="off"
+                        onkeydown={(e) => {
+                          if (e.key === "Enter") void addSite(proj.path);
+                        }}
+                      />
+                      <button class="act" class:connect={draft.trim() !== ""} disabled={!draft.trim()} onclick={() => addSite(proj.path)}>add</button>
+                    </label>
+                    {#if problem}
+                      <div class="site-err">{problem}</div>
+                    {/if}
+                  {/each}
                 </section>
               {/if}
 
@@ -963,14 +993,15 @@
   }
   .cat-count {
     color: var(--faint);
-    font-size: var(--meta-size, inherit);
   }
   .pane {
     flex: 1;
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
-    padding: calc(var(--gap) * 1.4) 0 var(--pad-y);
+    margin-right: calc(var(--pad-x) * -0.7);
+    padding: calc(var(--gap) * 1.4) calc(var(--pad-x) * 0.7) var(--pad-y) 0;
+    scrollbar-gutter: stable;
   }
   .pane.single {
     padding-top: calc(var(--gap) * 1.4);
@@ -1105,8 +1136,22 @@
     color: var(--fg);
   }
   .left {
+    display: flex;
+    align-items: baseline;
+    gap: 2ch;
     flex-shrink: 0;
     color: var(--faint);
+  }
+  .pct {
+    min-width: 4ch;
+    text-align: right;
+    color: var(--dim);
+    font-variant-numeric: tabular-nums;
+  }
+  .resets {
+    min-width: 19ch;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
   .act {
     flex-shrink: 0;
@@ -1133,9 +1178,22 @@
     flex-shrink: 0;
     color: var(--fg);
   }
-  .faint {
-    color: var(--faint);
-    font-weight: 400;
+  .site-add {
+    display: flex;
+    align-items: baseline;
+    gap: 1.5ch;
+    cursor: text;
+  }
+  .row + .site-add {
+    margin-top: calc(var(--gap) * 0.3);
+  }
+  .site-err {
+    margin-top: calc(var(--gap) * 0.25);
+    color: var(--bad);
+  }
+  .prompt-mark {
+    flex-shrink: 0;
+    color: var(--accent);
   }
   .site-input {
     flex: 1;
@@ -1171,8 +1229,31 @@
     flex-direction: column;
     gap: calc(var(--gap) * 0.25);
   }
+  .usage-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--fg);
+  }
   .provider-row {
     position: relative;
+    flex-wrap: wrap;
+    gap: calc(var(--gap) * 0.25) 2ch;
+  }
+  .provider-id {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 2ch;
+    white-space: nowrap;
+  }
+  .provider-actions {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 2ch;
+    margin-left: auto;
+    flex-shrink: 0;
   }
   .status {
     flex-shrink: 0;
@@ -1197,7 +1278,6 @@
   .provider-err {
     padding-left: 3ch;
     color: var(--bad);
-    font-size: var(--meta-size, inherit);
   }
   .name {
     flex: 1;

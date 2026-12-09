@@ -31,10 +31,10 @@
   /* Same box as an approval card. */
   .card {
     border: 1px solid var(--accent);
-    padding: 0.8em 1.25em;
+    padding: calc(var(--gap) * 0.8) 1.5ch;
     display: flex;
     flex-direction: column;
-    gap: 0.4em;
+    gap: calc(var(--gap) * 0.45);
   }
   .bright {
     color: var(--bright);

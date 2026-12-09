@@ -192,13 +192,13 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 1ch;
-    padding: 0.5em var(--tree-right) 0.5em var(--tree-left);
+    padding: calc(var(--gap) * 0.5) var(--tree-right) calc(var(--gap) * 0.5) var(--tree-left);
     border-bottom: 1px solid var(--line);
     color: var(--fg);
     white-space: nowrap;
   }
   .totals .stats {
-    font-size: inherit;
+    color: inherit;
   }
   /* Room for the 10px scroll bar is always kept, and taken out of the rows'
      right padding, so a short list and a long one line up with the totals. */
@@ -270,7 +270,6 @@
     display: flex;
     gap: 0.6ch;
     flex-shrink: 0;
-    font-size: 0.92em;
   }
   .add {
     color: var(--ok);

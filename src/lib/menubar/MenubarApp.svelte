@@ -373,7 +373,8 @@
   {#each chats.slice(0, MAX_ROWS) as chat (chat.sessionId)}
     <button class="row chat" onclick={() => openRow(chat)} title="Open in Tilde">
       <span class="dot {kind}">●</span>
-      <span class="name">{chat.title}{#if chat.projectName}<span class="sep">·</span><span class="proj">{chat.projectName}</span>{/if}</span>
+      <span class="name">{chat.title}</span>
+      {#if chat.projectName}<span class="proj">{chat.projectName}</span>{/if}
     </button>
   {/each}
   {#if chats.length > MAX_ROWS}
@@ -453,8 +454,8 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    gap: 0.6em;
-    padding: 0.8em 1.25em;
+    gap: calc(var(--gap) * 0.6);
+    padding: calc(var(--gap) * 0.8) 1.5ch;
     background: var(--panel);
     border: 1px solid var(--line);
   }
@@ -513,19 +514,16 @@
   .dot.unseen {
     color: var(--blue);
   }
-  /* Title · project in full, wrapping under itself when long. */
+  /* Title wraps on the left; project sits quietly on the right. */
   .name {
+    flex: 1;
     min-width: 0;
     white-space: normal;
     overflow-wrap: anywhere;
   }
   .proj {
-    color: var(--faint);
-  }
-  .sep {
-    margin: 0 1ch;
-  }
-  .name .sep {
+    flex-shrink: 0;
+    margin-left: 2ch;
     color: var(--faint);
   }
   .more {
@@ -548,6 +546,9 @@
     text-align: left;
     color: var(--dim);
     padding: 0;
+  }
+  .sep {
+    margin: 0 1ch;
   }
   .title:hover .bright {
     color: var(--accent);
@@ -583,8 +584,8 @@
     max-height: 10lh;
     overflow-y: auto;
     overflow-x: hidden;
-    margin-right: -1.25em;
-    padding-right: 1.25em;
+    margin-right: -1.5ch;
+    padding-right: 1.5ch;
     color: var(--dim);
   }
   .said.long {
@@ -599,8 +600,8 @@
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    margin-right: -1.25em;
-    padding-right: 1.25em;
+    margin-right: -1.5ch;
+    padding-right: 1.5ch;
   }
   .ask.guarded {
     pointer-events: none;

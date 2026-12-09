@@ -149,17 +149,14 @@
     {/if}
   {:else}
     <div class="approval" class:bare>
-      <div class="head">
-        <span class="accent">New chats</span>{item.from === "this_chat" ? " · from this chat's branch" : ""}
-      </div>
+      <div class="head"><span class="accent">New chats</span></div>
       {#each parts as part, i}
+        {@const open = openBrief === i}
         <div class="part">
-          <button class="part-head" onclick={() => (openBrief = openBrief === i ? null : i)}>
-            <span class="bright">{part.title}</span>
-            {#if part.agent && part.agent !== chat.agent}<span class="faint"> · {agentLabel(part.agent)}</span>{/if}
+          <button class="part-head" aria-expanded={open} onclick={() => (openBrief = open ? null : i)}>
+            <span class="bright">{part.title}</span><span class="faint"> · {agentLabel(part.agent ?? chat.agent)}</span>
           </button>
-          {#if part.summary}<div>{part.summary}</div>{/if}
-          {#if openBrief === i}
+          {#if open}
             <div class="brief"><Markdown text={part.brief} /></div>
           {/if}
         </div>
@@ -292,10 +289,10 @@
 <style>
   .approval {
     border: 1px solid var(--accent);
-    padding: 0.8em 1.25em;
+    padding: calc(var(--gap) * 0.8) 1.5ch;
     display: flex;
     flex-direction: column;
-    gap: 0.4em;
+    gap: calc(var(--gap) * 0.45);
   }
   .approval.bare {
     border: 0;
@@ -320,7 +317,7 @@
     margin-left: 1ch;
   }
   .part + .part {
-    margin-top: 0.4em;
+    margin-top: calc(var(--gap) * 0.25);
   }
   .part-head {
     text-align: left;
@@ -331,7 +328,7 @@
     text-underline-offset: 0.2em;
   }
   .brief {
-    margin: 0.3em 0 0 1ch;
+    margin: calc(var(--gap) * 0.35) 0 calc(var(--gap) * 0.2) 1ch;
     padding-left: 1ch;
     border-left: 1px solid var(--line);
   }
