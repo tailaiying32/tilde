@@ -85,9 +85,9 @@ mod macos {
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send};
     use objc2_app_kit::{
-        NSApplication, NSBitmapImageRep, NSColor, NSEvent, NSEventMask, NSEventType, NSPanel,
-        NSPopUpMenuWindowLevel, NSResponder, NSScreen, NSStatusItem, NSWindow,
-        NSWindowCollectionBehavior, NSWindowStyleMask,
+        NSApplication, NSApplicationActivationOptions, NSBitmapImageRep, NSColor, NSEvent,
+        NSEventMask, NSEventType, NSPanel, NSPopUpMenuWindowLevel, NSResponder, NSScreen,
+        NSStatusItem, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWorkspace,
     };
     use objc2_foundation::{NSData, NSObject, NSPoint, NSRect, NSSize, NSString};
     use tauri::image::Image;
@@ -259,6 +259,15 @@ mod macos {
                 let panel = &*(raw as *const NSPanel);
                 panel.setFloatingPanel(true);
                 panel.setBecomesKeyOnlyIfNeeded(false);
+                // AppKit tells the window server "clicks here don't activate the app" only
+                // when a panel is created with the non-activating style. This window got the
+                // style afterwards, so say it directly, or a click in the dropdown brings
+                // Tilde forward.
+                let sel = objc2::sel!(_setPreventsActivation:);
+                let responds: bool = msg_send![ns_win, respondsToSelector: sel];
+                if responds {
+                    let _: () = msg_send![ns_win, _setPreventsActivation: true];
+                }
             }
         }
     }
@@ -362,7 +371,7 @@ mod macos {
                     return;
                 }
             }
-            hide_on_main_thread(&app_handle);
+            hide_on_main_thread(&app_handle, true);
         });
         let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
         if watch_hover {
@@ -423,7 +432,10 @@ mod macos {
         );
     }
 
-    fn hide_on_main_thread(app: &AppHandle) {
+    /// `hand_back`: the user is done in the dropdown and stays in the app they were in.
+    /// Ordering the key window out makes AppKit pass the keyboard to Tilde's main window,
+    /// so the app in front is given it back. Off when the dropdown closes to open Tilde.
+    fn hide_on_main_thread(app: &AppHandle, hand_back: bool) {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         remove_outside_monitor();
         set_button_highlight(mtm, false);
@@ -433,7 +445,21 @@ mod macos {
             if let Ok(raw) = window.ns_window() {
                 unsafe {
                     let ns_win = &*(raw as *const NSWindow);
+                    let in_front = if hand_back
+                        && ns_win.isKeyWindow()
+                        && !NSApplication::sharedApplication(mtm).isActive()
+                    {
+                        NSWorkspace::sharedWorkspace().frontmostApplication()
+                    } else {
+                        None
+                    };
                     ns_win.orderOut(None);
+                    if let Some(other) = in_front {
+                        let pid: i32 = msg_send![&*other, processIdentifier];
+                        if pid as u32 != std::process::id() {
+                            other.activateWithOptions(NSApplicationActivationOptions(0));
+                        }
+                    }
                 }
             }
         }
@@ -450,7 +476,7 @@ mod macos {
                 .map(|s| s.menubar.visible.load(Ordering::SeqCst))
                 .unwrap_or(false);
             if is_visible {
-                hide_on_main_thread(&app_handle);
+                hide_on_main_thread(&app_handle, true);
             } else {
                 show_on_main_thread(&app_handle, "manual", None);
             }
@@ -470,7 +496,7 @@ mod macos {
 
     pub fn hide(app: &AppHandle) {
         let app_handle = app.clone();
-        let _ = app.run_on_main_thread(move || hide_on_main_thread(&app_handle));
+        let _ = app.run_on_main_thread(move || hide_on_main_thread(&app_handle, true));
     }
 
     pub fn set_count(app: &AppHandle, count: usize) {
@@ -504,7 +530,7 @@ mod macos {
     pub fn activate_main(app: &AppHandle) {
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            hide_on_main_thread(&app_handle);
+            hide_on_main_thread(&app_handle, false);
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
             #[allow(deprecated)]
             NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);

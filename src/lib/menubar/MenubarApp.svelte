@@ -12,6 +12,8 @@
     menubarHide,
     menubarResize,
     menubarState,
+    type MenubarActivity,
+    type MenubarChat,
     type MenubarItem,
     type MenubarOpened,
     type MenubarSnapshot,
@@ -37,9 +39,13 @@
   const LEAVE_HIDE_MS = 2000;
   const SWITCH_GUARD_MS = 400;
   const EMPTY_WIDTH = 210;
+  const ACTIVITY_WIDTH = 340;
+  /** The most chats listed under each heading; the rest are counted. */
+  const MAX_ROWS = 6;
   const CARD_WIDTH = 380;
 
   let items = $state<MenubarItem[]>([]);
+  let activity = $state<MenubarActivity>({ working: [], unseen: [] });
   let paused = $state(!initialPrefs.menubarPopups);
   let mode = $state<"auto" | "manual">("manual");
   let selectedId = $state<string | null>(null);
@@ -67,7 +73,17 @@
   const currentAsk = $derived((current?.ask as ApprovalItem | undefined) ?? null);
   const isPlan = $derived(currentAsk?.approval === "plan");
   const hasCard = $derived(Boolean(current && currentAsk));
-  const targetWidth = $derived(hasCard ? CARD_WIDTH : EMPTY_WIDTH);
+  const busy = $derived(activity.working.length + activity.unseen.length > 0);
+  const targetWidth = $derived(hasCard ? CARD_WIDTH : busy ? ACTIVITY_WIDTH : EMPTY_WIDTH);
+  /** One line for everything going on: "2 working · 1 finished". */
+  const summary = $derived(
+    [
+      activity.working.length ? `${activity.working.length} working` : "",
+      activity.unseen.length ? `${activity.unseen.length} finished` : "",
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
 
   // Proxy host forwarding ApprovalCard actions back to the main window via Rust.
   const host = $derived.by<ApprovalHost | null>(() => {
@@ -113,6 +129,7 @@
 
     const prevCount = items.length;
     items = snap.items;
+    activity = snap.activity ?? { working: [], unseen: [] };
     paused = snap.paused;
 
     // Keep selection valid; if the user just answered the final card, close cleanly.
@@ -197,6 +214,11 @@
     if (!current) return;
     clearHideTimer();
     void menubarAction({ kind: "open_chat", sessionId: current.sessionId });
+  }
+
+  function openRow(chat: MenubarChat) {
+    clearHideTimer();
+    void menubarAction({ kind: "open_chat", sessionId: chat.sessionId });
   }
 
   function openPlan() {
@@ -310,6 +332,20 @@
 
 <svelte:window onkeydown={onKeyDown} />
 
+<!-- One heading's chats in the activity list: `kind` colours the mark as the sidebar does. -->
+{#snippet chatRows(chats: MenubarChat[], kind: "working" | "unseen")}
+  {#each chats.slice(0, MAX_ROWS) as chat (chat.sessionId)}
+    <button class="row chat" onclick={() => openRow(chat)} title="Open in Tilde">
+      <span class="dot {kind}">●</span>
+      <span class="name">{chat.title}</span>
+      {#if chat.projectName}<span class="proj">{chat.projectName}</span>{/if}
+    </button>
+  {/each}
+  {#if chats.length > MAX_ROWS}
+    <div class="more">+{chats.length - MAX_ROWS} more</div>
+  {/if}
+{/snippet}
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div
   class="card"
@@ -355,10 +391,18 @@
       <button class="quiet" class:paused onclick={togglePause} title={paused ? "Resume auto pop-ups" : "Pause auto pop-ups"}>
         {paused ? "paused" : "pause"}
       </button>
+      {#if summary}<span class="also">{summary}</span>{/if}
       <button class="quiet" onclick={openChat}>open chat</button>
     </div>
   {:else}
-    <div class="status">nothing waiting</div>
+    <div class="status">{summary || "all quiet"}</div>
+    {#if busy}
+      <div class="rule"></div>
+      <div class="list">
+        {@render chatRows(activity.working, "working")}
+        {@render chatRows(activity.unseen, "unseen")}
+      </div>
+    {/if}
     <div class="rule"></div>
     <button class="row" class:paused onclick={togglePause} title={paused ? "Resume auto pop-ups" : "Pause auto pop-ups"}>
       {paused ? "paused" : "pause"}
@@ -414,6 +458,48 @@
   .row.paused,
   .quiet.paused {
     color: var(--accent);
+  }
+
+  /* The activity list: one chat a line, marked as in the sidebar. */
+  .list {
+    min-height: 0;
+    overflow-y: auto;
+  }
+  .row.chat {
+    justify-content: flex-start;
+    gap: 0;
+  }
+  .dot {
+    width: 2ch;
+    flex-shrink: 0;
+  }
+  .dot.working {
+    color: var(--dim);
+  }
+  .dot.unseen {
+    color: var(--blue);
+  }
+  .name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .proj {
+    flex-shrink: 0;
+    margin-left: auto;
+    padding-left: 2ch;
+    color: var(--faint);
+  }
+  .more {
+    padding: 0.22em 1.4ch 0.22em calc(1.4ch + 2ch);
+    color: var(--faint);
+  }
+  .also {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--faint);
+    white-space: nowrap;
   }
 
   .bar {

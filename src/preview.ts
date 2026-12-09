@@ -5,6 +5,7 @@
 import { mount } from "svelte";
 import { dropFiles, type AgentEvent, type AgentId, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
 import App from "./App.svelte";
+import MenubarApp from "./lib/menubar/MenubarApp.svelte";
 import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./lib/state/docTitle";
 import { folderOf } from "./lib/paths";
 
@@ -1646,8 +1647,10 @@ Object.assign(commands, {
   },
   update_check: () => null,
   update_install: () => {},
-  menubar_sync: () => {},
-  menubar_state: () => null,
+  // The dropdown is a second page here (`/preview.html?window=menubar`), fed by
+  // what the main page last sent, as the core passes it on.
+  menubar_sync: (args) => localStorage.setItem("preview.menubar", JSON.stringify(args.snapshot)),
+  menubar_state: () => JSON.parse(localStorage.getItem("preview.menubar") ?? "null"),
   menubar_pop: () => {},
   menubar_hide: () => {},
   menubar_resize: () => {},
@@ -1670,7 +1673,9 @@ Object.assign(commands, {
   },
 };
 
-mount(App, { target: document.getElementById("app")! });
+const isMenubar = new URLSearchParams(location.search).get("window") === "menubar";
+if (isMenubar) document.documentElement.classList.add("menubar");
+mount(isMenubar ? MenubarApp : App, { target: document.getElementById("app")! });
 (window as any).__drop = dropFiles;
 
 // For screenshots: `#open=<chat id>` opens that chat, `&trash` opens the
