@@ -245,6 +245,9 @@ mod macos {
             ns_win.setBackgroundColor(Some(&NSColor::clearColor()));
             ns_win.setHasShadow(true);
             ns_win.setAcceptsMouseMovedEvents(true);
+            // The page sets its own cursor. Left on, AppKit's cursor rects put the plain
+            // arrow back at every resize, and the hand over a button blinks.
+            ns_win.disableCursorRects();
             ns_win.setLevel(NSPopUpMenuWindowLevel);
             ns_win.setCollectionBehavior(
                 NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -336,6 +339,44 @@ mod macos {
         unsafe {
             let ns_win = &*(raw as *const NSWindow);
             ns_win.setFrame_display(frame, true);
+            // The shadow follows the card's shape, which just changed.
+            ns_win.invalidateShadow();
+        }
+    }
+
+    /// Tells the page where the pointer is, as if it had just moved. A resize
+    /// puts the plain arrow back, and the page sets its own cursor (the hand
+    /// over a button) only on a move, so a still pointer would keep the arrow.
+    fn nudge_pointer(app: &AppHandle) {
+        let Some(window) = app.get_webview_window(WINDOW_LABEL) else { return };
+        let Ok(raw) = window.ns_window() else { return };
+        unsafe {
+            let ns_win = &*(raw as *const NSWindow);
+            if !ns_win.isVisible() {
+                return;
+            }
+            let at = ns_win.mouseLocationOutsideOfEventStream();
+            let size = ns_win.frame().size;
+            if at.x < 0.0 || at.y < 0.0 || at.x > size.width || at.y > size.height {
+                return;
+            }
+            let uptime = objc2_foundation::NSProcessInfo::processInfo().systemUptime();
+            let no_context: *const AnyObject = std::ptr::null();
+            let event: Option<Retained<NSEvent>> = msg_send![
+                NSEvent::class(),
+                mouseEventWithType: NSEventType::MouseMoved,
+                location: at,
+                modifierFlags: 0usize,
+                timestamp: uptime,
+                windowNumber: ns_win.windowNumber(),
+                context: no_context,
+                eventNumber: 0isize,
+                clickCount: 0isize,
+                pressure: 0.0f32,
+            ];
+            if let Some(event) = event {
+                ns_win.sendEvent(&event);
+            }
         }
     }
 
@@ -524,6 +565,14 @@ mod macos {
         let _ = app.run_on_main_thread(move || {
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
             position_under_tray(&app_handle, mtm, clamped_w, clamped_h);
+            nudge_pointer(&app_handle);
+        });
+        // Once more when the page has drawn at its new size.
+        let app_handle = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            let inner = app_handle.clone();
+            let _ = app_handle.run_on_main_thread(move || nudge_pointer(&inner));
         });
     }
 

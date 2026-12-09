@@ -39,7 +39,7 @@
   const LEAVE_HIDE_MS = 2000;
   const SWITCH_GUARD_MS = 400;
   const EMPTY_WIDTH = 210;
-  const ACTIVITY_WIDTH = 340;
+  const ACTIVITY_WIDTH = 380;
   /** The most chats listed under each heading; the rest are counted. */
   const MAX_ROWS = 6;
   const CARD_WIDTH = 380;
@@ -58,6 +58,9 @@
   let hideTimer = 0;
   let guardTimer = 0;
   let lastReportedSize = "";
+  /** The height the window was last made, and which resize is the latest. */
+  let windowHeight = 0;
+  let resizeTurn = 0;
   let cardEl = $state<HTMLElement>();
 
   const currentIndex = $derived.by(() => {
@@ -179,21 +182,38 @@
   });
 
   // Keep native panel width and height snug to the rendered menu or card.
+  // A taller card waits at the window's old height until the window has grown,
+  // so its lower edge is never drawn cut off.
   $effect(() => {
     const w = targetWidth;
     if (!cardEl) return;
+    const el = cardEl;
     const report = () => {
-      if (!cardEl) return;
-      const h = Math.ceil(cardEl.getBoundingClientRect().height);
+      const held = el.style.maxHeight;
+      const hold = (height: string) => {
+        el.style.maxHeight = height;
+        el.classList.toggle("held", height !== "");
+      };
+      hold("");
+      const h = Math.ceil(el.getBoundingClientRect().height);
       const key = `${w}x${h}`;
-      if (h > 0 && key !== lastReportedSize) {
-        lastReportedSize = key;
-        void menubarResize(w, h).catch(() => {});
+      if (h <= 0 || key === lastReportedSize) {
+        hold(held);
+        return;
       }
+      lastReportedSize = key;
+      if (windowHeight > 0 && h > windowHeight) hold(`${windowHeight}px`);
+      const turn = ++resizeTurn;
+      void menubarResize(w, h)
+        .catch(() => {})
+        .then(() => {
+          windowHeight = h;
+          if (turn === resizeTurn) hold("");
+        });
     };
     report();
     const ro = new ResizeObserver(report);
-    ro.observe(cardEl);
+    ro.observe(el);
     return () => ro.disconnect();
   });
 
@@ -203,6 +223,8 @@
     clearHideTimer();
     const next = (currentIndex + delta + items.length) % items.length;
     selectedId = items[next].sessionId;
+    // The user's own move: no lock on the next card's buttons.
+    shownAskId = (items[next].ask as ApprovalItem | undefined)?.requestId ?? null;
   }
 
   function onCardAnswer() {
@@ -337,8 +359,7 @@
   {#each chats.slice(0, MAX_ROWS) as chat (chat.sessionId)}
     <button class="row chat" onclick={() => openRow(chat)} title="Open in Tilde">
       <span class="dot {kind}">●</span>
-      <span class="name">{chat.title}</span>
-      {#if chat.projectName}<span class="proj">{chat.projectName}</span>{/if}
+      <span class="name">{chat.title}{#if chat.projectName}<span class="sep">·</span><span class="proj">{chat.projectName}</span>{/if}</span>
     </button>
   {/each}
   {#if chats.length > MAX_ROWS}
@@ -360,7 +381,7 @@
   {#if current && currentAsk && host}
     <div class="bar">
       <button class="title" onclick={openChat} title="Open in Tilde">
-        <span class="bright">{current.title}</span>{#if current.projectName}<span class="dim"> · {current.projectName}</span>{/if}
+        <span class="bright">{current.title}</span>{#if current.projectName}<span class="sep">·</span><span class="dim">{current.projectName}</span>{/if}
       </button>
       {#if items.length > 1}
         <span class="pager">
@@ -391,7 +412,6 @@
       <button class="quiet" class:paused onclick={togglePause} title={paused ? "Resume auto pop-ups" : "Pause auto pop-ups"}>
         {paused ? "paused" : "pause"}
       </button>
-      {#if summary}<span class="also">{summary}</span>{/if}
       <button class="quiet" onclick={openChat}>open chat</button>
     </div>
   {:else}
@@ -423,6 +443,12 @@
     padding: 0.8em 1.25em;
     background: var(--panel);
     border: 1px solid var(--line);
+  }
+
+  /* Held at the window's old height while it grows: the squeezed parts show no scroll bar. */
+  .card:global(.held) .said,
+  .card:global(.held) .ask {
+    overflow: hidden;
   }
 
   .card.menu {
@@ -479,27 +505,24 @@
   .dot.unseen {
     color: var(--blue);
   }
+  /* Title · project in full, wrapping under itself when long. */
   .name {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .proj {
-    flex-shrink: 0;
-    margin-left: auto;
-    padding-left: 2ch;
+    color: var(--faint);
+  }
+  .sep {
+    margin: 0 1ch;
+  }
+  .name .sep {
     color: var(--faint);
   }
   .more {
     padding: 0.22em 1.4ch 0.22em calc(1.4ch + 2ch);
     color: var(--faint);
-  }
-  .also {
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    color: var(--faint);
-    white-space: nowrap;
   }
 
   .bar {
@@ -513,9 +536,7 @@
 
   .title {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     text-align: left;
     color: var(--dim);
     padding: 0;
