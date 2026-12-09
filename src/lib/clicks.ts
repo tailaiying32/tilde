@@ -7,7 +7,8 @@ import { localPath, SHOWN_IMAGE } from "./paths";
 
 /**
  * Where a click's links go: the folder relative links start from, how to
- * show a markdown file and an image file, and where to say a link failed.
+ * show a markdown file and an image (a file's path, or a web image's
+ * address), and where to say a link failed.
  */
 export type LinkTarget = {
   base: () => string;
@@ -40,10 +41,16 @@ export function contentClick(target: LinkTarget): (e: MouseEvent) => Promise<voi
       return;
     }
 
-    // A web image not loaded yet (see markdown.ts): the click loads it.
+    // A web image not loaded yet (see markdown.ts): the click opens it in the
+    // image view, and its word stays as it is. In the doc editor, which draws
+    // its pictures in the text, the click loads it in place instead.
     const image = el.closest<HTMLElement>("[data-image]");
     if (image) {
       const src = image.dataset.image ?? "";
+      if (!image.closest(".cm-md-image")) {
+        target.openImage(src);
+        return;
+      }
       imageLoaded(src);
       const img = document.createElement("img");
       img.src = src;

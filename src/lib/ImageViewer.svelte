@@ -5,7 +5,8 @@
   // ⌘-scroll or + and - zoom freely, about the pointer; 0 fits it again.
   // ← and → step through the chat's images; Escape, close or a click beside the
   // picture closes it. The picture is read from the core only while shown.
-  // A linked file stands alone: ← and → don't step from it.
+  // A linked file stands alone: ← and → don't step from it. So does a web
+  // image from the text (`[image: ...]`), which is fetched only once opened here.
   import { flushSync } from "svelte";
   import BarIcon from "./BarIcon.svelte";
   import { readImage, readShownImage } from "./ipc";
@@ -19,7 +20,11 @@
   const file = $derived("path" in image ? image.path : null);
   const list = $derived(file === null ? chat.allImages : []);
   const at = $derived("n" in image ? list.findIndex((i) => i.n === image.n) : -1);
-  const name = $derived("n" in image ? `image ${image.n}` : image.path.replace(/^.*[\\/]/, ""));
+  /** The address of the web image shown, if it's one. */
+  const web = $derived(file !== null && /^https?:/i.test(file) ? file : null);
+  const name = $derived(
+    "n" in image ? `image ${image.n}` : (web ? image.path.replace(/[?#].*$/, "").replace(/\/+$/, "") : image.path).replace(/^.*[\\/]/, ""),
+  );
 
   let url = $state<string | null>(null);
   let failed = $state(false);
@@ -41,6 +46,11 @@
     failed = false;
     size = null;
     zoom = null;
+    // A web image is drawn straight from its address.
+    if ("path" in shown && /^https?:/i.test(shown.path)) {
+      url = shown.path;
+      return;
+    }
     let made: string | null = null;
     let gone = false;
     const read = "n" in shown ? readImage(sessionId, shown.n) : readShownImage(shown.path);
@@ -153,6 +163,13 @@
     };
   });
 
+  /** A web image that didn't load says so in the chat, like a linked file. */
+  function onError() {
+    if (!web) return;
+    chat.viewing = null;
+    chat.showError(`Couldn't load ${web}`);
+  }
+
   function step(by: number) {
     const next = list[at + by];
     if (next) chat.viewing = next;
@@ -212,6 +229,7 @@
         class:zoom-out={actual}
         style:width={zoom ? `${actualWidth() * zoom}px` : null}
         onload={measure}
+        onerror={onError}
         onclick={toggle}
       />
     {/if}
