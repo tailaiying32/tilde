@@ -43,6 +43,7 @@
     applyCommentButton,
     applyFontSize,
     applySize,
+    chatsPerProjectChoices,
     fontSizes,
     loadPrefs,
     overnightTimes,
@@ -767,6 +768,17 @@
                   {#each [true, false] as on (on)}
                     <button class:on={on === app.hoverPreview} onclick={() => app.setHoverPreview(on)}>
                       <span class="mark">{on === app.hoverPreview ? "(•)" : "( )"}</span>{on ? "on" : "off"}
+                    </button>
+                  {/each}
+                </div>
+              </section>
+
+              <section>
+                <div class="label">Chats per project</div>
+                <div class="choices">
+                  {#each chatsPerProjectChoices as limit (limit)}
+                    <button class:on={limit === app.chatsPerProject} onclick={() => app.setChatsPerProject(limit)}>
+                      <span class="mark">{limit === app.chatsPerProject ? "(•)" : "( )"}</span>{limit}
                     </button>
                   {/each}
                 </div>
