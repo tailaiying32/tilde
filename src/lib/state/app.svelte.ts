@@ -24,7 +24,7 @@ import {
   type SessionState,
 } from "../ipc";
 import { loadCachedModels, modeFor, startingModel } from "../models";
-import { loadPrefs, moveProjectPrefs, savePrefs } from "../themes";
+import { loadPrefs, moveProjectPrefs, savePrefs, type ChatsPerProject } from "../themes";
 import { Chat } from "./chat.svelte";
 import { CLAUDE, type AgentId } from "../ipc";
 
@@ -75,6 +75,14 @@ export class AppState {
   setHoverPreview(on: boolean): void {
     this.hoverPreview = on;
     savePrefs({ hoverPreview: on });
+  }
+
+  /** How many recent chats each open project shows in the sidebar (a setting). */
+  chatsPerProject = $state<ChatsPerProject>(loadPrefs().chatsPerProject);
+
+  setChatsPerProject(limit: ChatsPerProject): void {
+    this.chatsPerProject = limit;
+    savePrefs({ chatsPerProject: limit });
   }
   /** The newest reading of each usage limit, by agent and then limit name.
    *  Limits are per account, so any chat's reading counts. Saved, because an

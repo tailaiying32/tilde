@@ -21,11 +21,17 @@
     idle: "",
   };
 
-  /** Each project shows this many of its most recently used chats. */
-  const CAP = 8;
+  /** Minimum batch size for "show more" when a project has hidden chats. */
+  const MORE_STEP = 8;
 
-  /** How many hidden chats each project shows, in steps of CAP; until the app quits. */
+  /** How many hidden chats each project shows beyond the setting; until the app quits or the setting changes. */
   let extra = $state<Record<string, number>>({});
+
+  // Changing the limit in Settings snaps every project to it right away.
+  $effect(() => {
+    void app.chatsPerProject;
+    extra = {};
+  });
 
   /** Folders folded down to their name (plus any chat that needs you); kept across quits. */
   let folded = $state<string[]>(loadPrefs().foldedProjects);
@@ -145,7 +151,7 @@
 
   onDestroy(() => stopDrag?.());
 
-  /** The folder name folds one step: back to the first CAP chats, then away. */
+  /** The folder name folds one step: back to the project cap, then away. */
   function fold(project: { id: string; path: string }) {
     if (dragged) {
       dragged = false;
@@ -362,9 +368,11 @@
   <div class="list" onscroll={closePeek}>
     {#each projects as project, at (project.id)}
       {#if at === inboxAt}{@render inbox()}{/if}
+      {@const cap = app.chatsPerProject}
+      {@const step = cap === "all" ? MORE_STEP : Math.max(cap, MORE_STEP)}
       {@const isFolded = folded.includes(project.path)}
       {@const own = project.sessions.filter((s) => !needingIds.has(s.id))}
-      {@const capped = own.filter((s, i) => (isFolded ? needsYou(s) : i < CAP || keep(s)))}
+      {@const capped = own.filter((s, i) => (isFolded ? needsYou(s) : cap === "all" || i < cap || keep(s)))}
       {@const hidden = isFolded ? [] : own.filter((s) => !capped.includes(s))}
       {@const opened = hidden.slice(0, extra[project.id] ?? 0)}
       {@const shown = opened.length ? own.filter((s) => capped.includes(s) || opened.includes(s)) : capped}
@@ -393,7 +401,7 @@
         {/each}
         <!-- Folding back is the folder name's job, so this is the only label. -->
         {#if opened.length < hidden.length}
-          <button class="row more" onclick={() => (extra[project.id] = opened.length + CAP)}>show more</button>
+          <button class="row more" onclick={() => (extra[project.id] = opened.length + step)}>show more</button>
         {/if}
       </div>
     {/each}
