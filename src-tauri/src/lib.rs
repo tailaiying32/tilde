@@ -1116,11 +1116,7 @@ async fn write_preferences(state: State<'_, AppState>, text: String) -> Result<(
 /// shows. `project` is the project's main folder, never a worktree, so every
 /// chat of it shares the docs, and a chat not sent yet still sees them.
 fn doc_places(sessions: &SessionManager, chat_id: &str, project: &str) -> Result<docs::Places, String> {
-    Ok(docs::Places {
-        chat: sessions.notes().folder(chat_id)?,
-        project: sessions.home().project_docs(project),
-        memory: sessions.home().project_memory(project),
-    })
+    Ok(docs::Places { chat: sessions.notes().folder(chat_id)?, project: sessions.home().project_docs(project) })
 }
 
 /// A doc's file name, as its pin is kept.
@@ -1191,12 +1187,7 @@ async fn create_doc(state: State<'_, AppState>, chat_id: String, project: String
     let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let places = doc_places(&state.sessions, &chat_id, &project)?;
-        let folder = match group.as_str() {
-            "project" => &places.project,
-            "memory" => &places.memory,
-            _ => &places.chat,
-        };
-        let made = docs::create(folder)?;
+        let made = docs::create(if group == "project" { &places.project } else { &places.chat })?;
         state.docs.read(&made)?;
         Ok(made.display().to_string())
     })
