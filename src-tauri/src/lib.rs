@@ -88,8 +88,8 @@ fn menubar_state(state: State<'_, AppState>) -> Option<serde_json::Value> {
 }
 
 #[tauri::command]
-fn menubar_pop(app: tauri::AppHandle, request_id: String) {
-    menubar::pop(&app, request_id);
+fn menubar_pop(app: tauri::AppHandle, request_id: String, in_front: bool) {
+    menubar::pop(&app, request_id, in_front);
 }
 
 #[tauri::command]

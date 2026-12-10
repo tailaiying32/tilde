@@ -781,10 +781,15 @@ impl SessionManager {
         }
         let inner = &self.0;
         let new_folder = PathBuf::from(to);
-        let repo = blocking(move || worktree::repo_of(&new_folder)).await;
+        let (repo, main) = blocking(move || {
+            let repo = worktree::repo_of(&new_folder);
+            let main = repo.as_ref().map(|(root, sub)| (worktree::main_repo(root), sub.clone()));
+            (repo, main)
+        })
+        .await;
         let chats = inner
             .store
-            .relocate_project(from, to, repo.as_ref().map(|(root, subpath)| (root.as_path(), subpath.as_str())))?;
+            .relocate_project(from, to, main.as_ref().map(|(root, subpath)| (root.as_path(), subpath.as_str())))?;
 
         // Anything still running there was started for the old folder.
         for chat in &chats {

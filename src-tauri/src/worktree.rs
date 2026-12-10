@@ -185,6 +185,49 @@ pub fn repo_of(folder: &Path) -> Option<(PathBuf, String)> {
     Some((root, sub))
 }
 
+/// The main repo behind `root`, a repo's top folder: when that is itself a
+/// worktree, the repo it was made from. A worktree never stands in for the
+/// main repo, as it may be cleaned up while others made from it live on.
+pub fn main_repo(root: &Path) -> PathBuf {
+    if root.join(".git").is_dir() {
+        return root.to_path_buf();
+    }
+    let main = || {
+        let common = root.join(git(root, ["rev-parse", "--git-common-dir"]).ok()?);
+        // A submodule's is inside the repo around it, and a bare repo has no
+        // main folder: both stay as they are.
+        if common.file_name()? != ".git" {
+            return None;
+        }
+        canonical(common.parent()?).ok()
+    };
+    main().unwrap_or_else(|| root.to_path_buf())
+}
+
+/// The worktree with its repo put right, if another worktree was saved as it
+/// (older builds did that for a worktree made from a worktree). None
+/// when it is right already, or the main repo can't be told. `project` is
+/// the chat's project folder, the last place to look.
+pub fn with_main_repo(wt: &Worktree, project: &Path) -> Option<Worktree> {
+    if wt.repo_root.join(".git").is_dir() {
+        return None;
+    }
+    let found = |from: &Path| {
+        if !from.join(".git").exists() {
+            return None;
+        }
+        let root = main_repo(from);
+        let right = root != wt.repo_root && root != wt.path && root.join(".git").is_dir();
+        // Only the repo that has the branch: a wrong one would read as "the
+        // branch was deleted", and cleanup would let the worktree go.
+        (right && resolve(&root, &format!("refs/heads/{}", wt.branch)).is_some()).then_some(root)
+    };
+    let repo_root = found(&wt.path)
+        .or_else(|| found(&wt.repo_root))
+        .or_else(|| found(&repo_of(project)?.0))?;
+    Some(Worktree { repo_root, ..wt.clone() })
+}
+
 /// The folder's current branch (None when detached) and commit. None outside a
 /// repo or in one with no commits yet.
 pub fn head_of(folder: &Path) -> Option<(Option<String>, String)> {
@@ -219,6 +262,9 @@ fn slug(title: &str, max: usize) -> String {
 /// folder was on when the chat began, so another chat switching the main
 /// folder's branch since then doesn't change where this one starts. If that
 /// branch is gone: `start_commit`, then the main folder's current commit.
+///
+/// `repo_root` may be a worktree (a chat working in one); the new worktree
+/// still belongs to the main repo.
 pub fn create(
     repo_root: &Path,
     subpath: &str,
@@ -227,6 +273,7 @@ pub fn create(
     start_commit: Option<&str>,
     worktrees_dir: &Path,
 ) -> Result<Worktree, String> {
+    let repo_root = &main_repo(repo_root);
     let from_branch = start_branch.and_then(|b| resolve(repo_root, &format!("refs/heads/{b}")).map(|c| (b, c)));
     let (base_branch, base_commit) = match from_branch {
         Some((b, c)) => (Some(b.to_string()), c),
@@ -730,6 +777,45 @@ mod tests {
         // A deleted start branch falls back to the commit.
         let wt2 = repo.create(Some("gone"));
         assert_eq!(wt2.base_branch, None);
+    }
+
+    #[test]
+    fn a_worktree_made_from_a_worktree_belongs_to_the_main_repo() {
+        let repo = Repo::new();
+        let first = repo.create(Some("main"));
+        commit_in(&first.path, "app.py", "first\n");
+        let branch = first.branch.clone();
+        let second = create(&first.path, "", "Second", Some(&branch), None, &repo.worktrees()).unwrap();
+        assert_eq!(second.repo_root, repo.root);
+        assert_eq!(second.base_branch, Some(branch));
+        assert_eq!(std::fs::read_to_string(second.path.join("app.py")).unwrap(), "first\n");
+
+        // The first one going leaves the second whole.
+        remove_folder(&first).unwrap();
+        drop_branch(&repo.root, &first.branch, "chat1");
+        put_away(&second, "chat2").unwrap();
+        restore(&second, "chat2").unwrap();
+        assert!(second.path.join("app.py").exists());
+    }
+
+    #[test]
+    fn a_worktree_saved_under_another_is_put_right() {
+        let repo = Repo::new();
+        let first = repo.create(Some("main"));
+        let second = repo.create(Some("main"));
+        assert_eq!(with_main_repo(&second, &repo.root), None, "right already");
+        let wrong = Worktree { repo_root: first.path.clone(), ..second.clone() };
+        assert_eq!(with_main_repo(&wrong, &first.path), Some(second.clone()), "while the other is there");
+
+        remove_folder(&first).unwrap();
+        assert_eq!(with_main_repo(&wrong, &first.path), Some(second.clone()), "by its own folder");
+        put_away(&second, "chat2").unwrap();
+        assert_eq!(with_main_repo(&wrong, &first.path), None, "nothing left to tell by");
+        assert_eq!(with_main_repo(&wrong, &repo.root), Some(second.clone()), "by the project's folder");
+
+        // A repo without the branch isn't it.
+        drop_branch(&repo.root, &second.branch, "chat2");
+        assert_eq!(with_main_repo(&wrong, &repo.root), None);
     }
 
     #[test]

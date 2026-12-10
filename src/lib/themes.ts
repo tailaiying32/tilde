@@ -183,8 +183,10 @@ type Prefs = {
   yoloMode: boolean;
   /** Hovering a chat waiting on a prompt opens its peek card in the sidebar. */
   hoverPreview: boolean;
-  /** Mac menu bar card drops down briefly when a chat blocks while Tilde is in the background. */
+  /** Mac menu bar card drops down briefly when a chat blocks. */
   menubarPopups: boolean;
+  /** It does so even while Tilde is the app in front. */
+  menubarPopupsInFront: boolean;
   /** How many recent chats each open project shows in the sidebar before "show more". */
   chatsPerProject: ChatsPerProject;
   /** The app's icon, one of `appIcons`. Picked by hand: it doesn't follow the theme on show. */
@@ -255,13 +257,14 @@ export function loadPrefs(): Prefs {
       yoloMode: saved.yoloMode === true,
       hoverPreview: saved.hoverPreview !== false,
       menubarPopups: saved.menubarPopups !== false,
+      menubarPopupsInFront: saved.menubarPopupsInFront === true,
       chatsPerProject: chatsPerProjectChoices.includes(saved.chatsPerProject as ChatsPerProject)
         ? (saved.chatsPerProject as ChatsPerProject)
         : DEFAULT_CHATS_PER_PROJECT,
       appIcon: appIcons.some((icon) => icon.id === saved.appIcon) ? saved.appIcon! : DEFAULT_APP_ICON,
     };
   } catch {
-    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, yoloMode: false, hoverPreview: true, menubarPopups: true, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
+    return { darkTheme: DEFAULT_DARK_THEME, lightTheme: DEFAULT_LIGHT_THEME, appearance: DEFAULT_APPEARANCE, size: DEFAULT_SIZE, model: "default", agent: "claude-code", fontSize: DEFAULT_FONT_SIZE, mode: DEFAULT_MODE, panelWidth: DEFAULT_PANEL_WIDTH, foldedProjects: [], sidebarHidden: false, projectOrder: [], projectModels: {}, overnightUntil: DEFAULT_OVERNIGHT, commentListOpen: false, commentButton: true, inbox: true, yoloMode: false, hoverPreview: true, menubarPopups: true, menubarPopupsInFront: false, chatsPerProject: DEFAULT_CHATS_PER_PROJECT, appIcon: DEFAULT_APP_ICON };
   }
 }
 

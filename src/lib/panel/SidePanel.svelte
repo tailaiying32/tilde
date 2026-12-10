@@ -46,10 +46,13 @@
     showError: (text) => chat.showError(text),
   });
 
-  /** A click on the empty space under a doc's text puts the cursor at its end. */
-  function bodyClick(e: MouseEvent) {
-    if (e.target === docBody && isDoc) editor?.focusEnd();
-    else onClick(e);
+  /** A press on the empty space around a doc's text counts as on the nearest text, so it can start a selection. */
+  function bodyPress(e: MouseEvent) {
+    if (e.target !== docBody || e.button !== 0 || !editor) return;
+    // The scrollbar's presses are its own.
+    if (e.clientX >= docBody.getBoundingClientRect().left + docBody.clientWidth) return;
+    e.preventDefault();
+    editor.press(e);
   }
 
   const active = $derived(chat.activeTab);
@@ -145,6 +148,10 @@
 
   function jump(id: string) {
     editor?.focusComment(id);
+  }
+
+  function editComment(id: string, text: string) {
+    chat.setComments(active, chat.commentsFor(active).map((x) => (x.id === id ? { ...x, text } : x)));
   }
 
   function dropComment(id: string) {
@@ -245,10 +252,10 @@
   // The side chat's own message box. Enter sends; Shift+Enter starts a new line.
   let askBox = $state<HTMLTextAreaElement>();
 
-  // A box shown again with kept text is sized to fit it; so is a doc's box
-  // when another doc, with its own note, comes on show.
+  // The box is sized to fit its text however that changes: typed, sent off
+  // (from here or with the main message box), or another doc's, with its own note.
   $effect(() => {
-    void active;
+    void (active === PLAN_TAB ? chat.planNote : active && chat.docNote(active));
     if (box) untrack(grow);
   });
   $effect(() => {
@@ -299,11 +306,12 @@
 </script>
 
 <!-- The tab's comments, at the top of its foot: a line with their count,
-     which unfolds the list. Either part of a comment jumps to its text. -->
+     which unfolds the list. -->
 {#snippet commentDock()}
   <CommentDock
     items={inOrder(pending).map((c) => ({ id: c.id, quote: c.quote, text: c.text, gone: c.from < 0 }))}
     onjump={jump}
+    onedit={editComment}
     ondrop={dropComment}
   />
 {/snippet}
@@ -367,7 +375,7 @@
     <!-- Find (Cmd+F) in the tab; a new tab starts with it closed. -->
     <FindBar root={panel} searcher={() => (editor ? editor.searcher() : docBody ? domSearcher(docBody) : null)} />
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="body" bind:this={docBody} onclick={bodyClick} tabindex="-1">
+    <div class="body" bind:this={docBody} onmousedown={bodyPress} onclick={onClick} tabindex="-1">
       {#if !active}
         <!-- Every tab closed: nothing here; the docs menu opens one. -->
       {:else if active === PLAN_TAB && plan && chat.planPending}
@@ -414,7 +422,6 @@
         <textarea
           bind:this={box}
           bind:value={() => chat.docNote(tab), (v) => chat.setDocNote(tab, v)}
-          oninput={grow}
           rows="1"
           placeholder="what should change?"
         ></textarea>
@@ -436,7 +443,6 @@
           <textarea
             bind:this={box}
             bind:value={chat.planNote}
-            oninput={grow}
             rows="1"
             placeholder="what should change? (optional)"
           ></textarea>

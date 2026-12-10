@@ -685,6 +685,7 @@
           const target = chat.diffComments.find((c) => c.id === id);
           chat.openChanges({ scope: "uncommitted", file: target?.path, commentId: id });
         }}
+        onedit={(id, text) => chat.editDiffComment(id, text)}
         ondrop={(id) => chat.removeDiffComment(id)}
       />
       <div class="actions">

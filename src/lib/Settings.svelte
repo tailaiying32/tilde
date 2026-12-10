@@ -300,6 +300,14 @@
     applyCommentButton(on);
   }
 
+  // When the menu bar pop-ups show. Off keeps which of the other two was picked last.
+  const popupChoices = ["always", "in background", "off"] as const;
+  const popups = $derived(!app.menubarPopups ? "off" : app.menubarPopupsInFront ? "always" : "in background");
+  function pickPopups(choice: (typeof popupChoices)[number]) {
+    app.setMenubarPopups(choice !== "off");
+    if (choice !== "off") app.setMenubarPopupsInFront(choice === "always");
+  }
+
   let overnightUntil = $state(loadPrefs().overnightUntil);
   function pickOvernight(time: string) {
     overnightUntil = time;
@@ -786,9 +794,9 @@
                 <section>
                   <div class="label">Menu bar pop-ups</div>
                   <div class="choices">
-                    {#each [true, false] as on (on)}
-                      <button class:on={on === app.menubarPopups} onclick={() => app.setMenubarPopups(on)}>
-                        <span class="mark">{on === app.menubarPopups ? "(•)" : "( )"}</span>{on ? "on" : "off"}
+                    {#each popupChoices as choice (choice)}
+                      <button class:on={choice === popups} onclick={() => pickPopups(choice)}>
+                        <span class="mark">{choice === popups ? "(•)" : "( )"}</span>{choice}
                       </button>
                     {/each}
                   </div>
