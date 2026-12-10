@@ -1000,7 +1000,7 @@ export class Chat {
    */
   private async showOwnDocs(): Promise<void> {
     if (this.owner) return;
-    let lists: { chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] };
+    let lists: { chat: DocEntry[]; project: DocEntry[] };
     try {
       lists = await listDocs(this.sessionId, this.projectPath.trim());
     } catch {
@@ -1008,7 +1008,7 @@ export class Chat {
     }
     // History records renames, not the creation of a new file under an old
     // name. Links to files that actually exist open those files.
-    for (const { path } of [...lists.chat, ...lists.project, ...(lists.memory ?? [])]) this.savedTo.delete(path);
+    for (const { path } of [...lists.chat, ...lists.project]) this.savedTo.delete(path);
     const plain = (path: string) => path.replace(/\\/g, "/");
     for (const { path } of lists.chat) {
       if (this.docs.some((d) => plain(d.path) === plain(path))) continue;
@@ -1021,13 +1021,13 @@ export class Chat {
   flushTyping: (() => Promise<void> | undefined) | null = null;
 
   /** The docs menu's lists, read fresh: none if they can't be read. */
-  async listDocs(): Promise<{ chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] }> {
+  async listDocs(): Promise<{ chat: DocEntry[]; project: DocEntry[] }> {
     if (this.owner) return this.owner.listDocs();
     try {
       return await listDocs(this.sessionId, this.projectPath.trim());
     } catch (e) {
       this.showError(`Couldn't list the docs: ${e}`);
-      return { chat: [], project: [], memory: [] };
+      return { chat: [], project: [] };
     }
   }
 

@@ -150,14 +150,12 @@ fn copy_pasted_images(text: &[u8], source: &Path, to: &Path) -> Result<(), Strin
     Ok(())
 }
 
-/// The folders the docs menu shows.
+/// The two folders the docs menu shows.
 pub struct Places {
     /// The chat's own folder: the docs written for it.
     pub chat: PathBuf,
     /// The project's docs folder, shared by all its chats.
     pub project: PathBuf,
-    /// The project's memory folder, shared by every agent working on it.
-    pub memory: PathBuf,
 }
 
 /// A doc in one of the menu's folders.
@@ -173,76 +171,17 @@ pub struct DocEntry {
     pub pinned: bool,
 }
 
-/// The docs menu's groups.
+/// The docs menu's two groups.
 #[derive(Debug, Serialize)]
 pub struct DocLists {
     pub chat: Vec<DocEntry>,
     pub project: Vec<DocEntry>,
-    pub memory: Vec<DocEntry>,
 }
 
-/// The chat's docs, the project's docs, and the project's memory, each newest
-/// first (with `MEMORY.md` pinned to the top of memory). Read fresh each time
-/// the menu opens.
+/// The chat's docs and the project's, each newest first. Read fresh each
+/// time the menu opens.
 pub fn lists(places: &Places) -> DocLists {
-    DocLists {
-        chat: list(&places.chat),
-        project: list(&places.project),
-        memory: list_memory(&places.memory),
-    }
-}
-
-/// Project memory files: `MEMORY.md` first, then the rest newest first. Uses
-/// YAML frontmatter `name:` when a note has no leading markdown heading.
-fn list_memory(folder: &Path) -> Vec<DocEntry> {
-    let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut docs: Vec<DocEntry> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let head = head_of(&path)?;
-            if is_untitled(&path) && is_blank(&head) {
-                return None;
-            }
-            let mut doc = entry_with(&path, &head)?;
-            if doc.title.is_none() && !doc.name.eq_ignore_ascii_case("MEMORY.md") {
-                doc.title = frontmatter_name(&head);
-            }
-            Some(doc)
-        })
-        .collect();
-    docs.sort_by(|a, b| {
-        let a_index = a.name.eq_ignore_ascii_case("MEMORY.md");
-        let b_index = b.name.eq_ignore_ascii_case("MEMORY.md");
-        b_index
-            .cmp(&a_index)
-            .then_with(|| b.modified.cmp(&a.modified))
-            .then_with(|| a.name.cmp(&b.name))
-    });
-    docs
-}
-
-/// Extracts `name:` from YAML frontmatter (`---\nname: ...\n---`), if present.
-fn frontmatter_name(text: &str) -> Option<String> {
-    let mut lines = text.lines();
-    if lines.next()?.trim() != "---" {
-        return None;
-    }
-    for line in lines {
-        let trimmed = line.trim();
-        if trimmed == "---" {
-            break;
-        }
-        if let Some(rest) = trimmed.strip_prefix("name:") {
-            let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
-            if !value.is_empty() {
-                return Some(value.to_string());
-            }
-        }
-    }
-    None
+    DocLists { chat: list(&places.chat), project: list(&places.project) }
 }
 
 /// How much of a file is read to find its title.
@@ -477,12 +416,9 @@ fn managed(path: &Path, places: &Places) -> Result<PathBuf, String> {
         _ => e.to_string(),
     };
     let parent = fs::canonicalize(parent).map_err(gone)?;
-    let inside = [&places.chat, &places.project, &places.memory]
-        .iter()
-        .filter_map(|f| fs::canonicalize(f).ok())
-        .any(|f| f == parent);
+    let inside = [&places.chat, &places.project].iter().filter_map(|f| fs::canonicalize(f).ok()).any(|f| f == parent);
     if !inside {
-        return Err("Only this chat's docs, the project's docs, and project memory can be changed here.".into());
+        return Err("Only this chat's docs and the project's docs can be changed here.".into());
     }
     let file = parent.join(name);
     if !fs::symlink_metadata(&file).map_err(gone)?.is_file() {
@@ -757,11 +693,9 @@ mod tests {
         let root = folder(name);
         let chat = root.join("chat");
         let project = root.join("docs");
-        let memory = root.join("memory");
         fs::create_dir_all(&chat).unwrap();
         fs::create_dir_all(&project).unwrap();
-        fs::create_dir_all(&memory).unwrap();
-        (root, Places { chat, project, memory })
+        (root, Places { chat, project })
     }
 
     fn names(docs: &[DocEntry]) -> Vec<&str> {
@@ -797,9 +731,9 @@ mod tests {
         assert_eq!(names(&lists.project), ["TODO.md"]);
         assert_eq!(lists.project[0].path, places.project.join("TODO.md").display().to_string());
 
-        let missing = Places { chat: root.join("nope"), project: root.join("none"), memory: root.join("no-mem") };
+        let missing = Places { chat: root.join("nope"), project: root.join("none") };
         let empty = super::lists(&missing);
-        assert!(empty.chat.is_empty() && empty.project.is_empty() && empty.memory.is_empty());
+        assert!(empty.chat.is_empty() && empty.project.is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -987,34 +921,6 @@ mod tests {
         fs::write(&outside, "").unwrap();
         assert!(discard_empty(&outside, &places).is_err());
         assert!(outside.exists());
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn memory_lists_index_first_and_reads_frontmatter_names() {
-        let (root, places) = places("memory");
-        let index = places.memory.join("MEMORY.md");
-        fs::write(&index, "- [Rule](rule.md)\n").unwrap();
-        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        fs::File::options().write(true).open(&index).unwrap().set_modified(past).unwrap();
-
-        let note = places.memory.join("rule.md");
-        fs::write(&note, "---\nname: no-divider-dots\ndescription: test\n---\n\nBody.\n").unwrap();
-        let headed = places.memory.join("guide.md");
-        fs::write(&headed, "# Guide heading\nDetails\n").unwrap();
-
-        let listed = lists(&places);
-        assert_eq!(listed.memory[0].name, "MEMORY.md", "MEMORY.md stays first even when older");
-        let rule = listed.memory.iter().find(|d| d.name == "rule.md").unwrap();
-        assert_eq!(rule.title.as_deref(), Some("no-divider-dots"));
-        let guide = listed.memory.iter().find(|d| d.name == "guide.md").unwrap();
-        assert_eq!(guide.title.as_deref(), Some("Guide heading"));
-
-        // Memory files can be renamed and deleted like other managed docs.
-        let renamed = rename(&note, "new-rule", &places).unwrap().unwrap();
-        assert_eq!(renamed, places.memory.join("new-rule.md"));
-        delete_with(&renamed, &places, |p| fs::remove_file(p).map_err(|e| e.to_string())).unwrap();
-        assert!(!renamed.exists());
         fs::remove_dir_all(&root).unwrap();
     }
 }

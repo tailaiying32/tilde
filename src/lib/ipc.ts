@@ -556,11 +556,11 @@ export const saveDocToProject = (chatId: string, path: string, project: string) 
  * in every chat of the project.
  */
 export type DocEntry = { path: string; name: string; title: string | null; modified: number; pinned: boolean };
-/** Which of the docs menu's groups: this chat's docs, the project's docs, or project memory. */
-export type DocGroup = "chat" | "project" | "memory";
-/** The docs menu's groups: the chat's docs, the project's docs, and project memory. */
+/** Which of the docs menu's groups: this chat's docs or the project's. */
+export type DocGroup = "chat" | "project";
+/** The docs menu's two groups: the chat's docs and the project's, newest first. */
 export const listDocs = (chatId: string, project: string) =>
-  invoke<{ chat: DocEntry[]; project: DocEntry[]; memory: DocEntry[] }>("list_docs", { chatId, project });
+  invoke<{ chat: DocEntry[]; project: DocEntry[] }>("list_docs", { chatId, project });
 /** Starts an untitled doc in the chat's folder or the project's docs; its path. */
 export const createDoc = (chatId: string, project: string, group: DocGroup) =>
   invoke<string>("create_doc", { chatId, project, group });
