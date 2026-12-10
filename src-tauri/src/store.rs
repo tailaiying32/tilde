@@ -950,9 +950,9 @@ impl Store {
         )
     }
 
-    /// Notes that the worktree's folder is on another branch now. Changes
-    /// nothing else about it.
-    pub fn set_wt_branch(&self, session_id: &str, worktree: &Worktree) -> Result<(), String> {
+    /// Saves a change to the worktree's record (the branch its folder is on,
+    /// its main repo). Its status stays.
+    pub fn update_worktree(&self, session_id: &str, worktree: &Worktree) -> Result<(), String> {
         let json = serde_json::to_string(worktree).map_err(|e| e.to_string())?;
         self.exec(
             "UPDATE sessions SET wt = ?2 WHERE id = ?1 AND wt IS NOT NULL",
@@ -1697,7 +1697,7 @@ mod tests {
 
         // The folder moved to another branch: only that changes.
         let moved = Worktree { branch: "part-2".into(), ..worktree() };
-        store.set_wt_branch("a", &moved).unwrap();
+        store.update_worktree("a", &moved).unwrap();
         let git = store.chat_git("a").unwrap().unwrap();
         assert_eq!((git.worktree, git.status.as_deref()), (Some(moved), Some("put_away")));
         assert_eq!(git.prs, vec![pr.clone()]);
@@ -1719,7 +1719,7 @@ mod tests {
         assert!(store.sweep_list().unwrap().is_empty());
         store.set_worktree("a", &worktree(), "live").unwrap();
         assert_eq!(store.chat_git("a").unwrap().unwrap().prs, vec![]);
-        store.set_wt_branch("missing", &worktree()).unwrap();
+        store.update_worktree("missing", &worktree()).unwrap();
     }
 
     fn pr(number: i64, state: &str) -> PrInfo {

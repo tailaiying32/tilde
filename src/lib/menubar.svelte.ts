@@ -52,6 +52,7 @@ export function mountMenubarBridge(app: AppState): () => void {
       const waiting = app.waiting;
       const currentChat = app.current;
       const paused = !app.menubarPopups;
+      const always = app.menubarPopupsInFront;
 
       // Ensure every waiting chat is loaded so we can read its openAsk and lastSaid.
       let pendingLoads = false;
@@ -161,17 +162,23 @@ export function mountMenubarBridge(app: AppState): () => void {
 
       // Trigger auto-drop for any newly arriving blocked ask after the snapshot syncs.
       let newestFresh: string | null = null;
+      let inFront = false;
       for (const item of items) {
         const ask = item.ask as ApprovalItem;
         if (!seenRequests.has(ask.requestId)) {
           seenRequests.add(ask.requestId);
-          if (!newestFresh) newestFresh = ask.requestId;
+          if (!newestFresh) {
+            newestFresh = ask.requestId;
+            // The chat on screen shows its own ask: no pop-up for it while Tilde is in front.
+            inFront = always && item.sessionId !== currentChat.sessionId;
+          }
         }
       }
       if (newestFresh && !paused) {
         const reqId = newestFresh;
-        if (synced) void synced.then(() => menubarPop(reqId).catch(() => {}));
-        else void menubarPop(reqId).catch(() => {});
+        const front = inFront;
+        if (synced) void synced.then(() => menubarPop(reqId, front).catch(() => {}));
+        else void menubarPop(reqId, front).catch(() => {});
       }
     });
   });

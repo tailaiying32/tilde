@@ -185,9 +185,10 @@ impl SessionManager {
     /// the chat goes back to the main folder and will ask again.
     pub(super) async fn work_folder(&self, session_id: &str, project_path: &Path) -> PathBuf {
         let store = &self.0.store;
-        let Ok(Some(git)) = store.chat_git(session_id) else {
+        let Ok(Some(mut git)) = store.chat_git(session_id) else {
             return project_path.to_path_buf();
         };
+        self.right_repo(&mut git).await;
         if git.trashed_at.is_some() {
             let _ = store.set_trashed(session_id, None);
         }
@@ -544,11 +545,25 @@ impl SessionManager {
         true
     }
 
+    /// Corrects a chat's worktree saved with another worktree as its main
+    /// repo, which cleanup would otherwise skip for good once that one is gone.
+    async fn right_repo(&self, git: &mut ChatGit) {
+        let Some(wt) = git.worktree.clone().filter(|_| git.status.is_some()) else {
+            return;
+        };
+        let project = PathBuf::from(&git.project_path);
+        if let Some(right) = blocking(move || worktree::with_main_repo(&wt, &project)).await {
+            let _ = self.0.store.update_worktree(&git.id, &right);
+            git.worktree = Some(right);
+        }
+    }
+
     /// The chat's live worktree, after noting any branch its folder was
     /// switched to (a split task's next part). Putting it away, bringing it
     /// back and cleanup all go by the branch saved here.
     pub(super) async fn follow_branch(&self, session_id: &str) -> Option<Worktree> {
-        let git = self.0.store.chat_git(session_id).ok()??;
+        let mut git = self.0.store.chat_git(session_id).ok()??;
+        self.right_repo(&mut git).await;
         let wt = git.worktree.filter(|_| git.status.as_deref() == Some("live"))?;
         let now = {
             let wt = wt.clone();
@@ -556,7 +571,7 @@ impl SessionManager {
         };
         match now {
             Some(moved) => {
-                let _ = self.0.store.set_wt_branch(session_id, &moved);
+                let _ = self.0.store.update_worktree(session_id, &moved);
                 Some(moved)
             }
             None => Some(wt),
@@ -669,11 +684,12 @@ impl SessionManager {
         let now = now_ms();
         let idle_limit = self.idle_limit_ms();
         let keep = self.keep_ms();
-        for row in rows {
+        for mut row in rows {
             let id = row.id.clone();
             if self.is_live(&id) {
                 continue;
             }
+            self.right_repo(&mut row).await;
             if row.trashed_at.is_some_and(|at| now - at > keep) {
                 self.purge(&row).await;
                 continue;
@@ -838,8 +854,9 @@ impl SessionManager {
     pub async fn empty_trash(&self) -> Result<(), String> {
         // After any chat still being put away (see `put_away_trashed`).
         let _sweeping = self.0.sweep_lock.lock().await;
-        for row in self.0.store.sweep_list()? {
+        for mut row in self.0.store.sweep_list()? {
             if row.trashed_at.is_some() {
+                self.right_repo(&mut row).await;
                 self.purge(&row).await;
             }
         }

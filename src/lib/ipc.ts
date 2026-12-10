@@ -857,7 +857,7 @@ export type MenubarOpened = {
 export const menubarSync = (snapshot: MenubarSnapshot, count: number) =>
   invoke<void>("menubar_sync", { snapshot, count });
 export const menubarState = () => invoke<MenubarSnapshot | null>("menubar_state");
-export const menubarPop = (requestId: string) => invoke<void>("menubar_pop", { requestId });
+export const menubarPop = (requestId: string, inFront: boolean) => invoke<void>("menubar_pop", { requestId, inFront });
 export const menubarShow = (seq: number, width: number, height: number) =>
   invoke<void>("menubar_show", { seq, width, height });
 export const menubarHide = () => invoke<void>("menubar_hide");

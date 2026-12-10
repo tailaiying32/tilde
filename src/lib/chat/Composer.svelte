@@ -732,6 +732,9 @@
         onjump={(id) => {
           if (id.startsWith("chat:")) chat.jumpToChatComment?.(id.slice(5));
         }}
+        onedit={(id, text) => {
+          if (id.startsWith("chat:")) chat.editChatComment(id.slice(5), text);
+        }}
         ondrop={(id) => {
           if (id.startsWith("chat:")) chat.removeChatComment(id.slice(5));
         }}

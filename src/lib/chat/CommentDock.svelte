@@ -2,18 +2,55 @@
   // The comments waiting to go, docked above what sends them (a doc's or
   // plan's foot, or the message box): one line with their count ("2
   // comments ▸") that unfolds every comment under it. Part of the page, not a
-  // popup, so nothing is covered. Either part of a comment jumps to its text;
-  // × removes it. Folded or open is kept across tabs, chats and restarts.
+  // popup, so nothing is covered. A comment's quote jumps to its text; the
+  // comment itself is edited in place; × removes it. Folded or open is kept
+  // across tabs, chats and restarts.
   import { loadPrefs, savePrefs } from "../themes";
 
+  import { commentBox } from "./commentBox";
+
   type Entry = { id: string; where?: string; quote: string; text: string; gone?: boolean };
-  let { items, onjump, ondrop }: { items: Entry[]; onjump: (id: string) => void; ondrop: (id: string) => void } = $props();
+  let {
+    items,
+    onjump,
+    onedit,
+    ondrop,
+  }: {
+    items: Entry[];
+    onjump: (id: string) => void;
+    onedit: (id: string, text: string) => void;
+    ondrop: (id: string) => void;
+  } = $props();
 
   let open = $state(loadPrefs().commentListOpen);
 
   function toggle() {
     open = !open;
     savePrefs({ commentListOpen: open });
+  }
+
+  /** The comment being edited. */
+  let editing = $state("");
+
+  /** The comment's box, as in its window on the text: Enter or clicking away saves, Escape gives up, and an emptied one goes. */
+  function editor(node: HTMLElement, c: Entry) {
+    const { id, text } = c;
+    const parts = commentBox(
+      node,
+      text,
+      (typed) => {
+        if (editing === id) editing = "";
+        const next = typed?.trim();
+        if (next === undefined || next === text) return;
+        if (next) onedit(id, next);
+        else ondrop(id);
+      },
+      () => {},
+    );
+    node.append(parts.box);
+    parts.mount();
+    parts.focus();
+    return { destroy: parts.destroy };
   }
 
   const count = $derived(items.length === 1 ? "1 comment" : `${items.length} comments`);
@@ -32,7 +69,11 @@
             <span class="quoted">“{c.quote.replace(/\s+/g, " ").trim()}”</span>
           </button>
           <div class="said-row">
-            <button class="jump said" disabled={c.gone} onclick={() => onjump(c.id)}>{c.text}</button>
+            {#if editing === c.id}
+              <div class="said" use:editor={c}></div>
+            {:else}
+              <button class="jump said" onclick={() => (editing = c.id)}>{c.text}</button>
+            {/if}
             <button class="drop" title="Remove" onclick={() => ondrop(c.id)}>×</button>
           </div>
         </div>
@@ -103,7 +144,22 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
   }
-  .said:not(:disabled):hover,
+  button.said {
+    cursor: text;
+  }
+  .said :global(.cm-comment-box) {
+    /* The box cuts itself to its text's width, for the windows it was made for. */
+    width: auto !important;
+    outline: 0;
+    color: var(--bright);
+    caret-color: var(--accent);
+  }
+  .said :global(.cm-comment-box[data-empty="1"]::before) {
+    content: attr(data-placeholder);
+    color: var(--faint);
+    pointer-events: none;
+  }
+  button.said:hover,
   .drop:hover {
     color: var(--bright);
   }

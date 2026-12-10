@@ -155,11 +155,9 @@
     if (view && marks) marks.focusComment(view, id);
   }
 
-  /** Puts the cursor at the end of the text: for a click on the empty space under it. */
-  export function focusEnd(): void {
-    if (!view) return;
-    view.dispatch({ selection: { anchor: view.state.doc.length } });
-    view.focus();
+  /** Takes a press beside or under the text as one on the nearest text: the cursor goes there, and dragging selects. */
+  export function press(e: MouseEvent): void {
+    view?.contentDOM.dispatchEvent(new MouseEvent("mousedown", e));
   }
 
   /** Find (Cmd+F) in the text; null until the editor has loaded. */

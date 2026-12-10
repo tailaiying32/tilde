@@ -41,6 +41,8 @@ const SCREEN_MARGIN: f64 = 8.0;
 struct PendingOpen {
     seq: u64,
     mode: &'static str,
+    /// Opens even while Tilde is the app in front.
+    in_front: bool,
 }
 
 #[derive(Default)]
@@ -142,8 +144,8 @@ mod macos {
     thread_local! {
         /// Cached NSStatusItem so main-thread positioning and title updates never touch Tauri's blocking channel helper.
         static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
-        /// Global mouse-down monitor installed only while the dropdown is on screen.
-        static OUTSIDE_MONITOR: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
+        /// Mouse monitors (other apps' events, and Tilde's own) installed only while the dropdown is on screen.
+        static OUTSIDE_MONITORS: RefCell<Vec<Retained<AnyObject>>> = const { RefCell::new(Vec::new()) };
     }
 
     /// Decodes the embedded 8-bit RGBA template PNG via AppKit so we need no extra image crate.
@@ -411,52 +413,65 @@ mod macos {
 
     fn install_outside_monitor(app: &AppHandle, watch_hover: bool) {
         remove_outside_monitor();
-        let app_handle = app.clone();
-        let block = RcBlock::new(move |event: NonNull<NSEvent>| {
-            let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            let ev_type = unsafe { event.as_ref().r#type() };
-            let loc = NSEvent::mouseLocation();
-            if ev_type == NSEventType::MouseMoved {
-                if let Some(win) = app_handle.get_webview_window(WINDOW_LABEL) {
-                    if let Ok(raw) = win.ns_window() {
-                        let ns_win = unsafe { &*(raw as *const NSWindow) };
-                        if !ns_win.isKeyWindow() && point_in_rect(loc, ns_win.frame()) {
-                            // Promote to key on hover (without activating Tilde) so cursor & :hover work at once.
-                            ns_win.makeKeyAndOrderFront(None);
-                        }
-                    }
-                }
-                return;
-            }
-            if let Some(win) = app_handle.get_webview_window(WINDOW_LABEL) {
-                if let Ok(raw) = win.ns_window() {
-                    let frame = unsafe { (&*(raw as *const NSWindow)).frame() };
-                    if point_in_rect(loc, frame) {
-                        return;
-                    }
-                }
-            }
-            if let Some((tray_rect, _)) = tray_frame_and_screen(mtm) {
-                if point_in_rect(loc, tray_rect) {
-                    return;
-                }
-            }
-            hide_on_main_thread(&app_handle, true);
-        });
         let mut mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
         if watch_hover {
             mask |= NSEventMask::MouseMoved;
         }
-        let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
-        OUTSIDE_MONITOR.with(|slot| *slot.borrow_mut() = monitor);
+        // Each works on its own copy of the handle: closing the dropdown
+        // removes the monitors, and with them what their blocks hold.
+        let handle = app.clone();
+        let elsewhere = RcBlock::new(move |event: NonNull<NSEvent>| {
+            on_mouse(&handle.clone(), unsafe { event.as_ref() });
+        });
+        let handle = app.clone();
+        let in_tilde = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            on_mouse(&handle.clone(), unsafe { event.as_ref() });
+            event.as_ptr()
+        });
+        let monitors = [
+            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &elsewhere),
+            // The one above doesn't hear Tilde's own windows, which the dropdown may open over.
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &in_tilde) },
+        ];
+        OUTSIDE_MONITORS.with(|slot| *slot.borrow_mut() = monitors.into_iter().flatten().collect());
+    }
+
+    /// While the dropdown is on screen: a click outside it closes it, and the pointer over it makes it key.
+    fn on_mouse(app: &AppHandle, event: &NSEvent) {
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let loc = NSEvent::mouseLocation();
+        if event.r#type() == NSEventType::MouseMoved {
+            if let Some(win) = app.get_webview_window(WINDOW_LABEL) {
+                if let Ok(raw) = win.ns_window() {
+                    let ns_win = unsafe { &*(raw as *const NSWindow) };
+                    if !ns_win.isKeyWindow() && point_in_rect(loc, ns_win.frame()) {
+                        // Promote to key on hover (without activating Tilde) so cursor & :hover work at once.
+                        ns_win.makeKeyAndOrderFront(None);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(win) = app.get_webview_window(WINDOW_LABEL) {
+            if let Ok(raw) = win.ns_window() {
+                let frame = unsafe { (&*(raw as *const NSWindow)).frame() };
+                if point_in_rect(loc, frame) {
+                    return;
+                }
+            }
+        }
+        if let Some((tray_rect, _)) = tray_frame_and_screen(mtm) {
+            if point_in_rect(loc, tray_rect) {
+                return;
+            }
+        }
+        hide_on_main_thread(app, true);
     }
 
     fn remove_outside_monitor() {
-        OUTSIDE_MONITOR.with(|slot| {
-            if let Some(monitor) = slot.borrow_mut().take() {
-                unsafe { NSEvent::removeMonitor(&monitor) };
-            }
-        });
+        for monitor in OUTSIDE_MONITORS.with(|slot| std::mem::take(&mut *slot.borrow_mut())) {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
     }
 
     fn set_button_highlight(mtm: MainThreadMarker, highlighted: bool) {
@@ -476,6 +491,7 @@ mod macos {
         app: &AppHandle,
         mode: &'static str,
         focus_request_id: Option<String>,
+        in_front: bool,
     ) {
         let Some(state) = app.try_state::<AppState>() else { return };
         if state.menubar.visible.load(Ordering::SeqCst) {
@@ -501,6 +517,7 @@ mod macos {
             *slot = Some(PendingOpen {
                 seq,
                 mode: effective_mode,
+                in_front,
             });
         }
 
@@ -528,16 +545,16 @@ mod macos {
     fn reveal_if_pending(app: &AppHandle, seq: u64, size: Option<(f64, f64)>) {
         let mtm = unsafe { MainThreadMarker::new_unchecked() };
         let Some(state) = app.try_state::<AppState>() else { return };
-        let mode = {
+        let PendingOpen { mode, in_front, .. } = {
             let mut slot = state.menubar.pending_open.lock().unwrap();
             match slot.as_ref() {
-                Some(pending) if pending.seq == seq => slot.take().unwrap().mode,
+                Some(pending) if pending.seq == seq => slot.take().unwrap(),
                 _ => return,
             }
         };
 
         // Re-check activation for auto-pop in case Tilde came forward mid-prepare.
-        if mode == "auto" && NSApplication::sharedApplication(mtm).isActive() {
+        if mode == "auto" && !in_front && NSApplication::sharedApplication(mtm).isActive() {
             return;
         }
 
@@ -621,19 +638,19 @@ mod macos {
             if is_open {
                 hide_on_main_thread(&app_handle, true);
             } else {
-                request_open_on_main_thread(&app_handle, "manual", None);
+                request_open_on_main_thread(&app_handle, "manual", None, true);
             }
         });
     }
 
-    pub fn pop(app: &AppHandle, request_id: String) {
+    pub fn pop(app: &AppHandle, request_id: String, in_front: bool) {
         let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             let mtm = unsafe { MainThreadMarker::new_unchecked() };
-            if NSApplication::sharedApplication(mtm).isActive() {
+            if !in_front && NSApplication::sharedApplication(mtm).isActive() {
                 return;
             }
-            request_open_on_main_thread(&app_handle, "auto", Some(request_id));
+            request_open_on_main_thread(&app_handle, "auto", Some(request_id), in_front);
         });
     }
 
@@ -736,11 +753,12 @@ pub fn sync(app: &AppHandle, state: &MenubarState, snapshot: serde_json::Value, 
     let _ = (app, count);
 }
 
-pub fn pop(app: &AppHandle, request_id: String) {
+/// Drops the card down for a new ask. `in_front`: even while Tilde is the app in front.
+pub fn pop(app: &AppHandle, request_id: String, in_front: bool) {
     #[cfg(target_os = "macos")]
-    macos::pop(app, request_id);
+    macos::pop(app, request_id, in_front);
     #[cfg(not(target_os = "macos"))]
-    let _ = (app, request_id);
+    let _ = (app, request_id, in_front);
 }
 
 pub fn show(app: &AppHandle, seq: u64, width: f64, height: f64) {

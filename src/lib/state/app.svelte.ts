@@ -85,12 +85,20 @@ export class AppState {
     savePrefs({ hoverPreview: on });
   }
 
-  /** Mac menu bar card drops down briefly when a chat blocks while Tilde is in the background. */
+  /** Mac menu bar card drops down briefly when a chat blocks (see `menubarPopupsInFront`). */
   menubarPopups = $state(loadPrefs().menubarPopups);
 
   setMenubarPopups(on: boolean): void {
     this.menubarPopups = on;
     savePrefs({ menubarPopups: on });
+  }
+
+  /** The pop-ups also show while Tilde is the app in front. */
+  menubarPopupsInFront = $state(loadPrefs().menubarPopupsInFront);
+
+  setMenubarPopupsInFront(on: boolean): void {
+    this.menubarPopupsInFront = on;
+    savePrefs({ menubarPopupsInFront: on });
   }
 
   /** How many recent chats each open project shows in the sidebar (a setting). */
