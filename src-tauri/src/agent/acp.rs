@@ -97,8 +97,39 @@ pub struct Dialect {
     /// (`<binary> -p "/name ..."`), not over ACP, where they would go to the
     /// model. The app runs them that way and shows what they print.
     pub print_commands: &'static [PrintCommand],
-    /// Its `/compact` compacts the conversation (a "compacted" line follows).
-    pub compacts: bool,
+    pub compact: Compact,
+}
+
+/// How an agent's conversation is compacted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Compact {
+    /// Its own `/compact` does it (a "compacted" line follows).
+    Own,
+    /// It has no way to over ACP, so the app does it: the agent sums the
+    /// conversation up, and the chat carries on in a new one that starts from
+    /// the summary.
+    Summary,
+}
+
+/// What asks for `Compact::Summary`, the first being its name: Cursor's own
+/// screen takes all three.
+pub const SUMMARY_COMMANDS: [&str; 3] = ["compact", "summarize", "compress"];
+
+/// Asks for the summary a compacted chat carries on from.
+const SUMMARY_PROMPT: &str = "(From the app, not the user: the user asked to compact this conversation.) \
+Write a summary of it to carry on from in a new conversation that can't see this one. Don't use any tools. \
+Cover, as far as they apply: what the user wants, in their own words where the wording matters; every \
+instruction and preference still in force; what was decided and why, and what was ruled out; what has been \
+done, with the full path of each file read or changed and what changed in it; commands, errors and other \
+details worth keeping exactly; and where things stand, with what is left to do next. Reply with only the summary.";
+
+/// Starts the new conversation from the summary.
+fn seed(summary: &str, told: Option<&str>) -> String {
+    let told = told.map(|t| format!("{t}\n\n")).unwrap_or_default();
+    format!(
+        "{told}(From the app, not the user: this chat was compacted. Here is what came before, as you summed \
+it up. Carry on from it when the user next writes. Do nothing now: reply with only \"ok\".)\n\n{summary}"
+    )
 }
 
 /// One of an agent's print-mode commands (see `Dialect::print_commands`).
@@ -436,6 +467,14 @@ struct State {
     queued: HashSet<String>,
     /// What the app's own tools answered, until each call's result is saved.
     served: ServedLog,
+    /// The app is asking something for itself (see `quiet_prompt`): what the
+    /// agent has said so far, which the chat isn't shown.
+    quiet: Option<String>,
+    /// Conversations compacted away, which may still report something.
+    retired: HashSet<String>,
+    /// The chat has its title already: a conversation carried on from a
+    /// summary would be named after that.
+    keep_title: bool,
 }
 
 /// What one of the app's own tools answered. Cursor only says such a call
@@ -799,7 +838,7 @@ async fn drive(
             }),
         }
     }
-    let (session_id, result) = match session {
+    let (mut session_id, result) = match session {
         Some(session) => session,
         None => match shared
             .rpc
@@ -873,7 +912,8 @@ async fn drive(
     // A side chat's first start is told too: it loaded a copy of a chat that
     // heard other instructions.
     let new_side = opts.side.as_ref().is_some_and(|s| s.first);
-    let mut intro = if (fresh || new_side) && dialect.intro == Intro::FirstPrompt { told } else { None };
+    let told = told.filter(|_| dialect.intro == Intro::FirstPrompt);
+    let mut intro = told.clone().filter(|_| fresh || new_side);
 
     while let Some(first) = items.recv().await {
         let mut batch = vec![first];
@@ -890,10 +930,28 @@ async fn drive(
                 continue;
             }
         }
+        // `/compact` alone, on an agent the app compacts.
+        if dialect.compact == Compact::Summary && !shared.side {
+            if let [Item::User { text, images, id }] = batch.as_slice() {
+                if images.is_empty() && asks_summary(text) {
+                    if !shared.state.lock().unwrap().queued.remove(id) {
+                        continue;
+                    }
+                    shared.emit(AgentEvent::MessageSeen { id: id.clone() });
+                    let params = with_meta(json!({ "cwd": cwd, "mcpServers": mcp_servers }));
+                    // An untold intro means nothing was said yet.
+                    let blank = intro.is_some();
+                    if let Some(new) = compact(&shared, &session_id, told.as_deref(), params, blank).await {
+                        session_id = new;
+                    }
+                    continue;
+                }
+            }
+        }
         let mut body: Vec<Value> = Vec::new();
         let mut seen = Vec::new();
         // `/compact` alone, on an agent whose `/compact` compacts.
-        let compact = dialect.compacts
+        let compact = dialect.compact == Compact::Own
             && matches!(batch.as_slice(), [Item::User { text, images, .. }] if images.is_empty() && text.trim() == "/compact");
         for item in batch {
             match item {
@@ -1045,6 +1103,168 @@ async fn drive(
     let _ = shared.rpc.tx.send(Out::Close);
 }
 
+/// Whether a message is the command that compacts, alone.
+fn asks_summary(text: &str) -> bool {
+    text.trim().strip_prefix('/').is_some_and(|name| SUMMARY_COMMANDS.contains(&name))
+}
+
+/// Asks the agent something for the app: nothing it says reaches the chat.
+/// The error is None when the user (or the app) stopped it.
+async fn quiet_prompt(shared: &Shared, session_id: &str, text: &str) -> Result<String, Option<String>> {
+    shared.state.lock().unwrap().quiet = Some(String::new());
+    let reply = shared
+        .rpc
+        .call(
+            "session/prompt",
+            json!({ "sessionId": session_id, "prompt": [{ "type": "text", "text": text }] }),
+        )
+        .await;
+    let said = shared.state.lock().unwrap().quiet.take().unwrap_or_default().trim().to_string();
+    match reply {
+        Ok(reply) if reply["stopReason"] == "cancelled" => Err(None),
+        Ok(reply) if reply["stopReason"] == "refusal" => Err(Some("it refused".to_string())),
+        // Cursor words a failure as the end of its answer.
+        Ok(_) => match said.rsplit("\n\n").next().and_then(|last| last.strip_prefix("Error: ")) {
+            Some(error) => Err(Some(error.to_string())),
+            None => Ok(said),
+        },
+        Err(_) if shared.stop_asked.load(Ordering::SeqCst) => Err(None),
+        Err(e) => Err(Some(e.message)),
+    }
+}
+
+/// `Compact::Summary`, as a turn of its own. Returns the conversation the
+/// chat is in from now on, or None when it stays in this one.
+async fn compact(shared: &Shared, old: &str, told: Option<&str>, params: Value, blank: bool) -> Option<String> {
+    shared.emit(AgentEvent::Status { state: SessionState::Working });
+    shared.emit(AgentEvent::Compacting { active: true });
+    let started = Instant::now();
+    {
+        let mut state = shared.state.lock().unwrap();
+        state.in_turn = true;
+        state.follow_up = None;
+    }
+    let result = match blank {
+        true => Err(Some("there's nothing to compact yet".to_string())),
+        false => carry_on_from_summary(shared, old, told, params).await,
+    };
+    let (model, mode) = {
+        let mut state = shared.state.lock().unwrap();
+        state.in_turn = false;
+        (state.config.model.clone(), state.mode.clone())
+    };
+    let (new, ok) = match result {
+        Ok(new) => {
+            shared.emit(AgentEvent::SessionStarted { agent_session_id: new.clone(), model, mode });
+            shared.emit(AgentEvent::Compacted { auto: false });
+            (Some(new), true)
+        }
+        Err(None) => (None, true),
+        Err(Some(why)) => {
+            shared.emit(AgentEvent::Error { message: format!("{} couldn't compact this chat: {why}", shared.label) });
+            (None, false)
+        }
+    };
+    shared.emit(AgentEvent::Compacting { active: false });
+    shared.emit(AgentEvent::TurnEnded { ok, duration_ms: Some(started.elapsed().as_millis() as u64) });
+    shared.emit(AgentEvent::Status { state: SessionState::Idle });
+    new
+}
+
+/// Has the agent sum up the conversation `old` and starts a new one from
+/// that, on the same model, effort and mode. The new one is told the summary
+/// at once, so it is saved there even if the app quits before the next
+/// message. Until that works the chat stays in the old one.
+async fn carry_on_from_summary(
+    shared: &Shared,
+    old: &str,
+    told: Option<&str>,
+    params: Value,
+) -> Result<String, Option<String>> {
+    let summary = quiet_prompt(shared, old, SUMMARY_PROMPT).await?;
+    if summary.is_empty() {
+        return Err(Some("it wrote no summary".to_string()));
+    }
+    let (model, mode) = {
+        let state = shared.state.lock().unwrap();
+        (state.config.model.clone(), state.mode.clone())
+    };
+    let why = |e: RpcError| match shared.stop_asked.load(Ordering::SeqCst) {
+        true => None,
+        false => Some(e.message),
+    };
+    let started = shared.rpc.call("session/new", params).await.map_err(why)?;
+    let new = started["sessionId"].as_str().ok_or_else(|| Some("no conversation started".to_string()))?.to_string();
+    shared.state.lock().unwrap().config.read(&started["configOptions"]);
+    if let Some(model) = model {
+        set_model(shared, &new, &model).await.map_err(why)?;
+    }
+    apply_effort(shared, &new).await;
+    if let Some(mode) = mode.filter(|m| started["modes"]["currentModeId"].as_str() != Some(m.as_str())) {
+        shared
+            .rpc
+            .call("session/set_mode", json!({ "sessionId": new, "modeId": mode }))
+            .await
+            .map_err(why)?;
+    }
+    {
+        // Now, so a stop reaches it.
+        let mut state = shared.state.lock().unwrap();
+        state.session_id = Some(new.clone());
+        state.retired.insert(old.to_string());
+        state.keep_title = true;
+    }
+    if let Err(e) = quiet_prompt(shared, &new, &seed(&summary, told)).await {
+        let mut state = shared.state.lock().unwrap();
+        state.session_id = Some(old.to_string());
+        state.retired.remove(old);
+        state.retired.insert(new);
+        state.keep_title = false;
+        return Err(e);
+    }
+    Ok(new)
+}
+
+/// An update the chat isn't shown: one from a conversation compacted away, or
+/// while the app asks something for itself. Returns whether it was one.
+fn taken_quietly(state: &mut State, session: &str, u: &Value) -> bool {
+    if state.children.contains_key(session) {
+        return false;
+    }
+    if state.retired.contains(session) {
+        return true;
+    }
+    let Some(said) = &mut state.quiet else { return false };
+    match u["sessionUpdate"].as_str().unwrap_or_default() {
+        "agent_message_chunk" => said.push_str(u["content"]["text"].as_str().unwrap_or_default()),
+        "config_option_update" => state.config.read(&u["configOptions"]),
+        _ => {}
+    }
+    true
+}
+
+/// The answer that turns a permission request down.
+fn refusal(options: &[(String, String)]) -> Value {
+    let reject = options
+        .iter()
+        .find(|(_, kind)| kind == "reject_once")
+        .or_else(|| options.iter().find(|(_, kind)| kind.starts_with("reject")));
+    match reject {
+        Some((option, _)) => json!({ "outcome": { "outcome": "selected", "optionId": option } }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+/// The choices a permission request offers, as `(optionId, kind)`.
+fn offered(params: &Value) -> Vec<(String, String)> {
+    params["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|o| Some((o["optionId"].as_str()?.to_string(), o["kind"].as_str()?.to_string())))
+        .collect()
+}
+
 /// Runs a print-mode command and answers with what it printed, as a turn of
 /// its own.
 async fn run_print_command(shared: &Arc<Shared>, opts: &SpawnOptions, text: String, id: String) {
@@ -1182,6 +1402,9 @@ fn receive(shared: &Shared, v: &Value) {
                 let mut state = shared.state.lock().unwrap();
                 let session = v["params"]["sessionId"].as_str().unwrap_or_default();
                 let u = &v["params"]["update"];
+                if taken_quietly(&mut state, session, u) {
+                    return;
+                }
                 match state.children.get_mut(session) {
                     Some(child) => (child_update(child, shared.dialect, &shared.own_tools, u), false, false),
                     None => {
@@ -1233,16 +1456,15 @@ fn end_follow_up(shared: &Shared) {
 /// A request from the agent. Every one is answered, now or once the user
 /// has: an unanswered request holds the agent up.
 fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
+    // The app is asking for itself: the agent is only to answer in words.
+    if shared.state.lock().unwrap().quiet.is_some() {
+        return shared.rpc.respond(rpc_id, refusal(&offered(params)));
+    }
     match method {
         "session/request_permission" => {
             let call = &params["toolCall"];
             let tool_id = call["toolCallId"].as_str().unwrap_or_default().to_string();
-            let options: Vec<(String, String)> = params["options"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|o| Some((o["optionId"].as_str()?.to_string(), o["kind"].as_str()?.to_string())))
-                .collect();
+            let options = offered(params);
             let mut events = Vec::new();
             let (name, input, own) = {
                 let mut state = shared.state.lock().unwrap();
@@ -1272,15 +1494,7 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
             // A side chat changes nothing: refused without asking.
             if shared.side && !own {
                 shared.state.lock().unwrap().refused = true;
-                let reject = options
-                    .iter()
-                    .find(|(_, kind)| kind == "reject_once")
-                    .or_else(|| options.iter().find(|(_, kind)| kind.starts_with("reject")));
-                let result = match reject {
-                    Some((option, _)) => json!({ "outcome": { "outcome": "selected", "optionId": option } }),
-                    None => json!({ "outcome": { "outcome": "cancelled" } }),
-                };
-                shared.rpc.respond(rpc_id, result);
+                shared.rpc.respond(rpc_id, refusal(&options));
                 return;
             }
             // The app's own tools never ask, as with Claude Code.
@@ -1744,7 +1958,7 @@ fn update(state: &mut State, d: &Dialect, own: &[String], u: &Value) -> Vec<Agen
             });
         }
         "session_info_update" => {
-            if let Some(title) = u["title"].as_str().filter(|t| !t.trim().is_empty()) {
+            if let Some(title) = u["title"].as_str().filter(|t| !t.trim().is_empty() && !state.keep_title) {
                 out.push(AgentEvent::TitleChanged { title: title.trim().to_string() });
             }
         }
@@ -2182,6 +2396,156 @@ mod tests {
             side,
         });
         ((shared, rx, seen), items_rx)
+    }
+
+    /// Answers the app's calls in order, each with what it is given: the
+    /// agent's updates, then the reply (or an error).
+    fn answering(
+        shared: &Arc<Shared>,
+        mut rx: mpsc::UnboundedReceiver<Out>,
+        replies: Vec<(&'static str, Vec<String>, Result<Value, &'static str>)>,
+    ) -> tokio::task::JoinHandle<Vec<Value>> {
+        let shared = shared.clone();
+        tokio::spawn(async move {
+            let mut calls = Vec::new();
+            for (method, updates, reply) in replies {
+                let Some(Out::Line(line)) = rx.recv().await else { panic!("no {method}") };
+                let call: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(call["method"], method, "{call}");
+                for line in updates {
+                    receive(&shared, &serde_json::from_str(&line).unwrap());
+                }
+                let answer = match reply {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": call["id"], "result": result }),
+                    Err(message) => json!({ "jsonrpc": "2.0", "id": call["id"], "error": { "code": -1, "message": message } }),
+                };
+                calls.push(call);
+                receive(&shared, &answer);
+            }
+            calls
+        })
+    }
+
+    fn chunk(session: &str, text: &str) -> String {
+        json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": session,
+            "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } } })
+        .to_string()
+    }
+
+    fn chat_to_compact() -> (Arc<Shared>, mpsc::UnboundedReceiver<Out>, Arc<Mutex<Vec<AgentEvent>>>) {
+        let (shared, rx, seen) = rig();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.session_id = Some("old".into());
+            state.config.model = Some("gpt-5.5".into());
+            state.mode = Some("plan".into());
+        }
+        (shared, rx, seen)
+    }
+
+    #[tokio::test]
+    async fn a_chat_is_compacted_into_a_new_conversation_told_the_summary() {
+        let (shared, rx, seen) = chat_to_compact();
+        let done = json!({ "stopReason": "end_turn" });
+        let title = json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "new",
+            "update": { "sessionUpdate": "session_info_update", "title": "Conversation Summary" } } });
+        let agent = answering(
+            &shared,
+            rx,
+            vec![
+                ("session/prompt", vec![chunk("old", "The user likes "), chunk("old", "pelicans.")], Ok(done.clone())),
+                ("session/new", vec![], Ok(json!({ "sessionId": "new", "modes": { "currentModeId": "agent" } }))),
+                ("session/set_config_option", vec![], Ok(json!({}))),
+                ("session/set_mode", vec![], Ok(json!({}))),
+                ("session/prompt", vec![chunk("new", "ok"), chunk("old", "late"), title.to_string()], Ok(done)),
+            ],
+        );
+        let new = compact(&shared, "old", Some("Notes from the app."), json!({ "cwd": "/work" }), false).await;
+        assert_eq!(new.as_deref(), Some("new"));
+        let calls = agent.await.unwrap();
+        assert_eq!(calls[1]["params"]["cwd"], "/work");
+        assert_eq!(calls[2]["params"], json!({ "sessionId": "new", "configId": "model", "value": "gpt-5.5" }));
+        assert_eq!(calls[3]["params"], json!({ "sessionId": "new", "modeId": "plan" }));
+        let told = calls[4]["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(told.starts_with("Notes from the app.") && told.ends_with("The user likes pelicans."), "{told}");
+        // The chat sees none of it: only that it was compacted.
+        receive(&shared, &title);
+        receive(&shared, &serde_json::from_str(&chunk("old", "later still")).unwrap());
+        let events = take(&seen);
+        assert!(!events.iter().any(|e| matches!(e, AgentEvent::TextDelta { .. } | AgentEvent::TitleChanged { .. })), "{events:?}");
+        assert!(events.contains(&AgentEvent::Compacted { auto: false }));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::SessionStarted { agent_session_id, .. } if agent_session_id == "new")));
+        assert_eq!(events.last(), Some(&AgentEvent::Status { state: SessionState::Idle }));
+        // What it says from now on is shown again.
+        receive(&shared, &serde_json::from_str(&chunk("new", "Hello")).unwrap());
+        assert!(matches!(take(&seen)[..], [.., AgentEvent::TextDelta { .. }]));
+    }
+
+    #[tokio::test]
+    async fn a_chat_that_cant_be_compacted_stays_in_its_conversation() {
+        for (reply, said, error) in [
+            (Err("offline"), "", Some("offline")),
+            (Ok(json!({ "stopReason": "cancelled" })), "half a summ", None),
+            (Ok(json!({ "stopReason": "end_turn" })), "", Some("it wrote no summary")),
+            (Ok(json!({ "stopReason": "end_turn" })), "Some of it\n\nError: rate limited", Some("rate limited")),
+        ] {
+            let (shared, rx, seen) = chat_to_compact();
+            let agent = answering(&shared, rx, vec![("session/prompt", vec![chunk("old", said)], reply)]);
+            assert_eq!(compact(&shared, "old", None, json!({}), false).await, None);
+            agent.await.unwrap();
+            let events = take(&seen);
+            let shown = events.iter().find_map(|e| match e {
+                AgentEvent::Error { message } => Some(message.clone()),
+                _ => None,
+            });
+            assert_eq!(shown, error.map(|e| format!("Cursor couldn't compact this chat: {e}")));
+            assert!(!events.contains(&AgentEvent::Compacted { auto: false }));
+            assert_eq!(shared.state.lock().unwrap().session_id.as_deref(), Some("old"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_summary_that_doesnt_land_leaves_the_old_conversation_in_use() {
+        let (shared, rx, seen) = chat_to_compact();
+        let agent = answering(
+            &shared,
+            rx,
+            vec![
+                ("session/prompt", vec![chunk("old", "Summary.")], Ok(json!({ "stopReason": "end_turn" }))),
+                ("session/new", vec![], Ok(json!({ "sessionId": "new", "modes": { "currentModeId": "plan" } }))),
+                ("session/set_config_option", vec![], Ok(json!({}))),
+                ("session/prompt", vec![], Err("offline")),
+            ],
+        );
+        assert_eq!(compact(&shared, "old", None, json!({}), false).await, None);
+        agent.await.unwrap();
+        take(&seen);
+        assert_eq!(shared.state.lock().unwrap().session_id.as_deref(), Some("old"));
+        receive(&shared, &serde_json::from_str(&chunk("old", "Still here")).unwrap());
+        assert!(matches!(take(&seen)[..], [.., AgentEvent::TextDelta { .. }]));
+    }
+
+    #[test]
+    fn nothing_waits_for_the_user_while_the_app_asks_for_itself() {
+        let (shared, mut rx, seen) = rig();
+        shared.state.lock().unwrap().quiet = Some(String::new());
+        let params = json!({ "toolCall": { "toolCallId": "t" }, "options": [
+            { "optionId": "yes", "kind": "allow_once" }, { "optionId": "no", "kind": "reject_once" }] });
+        request(&shared, "session/request_permission", &json!(1), &params);
+        let Ok(Out::Line(line)) = rx.try_recv() else { panic!("no answer") };
+        let answer: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(answer["result"]["outcome"]["optionId"], "no");
+        assert!(take(&seen).is_empty() && shared.state.lock().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn compacting_is_asked_for_alone() {
+        for text in ["/compact", " /summarize\n", "/compress"] {
+            assert!(asks_summary(text), "{text}");
+        }
+        for text in ["/compact now", "compact", "/compacted", "what is /compact"] {
+            assert!(!asks_summary(text), "{text}");
+        }
     }
 
     #[test]

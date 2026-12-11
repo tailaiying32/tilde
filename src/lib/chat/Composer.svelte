@@ -64,7 +64,7 @@
   } = $props();
 
   let box: HTMLTextAreaElement;
-  let frame: HTMLElement;
+  let sizer: HTMLTextAreaElement;
   let mirror = $state<HTMLElement>();
 
   // Opening a chat puts the cursor in its message box, sized to any unsent text.
@@ -196,22 +196,18 @@
     };
   });
 
-  // The box is measured with overflow hidden so collapsing it never flashes
-  // a layout-taking scroll bar that narrows the text and wraps an extra line.
-  // The composer's own height is held meanwhile: otherwise the chat above
-  // would stretch into the freed space and back, and lose its place at the end.
+  // A hidden copy of the box measures the text, so the box itself changes only
+  // when its height does. Collapsing the box to measure it, on every key, took
+  // its scroll bar and place away and gave them back, which could flash a line.
   function grow() {
-    frame.style.height = `${frame.offsetHeight}px`;
-    const top = box.scrollTop;
+    sizer.value = box.value;
     const max = parseFloat(getComputedStyle(box).maxHeight) || Infinity;
-    box.style.overflowY = "hidden";
-    box.style.height = "auto";
-    const content = box.scrollHeight;
+    const content = sizer.scrollHeight;
     const capped = content > max;
-    box.style.overflowY = capped ? "auto" : "hidden";
-    box.style.height = `${capped ? max : content}px`;
-    if (capped) box.scrollTop = top;
-    frame.style.height = "";
+    const height = `${capped ? max : content}px`;
+    const overflow = capped ? "auto" : "hidden";
+    if (box.style.height !== height) box.style.height = height;
+    if (box.style.overflowY !== overflow) box.style.overflowY = overflow;
     syncMirror();
   }
 
@@ -716,7 +712,7 @@
 </script>
 
 <!-- data-doc-drop: a doc dragged from the docs menu lands here like a dropped file. -->
-<div class="composer" data-doc-drop bind:this={frame}>
+<div class="composer" data-doc-drop>
   <div class="inner">
     <!-- Comments on the latest answer, waiting to go with the next message. -->
     {#if !chat.owner && chat.chatComments.length}
@@ -768,6 +764,7 @@
           rows="1"
           placeholder={`Message ${agentLabel(chat.agent)}`}
         ></textarea>
+        <textarea class="sizer" bind:this={sizer} rows="1" tabindex="-1" aria-hidden="true" readonly></textarea>
         {#if suggest && suggestRows.length}
           <SuggestMenu
             rows={suggestRows}
@@ -946,6 +943,16 @@
   }
   textarea::placeholder {
     color: var(--faint);
+  }
+  /* Never seen: as wide as the box, it says how tall the text is (see grow). */
+  textarea.sizer {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 0;
+    visibility: hidden;
+    pointer-events: none;
   }
   .stop {
     align-self: flex-start;

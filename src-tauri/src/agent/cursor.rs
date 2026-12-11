@@ -3,17 +3,20 @@
 //! 2026.11.13; what it sends is in PLAN.md, "Cursor over ACP".
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::acp::{self, AcpConfig, Dialect, Intro, Tool};
+use super::acp::{self, AcpConfig, Compact, Dialect, Intro, Tool};
 use super::acp_sync::{self, SmallAsk, SyncRpc, effort_levels, model_option};
 use super::claude_code::{BATCH_PROMPT, batch_input};
 #[cfg(test)]
 use super::acp_sync::parse_commands;
-use super::{AgentAdapter, EventSink, RunningAgent, SideCopy, SpawnOptions, copy_database, plain_id};
-use crate::events::{CommandInfo, ModelInfo};
+use super::{
+    AgentAdapter, EventSink, RunningAgent, SideCopy, SpawnOptions, copy_database, cursor_context, cursor_usage, plain_id,
+};
+use crate::events::{AgentEvent, CommandInfo, ModelInfo};
 
 pub struct CursorAdapter;
 
@@ -31,7 +34,7 @@ pub static DIALECT: Dialect = Dialect {
     pick_default_model: true,
     forms: false,
     print_commands: &[],
-    compacts: false,
+    compact: Compact::Summary,
 };
 
 /// How a plan reaches the app's approve card: Cursor's own plan request,
@@ -74,6 +77,7 @@ impl AgentAdapter for CursorAdapter {
             dialect: &DIALECT,
             side,
         };
+        let sink = if side { sink } else { with_readings(opts.binary.clone(), sink) };
         acp::spawn(opts.binary.clone(), config, opts, sink)
     }
 
@@ -142,9 +146,20 @@ impl AgentAdapter for CursorAdapter {
         Ok(models)
     }
 
-    /// Cursor sends its commands right after a conversation opens.
+    /// Cursor sends its commands right after a conversation opens. `/compact`
+    /// is the app's doing (see `Compact::Summary`), so it is added here.
     fn list_commands(&self, binary: &Path, folder: &Path) -> Result<Vec<CommandInfo>, String> {
-        acp_sync::list_commands(binary, &["acp"], "Cursor", client_meta(), folder, COMMANDS_TIMEOUT)
+        let mut commands = acp_sync::list_commands(binary, &["acp"], "Cursor", client_meta(), folder, COMMANDS_TIMEOUT)?;
+        commands.retain(|c| !acp::SUMMARY_COMMANDS.contains(&c.name.as_str()));
+        let [name, aliases @ ..] = acp::SUMMARY_COMMANDS;
+        commands.push(CommandInfo {
+            name: name.to_string(),
+            description: "Summarize the conversation to free up context".to_string(),
+            hint: None,
+            aliases: aliases.iter().map(|a| a.to_string()).collect(),
+            skill: false,
+        });
+        Ok(commands)
     }
 
     /// Cursor names each conversation itself (`session_info_update`), which
@@ -208,6 +223,42 @@ impl AgentAdapter for CursorAdapter {
         let folder = sessions_folder().ok_or("No home folder")?;
         copy_session_in(&folder, agent_session_id)
     }
+}
+
+/// How long after a turn Cursor may still be saving it.
+const SAVE_WAIT: Duration = Duration::from_millis(500);
+
+/// Adds what Cursor doesn't send over ACP, read when a chat starts and after
+/// each turn: how full its context is, and the plan's usage limits.
+fn with_readings(binary: PathBuf, sink: EventSink) -> EventSink {
+    let session: Arc<Mutex<Option<String>>> = Arc::default();
+    let shown: Arc<Mutex<Option<AgentEvent>>> = Arc::default();
+    Arc::new(move |event| {
+        let read = match &event {
+            AgentEvent::SessionStarted { agent_session_id, .. } => {
+                *session.lock().unwrap() = Some(agent_session_id.clone());
+                true
+            }
+            AgentEvent::TurnEnded { .. } => true,
+            _ => false,
+        };
+        sink(event);
+        if !read {
+            return;
+        }
+        cursor_usage::read_soon(&binary, &sink);
+        let (session, shown, sink) = (session.clone(), shown.clone(), sink.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(SAVE_WAIT);
+            let id = session.lock().unwrap().clone();
+            let store = id.and_then(|id| Some(session_folder(&sessions_folder()?, &id)?.join("store.db")));
+            let Some(reading) = store.and_then(|store| cursor_context::read(&store)) else { return };
+            let before = shown.lock().unwrap().replace(reading.clone());
+            if before.as_ref() != Some(&reading) {
+                sink(reading);
+            }
+        });
+    })
 }
 
 /// Where Cursor keeps the sessions its ACP server makes: a folder each,
@@ -359,6 +410,67 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// A real chat, compacted: `cargo test live_compact -- --ignored --nocapture`.
+    /// Spends a few short messages.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_compact() {
+        let folder = std::env::temp_dir().join(format!("tilde-live-compact-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: EventSink = Arc::new(move |e| drop(tx.send(e)));
+        let opts = SpawnOptions {
+            binary: crate::home::user_home().unwrap().join(".local/bin/cursor-agent"),
+            project_path: folder.clone(),
+            resume_id: None,
+            mode: None,
+            model: None,
+            effort: None,
+            side: None,
+            tools: Vec::new(),
+            chat_folder: None,
+            project_docs: None,
+            memory: None,
+            preferences: None,
+            env: Vec::new(),
+        };
+        let agent = CursorAdapter.spawn(opts, sink).unwrap();
+        let mut sessions = Vec::new();
+        for (n, text) in ["The secret word is PELICAN. Reply with only ok.", "/compact", "What is the secret word?"].iter().enumerate() {
+            agent.send_user_message(text, &[], &format!("m{n}")).unwrap();
+            println!("> {text}");
+            // Until the reading that follows the turn.
+            let mut ended = false;
+            let mut said = String::new();
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(120), rx.recv()).await.unwrap().unwrap();
+                match &event {
+                    AgentEvent::TextDelta { text, .. } => said.push_str(text),
+                    AgentEvent::TurnEnded { .. } => ended = true,
+                    AgentEvent::SessionStarted { agent_session_id, .. } => sessions.push(agent_session_id.clone()),
+                    _ => {}
+                }
+                if !matches!(event, AgentEvent::TextDelta { .. }) {
+                    println!("  {event:?}");
+                }
+                if ended && matches!(event, AgentEvent::ContextUsage { .. }) {
+                    break;
+                }
+            }
+            println!("  said: {said}");
+            match n {
+                1 => assert!(said.is_empty() && sessions.len() == 2, "{said} {sessions:?}"),
+                2 => assert!(said.contains("PELICAN"), "{said}"),
+                _ => {}
+            }
+        }
+        agent.stop();
+        for id in sessions {
+            CursorAdapter.forget_session(&id);
+        }
+        let _ = std::fs::remove_dir_all(folder);
     }
 
     #[test]

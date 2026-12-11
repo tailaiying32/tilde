@@ -15,6 +15,7 @@
   import {
     AGENTS,
     ANTIGRAVITY,
+    CURSOR,
     CLAUDE,
     CODEX,
     addBrowserSite,
@@ -246,15 +247,16 @@
     return [...known, ...others].map(([window, name]) => ({ name, ...limitParts(read[window]) }));
   });
 
-  // Codex's and Antigravity's limits, as many as the plan has, by the names
-  // the app gives them: Codex's by window ("5h", "week"), Antigravity's by
-  // model group and window ("gemini 5h", "claude and gpt week").
+  // The other agents' limits, as many as the plan has, by the names the app
+  // gives them: Codex's by window ("5h", "week"), Antigravity's by model group
+  // and window ("gemini 5h", "claude and gpt week"), Cursor's by what they
+  // cover ("included", "auto", "api"). Cursor says only the day they reset.
   const agentLimits = (agent: AgentId) =>
-    Object.entries(app.limits[agent] ?? {}).map(([name, limit]) => ({ name, ...limitParts(limit) }));
+    Object.entries(app.limits[agent] ?? {}).map(([name, limit]) => ({ name, ...limitParts(limit, agent === CURSOR) }));
 
   const usageGroups = $derived.by(() => {
     const out: { agent: AgentId; label: string; limits: { name: string; percent: string; resets: string }[] }[] = [];
-    for (const agent of [CLAUDE, CODEX, ANTIGRAVITY] as AgentId[]) {
+    for (const agent of [CLAUDE, CODEX, ANTIGRAVITY, CURSOR] as AgentId[]) {
       if (!app.agents.includes(agent)) continue;
       const limits =
         agent === CLAUDE
@@ -270,13 +272,18 @@
 
   /** Percentage and reset time; unknown before any reading. Once the limit has
    *  started over it reads 0% (use elsewhere since then isn't known) until the
-   *  next reading, which also brings the next reset time. */
-  function limitParts(limit: Limit | undefined): { percent: string; resets: string } {
+   *  next reading, which also brings the next reset time. A reset a week or
+   *  more away, or known only to the day, shows as a date. */
+  function limitParts(limit: Limit | undefined, dayOnly = false): { percent: string; resets: string } {
     if (!limit) return { percent: "unknown", resets: "" };
     if (limit.resetsAt !== null && limit.resetsAt * 1000 < Date.now()) return { percent: "0%", resets: "" };
     const percent = `${Math.round(limit.utilization * 100)}%`;
     if (limit.resetsAt === null) return { percent, resets: "" };
-    const when = new Date(limit.resetsAt * 1000).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+    const far = limit.resetsAt * 1000 - Date.now() > 6 * 86_400_000;
+    const when = new Date(limit.resetsAt * 1000).toLocaleString(
+      [],
+      far || dayOnly ? { month: "short", day: "numeric" } : { weekday: "short", hour: "numeric", minute: "2-digit" },
+    );
     return { percent, resets: `resets ${when}` };
   }
 

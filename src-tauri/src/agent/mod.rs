@@ -8,6 +8,8 @@ pub mod antigravity;
 pub mod claude_code;
 pub mod codex;
 pub mod cursor;
+mod cursor_context;
+mod cursor_usage;
 pub(crate) mod job;
 pub mod mcp_http;
 pub(crate) mod rpc;
