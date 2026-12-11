@@ -1816,6 +1816,8 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let dir = std::env::temp_dir().join(format!("tilde-test-{}", uuid::Uuid::new_v4()));
         let store = Arc::new(Store::open(&dir).unwrap());
+        // Merged worktrees go at once, unless a test says otherwise.
+        store.set_setting(worktrees::MERGED_HOURS_KEY, "0").unwrap();
         let seen: Arc<Mutex<Vec<AgentEvent>>> = Arc::default();
         let out: Out = {
             let seen = seen.clone();
@@ -2998,6 +3000,54 @@ are there now, so use the new paths.)\n\ncarry on",
         // The merged pull request stays, so the sidebar keeps its purple mark.
         assert_eq!(row.prs.iter().map(|pr| pr.state.as_str()).collect::<Vec<_>>(), ["merged"]);
         assert_eq!(rig.saw(|e| matches!(e, AgentEvent::WorktreeChanged { status, .. } if status == "merged")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_merged_worktree_waits_after_the_merge_and_the_last_message() {
+        let rig = rig(LONG);
+        rig.store.set_setting(worktrees::MERGED_HOURS_KEY, "").unwrap();
+        assert_eq!(rig.manager.merged_hours(), 4, "the default");
+
+        let repo = scratch_repo();
+        let wt = rig.into_worktree(&repo).await;
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        std::fs::write(wt.path.join("app.py"), "done\n").unwrap();
+        git(&wt.path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "work"]);
+        git(&repo, &["merge", "-q", "--ff-only", &wt.branch]);
+        rig.manager.close("s1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let hours_ago = |hours: i64| crate::store::now_ms() - hours * 3600 * 1000;
+        let row = || rig.store.chat_git("s1").unwrap().unwrap();
+
+        // Merged long after the last message: the merge starts the wait.
+        rig.store.set_last_used("s1", hours_ago(10)).unwrap();
+        rig.sweep().await;
+        rig.sweep().await;
+        assert!(wt.path.exists());
+        assert!(row().merged_at.is_some());
+
+        // New work isn't merged, so the next merge starts the wait anew.
+        rig.store.set_last_used("s1", hours_ago(0)).unwrap(); // or it is put away as idle
+        std::fs::write(wt.path.join("app.py"), "more\n").unwrap();
+        rig.sweep().await;
+        assert_eq!(row().merged_at, None);
+        git(&wt.path, &["checkout", "-q", "app.py"]);
+
+        // Merged long ago, with a message just now.
+        rig.store.set_merged_at("s1", Some(hours_ago(5))).unwrap();
+        rig.sweep().await;
+        assert!(wt.path.exists());
+
+        // Both long ago.
+        rig.store.set_last_used("s1", hours_ago(10)).unwrap();
+        rig.sweep().await;
+        assert!(!wt.path.exists());
+        assert!(git(&repo, &["branch", "--list", &wt.branch]).is_empty(), "branch deleted");
+        assert_eq!(row().merged_at, None);
     }
 
     #[tokio::test]

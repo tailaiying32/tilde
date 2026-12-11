@@ -297,6 +297,9 @@ export const listTrash = () => invoke<SessionRow[]>("list_trash");
 export const restoreChat = (sessionId: string) => invoke<void>("restore_chat", { sessionId });
 /** Deletes every chat in the trash for good. */
 export const emptyTrash = () => invoke<void>("empty_trash");
+/** Hours a merged worktree stays after the merge or the chat's last message, whichever is later. */
+export const mergedHours = () => invoke<number>("merged_hours");
+export const setMergedHours = (hours: number) => invoke<void>("set_merged_hours", { hours });
 
 /** The answer to an agent's request for a worktree: a new one, or keep working here. */
 export const chooseWorktree = (sessionId: string, requestId: string, choice: WorktreeChoice) =>

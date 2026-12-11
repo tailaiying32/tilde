@@ -23,10 +23,12 @@
     bugReport,
     importSkill,
     listSkills,
+    mergedHours,
     pickFile,
     pickFolder,
     removeBrowserSite,
     removeSkill,
+    setMergedHours,
     showLogs,
     type AgentId,
     type ModelInfo,
@@ -312,6 +314,34 @@
   function pickOvernight(time: string) {
     overnightUntil = time;
     savePrefs({ overnightUntil: time });
+  }
+
+  // How long a merged worktree stays after the merge or its chat's last message.
+  const mergedChoices = [
+    { hours: 0, name: "right away" },
+    { hours: 4, name: "after 4 hours" },
+    { hours: 24, name: "after 1 day" },
+    { hours: 168, name: "after 1 week" },
+  ];
+  let mergedWait = $state<number | null>(null);
+  let mergedProblem = $state("");
+  async function loadMergedWait() {
+    try {
+      mergedWait = await mergedHours();
+    } catch (e) {
+      mergedProblem = String(e);
+    }
+  }
+  loadMergedWait();
+
+  async function pickMergedWait(hours: number) {
+    mergedProblem = "";
+    try {
+      await setMergedHours(hours);
+      mergedWait = hours;
+    } catch (e) {
+      mergedProblem = String(e);
+    }
   }
 
   async function emptyTrash() {
@@ -812,6 +842,20 @@
                     </button>
                   {/each}
                 </div>
+              </section>
+
+              <section>
+                <div class="label">Remove merged worktrees</div>
+                <div class="choices">
+                  {#each mergedChoices as choice (choice.hours)}
+                    <button class:on={choice.hours === mergedWait} onclick={() => pickMergedWait(choice.hours)}>
+                      <span class="mark">{choice.hours === mergedWait ? "(•)" : "( )"}</span>{choice.name}
+                    </button>
+                  {/each}
+                </div>
+                {#if mergedProblem}
+                  <div class="sub">{mergedProblem}</div>
+                {/if}
               </section>
 
               {#if siteProjects.length}

@@ -64,6 +64,10 @@ impl PrLookup {
 const DEFAULT_IDLE_DAYS: u64 = 14;
 /// Days a put-away worktree's branch, or a trashed chat, is kept.
 const DEFAULT_TRASH_DAYS: u64 = 30;
+/// Hours a merged worktree stays after the merge or the chat's last message,
+/// whichever is later.
+const DEFAULT_MERGED_HOURS: u32 = 4;
+pub(super) const MERGED_HOURS_KEY: &str = "merged_worktree_hours";
 /// How often the sweep runs while the app is open.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 /// Least time between pull request lookups for one chat when the window comes
@@ -178,6 +182,20 @@ impl SessionManager {
             return fixed.as_millis() as i64;
         }
         self.period_ms("TRASH_SECONDS", "trash_days", DEFAULT_TRASH_DAYS)
+    }
+
+    /// Hours a merged worktree stays after the merge or the chat's last
+    /// message, whichever is later. Zero: it goes as soon as it's merged.
+    pub fn merged_hours(&self) -> u32 {
+        self.0
+            .store
+            .setting(MERGED_HOURS_KEY)
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(DEFAULT_MERGED_HOURS)
+    }
+
+    pub fn set_merged_hours(&self, hours: u32) -> Result<(), String> {
+        self.0.store.set_setting(MERGED_HOURS_KEY, &hours.to_string())
     }
 
     /// The folder a chat's agent starts in. A chat in the trash comes out of
@@ -670,10 +688,10 @@ impl SessionManager {
 
     /// The cleanup pass. For each chat whose process isn't running: open pull
     /// requests are looked up again. Then, for one with a worktree: once all
-    /// its work has landed it loses its folder and branches; one with no
-    /// message for the idle limit has its folder put away; one put away past
-    /// the keep limit loses its branch. Trashed chats past the keep limit are
-    /// deleted.
+    /// its work has landed and the user has been done with it for a while (see
+    /// `merged_hours`) it loses its folder and branches; one with no message
+    /// for the idle limit has its folder put away; one put away past the keep
+    /// limit loses its branch. Trashed chats past the keep limit are deleted.
     pub async fn sweep(&self) {
         let Ok(_one_at_a_time) = self.0.sweep_lock.try_lock() else {
             return;
@@ -684,6 +702,7 @@ impl SessionManager {
         let now = now_ms();
         let idle_limit = self.idle_limit_ms();
         let keep = self.keep_ms();
+        let merged_wait = i64::from(self.merged_hours()) * 3600 * 1000;
         for mut row in rows {
             let id = row.id.clone();
             if self.is_live(&id) {
@@ -742,6 +761,20 @@ impl SessionManager {
             };
             match merged {
                 Ok(Merged::ByGit | Merged::ByPr) => {
+                    // The user may still be trying it out. Once the folder is
+                    // gone anyway (put away) or the chat is in the trash,
+                    // there is nothing to wait for.
+                    // The merge counts from when a sweep first saw it: git
+                    // doesn't say when a branch landed.
+                    if status == "live" && row.trashed_at.is_none() {
+                        if row.merged_at.is_none() {
+                            let _ = self.0.store.set_merged_at(&id, Some(now));
+                        }
+                        let merged_at = row.merged_at.unwrap_or(now);
+                        if now - merged_at.max(row.last_used_at) < merged_wait {
+                            continue;
+                        }
+                    }
                     let done = {
                         let (drop_all, wt) = (drop_all.clone(), wt.clone());
                         blocking(move || {
@@ -770,7 +803,12 @@ impl SessionManager {
                     crate::log_warn!("worktree", "sweep skipped a chat: {e}");
                     continue;
                 }
-                Ok(Merged::No) => {}
+                // More work since it was merged: the next merge starts the wait anew.
+                Ok(Merged::No) => {
+                    if row.merged_at.is_some() {
+                        let _ = self.0.store.set_merged_at(&id, None);
+                    }
+                }
             }
             if status == "live" && now - row.last_used_at > idle_limit {
                 // Not while the user has a shell in it.

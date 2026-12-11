@@ -228,6 +228,17 @@ async fn empty_trash(state: State<'_, AppState>) -> Result<(), String> {
     sessions.empty_trash().await
 }
 
+/// Hours a merged worktree stays after the merge or the chat's last message.
+#[tauri::command]
+fn merged_hours(state: State<'_, AppState>) -> u32 {
+    state.sessions.merged_hours()
+}
+
+#[tauri::command]
+fn set_merged_hours(state: State<'_, AppState>, hours: u32) -> Result<(), String> {
+    state.sessions.set_merged_hours(hours)
+}
+
 /// The answer to an agent's request for a worktree: "worktree" or "here".
 #[tauri::command]
 async fn choose_worktree(
@@ -2219,6 +2230,8 @@ pub fn run() {
             list_trash,
             restore_chat,
             empty_trash,
+            merged_hours,
+            set_merged_hours,
             choose_worktree,
             choose_site,
             browser_sites,
