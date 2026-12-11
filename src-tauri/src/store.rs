@@ -66,6 +66,8 @@ pub struct ChatGit {
     pub status: Option<String>,
     pub worktree: Option<Worktree>,
     pub put_away_at: Option<i64>,
+    /// When the worktree's work was first seen to have landed.
+    pub merged_at: Option<i64>,
     /// The chat's pull requests as last seen, oldest first.
     pub prs: Vec<PrInfo>,
     /// The main folder's branch and commit when the chat began.
@@ -174,7 +176,8 @@ fn session_from(row: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
 }
 
 const GIT_COLUMNS: &str = "s.id, p.path, s.title, s.last_used_at, s.worktree_choice, s.wt_status, \
-     s.wt, s.wt_put_away_at, s.prs, s.start_branch, s.start_commit, s.trashed_at";
+     s.wt, s.wt_put_away_at, s.prs, s.start_branch, s.start_commit, s.trashed_at, \
+     s.wt_merged_at";
 
 fn git_from(row: &rusqlite::Row) -> rusqlite::Result<ChatGit> {
     Ok(ChatGit {
@@ -190,6 +193,7 @@ fn git_from(row: &rusqlite::Row) -> rusqlite::Result<ChatGit> {
         start_branch: row.get(9)?,
         start_commit: row.get(10)?,
         trashed_at: row.get(11)?,
+        merged_at: row.get(12)?,
     })
 }
 
@@ -208,6 +212,7 @@ const ADDED_SESSION_COLUMNS: &[(&str, &str)] = &[
     // "live" or "put_away"; None = no worktree.
     ("wt_status", "TEXT"),
     ("wt_put_away_at", "INTEGER"),
+    ("wt_merged_at", "INTEGER"),
     // One pull request as JSON. No longer used: `prs` replaced it.
     ("pr", "TEXT"),
     ("trashed_at", "INTEGER"),
@@ -941,7 +946,7 @@ impl Store {
         let json = serde_json::to_string(worktree).map_err(|e| e.to_string())?;
         let put_away_at = (status == "put_away").then(now_ms);
         self.exec(
-            "UPDATE sessions SET wt = ?2, wt_status = ?3, wt_put_away_at = ?4,
+            "UPDATE sessions SET wt = ?2, wt_status = ?3, wt_put_away_at = ?4, wt_merged_at = NULL,
                  prs = CASE WHEN wt IS NULL AND prs NOT LIKE '%\"state\":\"open\"%'
                                  AND prs NOT LIKE '%\"state\":\"draft\"%'
                             THEN NULL ELSE prs END
@@ -960,13 +965,28 @@ impl Store {
         )
     }
 
+    /// When the worktree's work was seen to have landed; None when it has
+    /// work that hasn't (again).
+    pub fn set_merged_at(&self, session_id: &str, at: Option<i64>) -> Result<(), String> {
+        self.exec(
+            "UPDATE sessions SET wt_merged_at = ?2 WHERE id = ?1",
+            params![session_id, at],
+        )
+    }
+
+    /// Moves a chat's last message to another time.
+    #[cfg(test)]
+    pub fn set_last_used(&self, session_id: &str, at: i64) -> Result<(), String> {
+        self.exec("UPDATE sessions SET last_used_at = ?2 WHERE id = ?1", params![session_id, at])
+    }
+
     /// The chat no longer has a worktree, and will be asked again at its next edit.
     /// Its pull requests stay, so a finished chat keeps its mark (purple once
     /// merged).
     pub fn clear_worktree(&self, session_id: &str) -> Result<(), String> {
         self.exec(
             "UPDATE sessions SET wt = NULL, wt_status = NULL, wt_put_away_at = NULL,
-                 worktree_choice = NULL WHERE id = ?1",
+                 wt_merged_at = NULL, worktree_choice = NULL WHERE id = ?1",
             params![session_id],
         )
     }

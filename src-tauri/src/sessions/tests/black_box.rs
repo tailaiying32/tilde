@@ -192,6 +192,7 @@ async fn cleanup(rig: &Rig) {
 fn rig_in(dir: &Path, worktree_idle: Duration, keep: Duration, lookup: PrLookup) -> Rig {
     let fake = Arc::new(Fake::default());
     let store = Arc::new(Store::open(dir).unwrap());
+    store.set_setting(worktrees::MERGED_HOURS_KEY, "0").unwrap();
     let seen: Arc<Mutex<Vec<AgentEvent>>> = Arc::default();
     let out: Out = {
         let seen = seen.clone();

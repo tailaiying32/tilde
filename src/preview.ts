@@ -958,6 +958,8 @@ const commands: Record<string, (args: Args) => unknown> = {
   empty_trash: () => {
     trash = [];
   },
+  merged_hours: () => 4,
+  set_merged_hours: () => {},
   list_skills: () => skills,
   import_skill: (args) => {
     const name = String(args.path).split("/").pop()!.replace(/\.(zip|md)$/i, "").toLowerCase();
