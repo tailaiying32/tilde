@@ -922,6 +922,9 @@ const commands: Record<string, (args: Args) => unknown> = {
       emit("planning", { kind: "usage_update", agent: "codex", window: "week", utilization: 0.28, resets_at: nowSec + 96 * hour });
       emit("planning", { kind: "usage_update", agent: "antigravity", window: "gemini 5h", utilization: 0.04, resets_at: nowSec + 4 * hour });
       emit("planning", { kind: "usage_update", agent: "antigravity", window: "claude and gpt week", utilization: 0.21, resets_at: nowSec + 120 * hour });
+      emit("planning", { kind: "usage_update", agent: "cursor", window: "included", utilization: 0.07, resets_at: nowSec + 264 * hour });
+      emit("planning", { kind: "usage_update", agent: "cursor", window: "auto", utilization: 0.01, resets_at: nowSec + 264 * hour });
+      emit("planning", { kind: "usage_update", agent: "cursor", window: "api", utilization: 0.71, resets_at: nowSec + 264 * hour });
     }, 50);
   },
   check_setup: () => previewSetup(),

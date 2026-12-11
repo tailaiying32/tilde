@@ -86,7 +86,7 @@ const SCREEN_ONLY: Record<AgentId, Record<string, string>> = {
   },
   // Antigravity's own screen only: its print mode says so (agy 1.5.12).
   antigravity: {
-    context: "The ring by the message box shows how full the context is.",
+    context: "Chat info in the side panel shows how full the context is.",
     rename: "Rename the chat in the sidebar.",
     diff: "",
     mcp: "",
@@ -99,11 +99,8 @@ const SCREEN_ONLY: Record<AgentId, Record<string, string>> = {
   },
   // Cursor's own screen only: Cursor's ACP runs none of them (agent 2026.11.19).
   cursor: {
-    summarize: "Cursor can't compact over ACP.",
-    compress: "Cursor can't compact over ACP.",
-    compact: "Cursor can't compact over ACP.",
-    usage: "",
-    context: "The ring by the message box shows how full the context is.",
+    usage: "Settings shows the usage limits.",
+    context: "Chat info in the side panel shows how full the context is.",
     ask: "Pick Ask in the mode menu.",
     plan: "Pick Plan in the mode menu.",
     rename: "Rename the chat in the sidebar.",

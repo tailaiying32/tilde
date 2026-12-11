@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::acp::{self, AcpConfig, Dialect, Intro, PrintCommand, Tool};
+use super::acp::{self, AcpConfig, Compact, Dialect, Intro, PrintCommand, Tool};
 use super::acp_sync::{self, SmallAsk, SyncRpc, effort_levels, model_option};
 use super::claude_code::{BATCH_PROMPT, batch_input};
 use super::{AgentAdapter, EventSink, RunningAgent, SideCopy, SpawnOptions, copy_database, copy_folder, plain_id};
@@ -53,7 +53,7 @@ pub static DIALECT: Dialect = Dialect {
     pick_default_model: false,
     forms: true,
     print_commands: PRINT_COMMANDS,
-    compacts: true,
+    compact: Compact::Own,
 };
 
 /// Antigravity's own commands that run in print mode (`agy -p /help`, agy
