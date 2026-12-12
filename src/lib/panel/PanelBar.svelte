@@ -12,7 +12,10 @@
   import { PLAN_TAB, type Chat } from "../state/chat.svelte";
   import { terminals } from "../state/terminals.svelte";
   import { baseName } from "../tools";
-  import { TabDrag } from "./tabDrag.svelte";
+  import { TabDrag, type PinTo } from "./tabDrag.svelte";
+  import ContextMenu, { type MenuItem } from "../ContextMenu.svelte";
+  import { listDocs } from "../ipc";
+  import { pins } from "../state/pins.svelte";
 
   let { chat }: { chat: Chat } = $props();
 
@@ -213,6 +216,46 @@
     if (name !== baseName(path)) return name;
     if (chat.openDocs.filter((doc) => baseName(doc.path) === name).length < 2) return name;
     return path.split(/[\\/]/).slice(-2).join("/");
+  }
+
+  // ---- Pinning a doc tab: from its right-click menu, or dragged to the sidebar's pinned section ----
+  /** The project's docs, read again as tabs open and close: they and this chat's docs can be pinned. */
+  let projectDocs = $state<string[]>([]);
+  $effect(() => {
+    const open = chat.openDocs.map((d) => d.path).join("\n");
+    if (!open) return;
+    const sessionId = chat.sessionId;
+    const projectPath = chat.projectPath.trim();
+    void listDocs(sessionId, projectPath).then(
+      (lists) => (projectDocs = lists.project.map((d) => d.path)),
+      () => {},
+    );
+  });
+
+  /** Whether a doc tab can be pinned: one of this chat's (not while it works: pinning moves it to the project) or the project's. */
+  function canPin(path: string): "yes" | "busy" | "no" {
+    if (chat.isChatDoc(path)) return chat.busy ? "busy" : "yes";
+    return projectDocs.includes(path) ? "yes" : "no";
+  }
+
+  /** A doc tab's drop on the pinned section, for one not pinned yet. */
+  function pinTo(path: string): PinTo | undefined {
+    if (pins.has(path) || canPin(path) !== "yes") return undefined;
+    return { label: label(path), pin: () => void chat.pin(path) };
+  }
+
+  let tabMenu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+
+  function docTabMenu(e: MouseEvent, path: string) {
+    e.preventDefault();
+    let item: MenuItem;
+    if (pins.has(path)) item = { label: "unpin", run: () => void chat.unpin(path) };
+    else {
+      const can = canPin(path);
+      if (can === "no") return;
+      item = { label: "pin", run: () => void chat.pin(path), disabled: can === "busy" };
+    }
+    tabMenu = { x: e.clientX, y: e.clientY, items: [item] };
   }
 
   // ---- Browser (its address row is in BrowserView) ----
@@ -506,12 +549,14 @@
           <button
             title={doc.path}
             onclick={() => chat.openPanel(doc.path)}
+            oncontextmenu={(e) => docTabMenu(e, doc.path)}
             onpointerdown={(e) =>
               drag.start(
                 e,
                 doc.path,
                 () => chat.openDocs.map((d) => d.path),
                 (path, to) => chat.moveDoc(path, to),
+                pinTo(doc.path),
               )}>{label(doc.path)}</button
           >
           <button class="shut" title="Close" onclick={() => chat.closeTab(doc.path)}>×</button>
@@ -523,6 +568,10 @@
     {@render corner()}
   {/if}
 </div>
+
+{#if tabMenu}
+  <ContextMenu x={tabMenu.x} y={tabMenu.y} items={tabMenu.items} onclose={() => (tabMenu = null)} />
+{/if}
 
 <style>
   .row {

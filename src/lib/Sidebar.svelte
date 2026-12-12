@@ -14,6 +14,7 @@
   import { unpinDoc, updateCheck, updateInstall, type PinnedDoc } from "./ipc";
   import { pins } from "./state/pins.svelte";
   import { isUntitled } from "./state/docTitle";
+  import { pinDrop } from "./state/pinDrop.svelte";
 
   let { app, onsettings }: { app: AppState; onsettings: () => void } = $props();
 
@@ -194,8 +195,73 @@
     savePrefs({ foldedProjects: folded });
   }
 
-  /** A doc's name: its first heading, else its file's name. */
-  const docLabel = (doc: PinnedDoc) => doc.title ?? (isUntitled(doc.path) ? "untitled" : doc.name);
+  /**
+   * A doc's name: its first heading, else its file's name. One open in this
+   * chat goes by its text as typed, so a new heading shows here at once.
+   */
+  function docLabel(doc: PinnedDoc): string {
+    const chat = app.current;
+    if (chat.docs.some((d) => d.path === doc.path && d.text)) return chat.docLabel(doc.path);
+    return doc.title ?? (isUntitled(doc.path) ? "untitled" : doc.name);
+  }
+
+  // A drag that could pin brings the pinned section into view, when the list is scrolled past it.
+  let pinBlock = $state<HTMLElement>();
+  $effect(() => {
+    if (pinDrop.active) pinBlock?.scrollIntoView({ block: "nearest" });
+  });
+
+  // ---- Dragging a chat to the pinned section ----
+  /** Set by a chat drag, so the click that ends it doesn't open the chat. */
+  let chatDragging = $state(false);
+
+  function pressChat(e: PointerEvent, session: SessionRow) {
+    if (e.button !== 0 || session.pinned_at !== null || renaming || deleting) return;
+    const x0 = e.clientX;
+    const y0 = e.clientY;
+    let moving = false;
+
+    const move = (ev: PointerEvent) => {
+      if ((ev.buttons & 1) === 0) return finish(true);
+      if (!moving && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 4) return;
+      if (!moving) {
+        moving = true;
+        chatDragging = true;
+        closePeek();
+      }
+      pinDrop.track(ev.clientX, ev.clientY, session.title || "untitled");
+    };
+    const finish = (keep: boolean) => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("pointercancel", cancel);
+      window.removeEventListener("blur", cancel);
+      window.removeEventListener("keydown", escape, true);
+      if (!moving) return;
+      const over = pinDrop.end();
+      chatDragging = false;
+      // The click that ends a drag doesn't open the chat.
+      const swallow = (ev: Event) => {
+        ev.stopPropagation();
+        ev.preventDefault();
+      };
+      window.addEventListener("click", swallow, { capture: true, once: true });
+      setTimeout(() => window.removeEventListener("click", swallow, { capture: true }));
+      if (keep && over) void app.pin(session.id, true);
+    };
+    const up = () => finish(true);
+    const cancel = () => finish(false);
+    const escape = (ev: KeyboardEvent) => {
+      if (ev.key !== "Escape" || !moving) return;
+      ev.stopPropagation();
+      finish(false);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", cancel);
+    window.addEventListener("blur", cancel);
+    window.addEventListener("keydown", escape, true);
+  }
 
   /** The doc on show in the open chat's docs view. */
   function docOnShow(path: string): boolean {
@@ -232,7 +298,22 @@
 
   function docMenu(e: MouseEvent, doc: PinnedDoc) {
     e.preventDefault();
-    menu = { x: e.clientX, y: e.clientY, items: [{ label: "unpin", run: () => void unpin(doc) }] };
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { label: "unpin", run: () => void unpin(doc) },
+        { label: "rename", run: () => (renamingDoc = doc.path) },
+      ],
+    };
+  }
+
+  /** The pinned doc being renamed, by path: its heading and its file take the new name. */
+  let renamingDoc = $state<string | null>(null);
+
+  async function finishDocRename(doc: PinnedDoc, save: boolean, text: string) {
+    renamingDoc = null;
+    if (save && text.trim() && text.trim() !== docLabel(doc)) await app.current.retitleDoc(doc.path, doc.project, text);
   }
 
   // ---- The inbox: chats that need the user ----
@@ -270,7 +351,7 @@
   function hover(e: PointerEvent, session: SessionRow, projectName?: string) {
     clearTimeout(openTimer);
     clearTimeout(closeTimer);
-    if (dragging || renaming || deleting || peek?.session.id === session.id) return;
+    if (dragging || chatDragging || renaming || deleting || peek?.session.id === session.id) return;
     const row = e.currentTarget as HTMLElement;
     pointer = { x: e.clientX, y: e.clientY };
     // Sliding from one row to the next swaps the card at once.
@@ -389,6 +470,7 @@
         onpointerleave={peekable ? leave : undefined}
         ondblclick={() => (closePeek(), (renaming = session.id))}
         oncontextmenu={(e) => chatMenu(e, session)}
+        onpointerdown={(e) => pressChat(e, session)}
         onclick={() => (closePeek(), app.open(session.id))}
         title={peekable ? undefined : session.title}
       >
@@ -408,10 +490,10 @@
   </div>
 {/snippet}
 
-<!-- Pinned chats and docs, there only while something is pinned. -->
+<!-- Pinned chats and docs, there while something is pinned, or something is being dragged here to pin. -->
 {#snippet pinned()}
-  {#if pinnedChats.length || pinnedDocs.length}
-    <div>
+  {#if pinnedChats.length || pinnedDocs.length || pinDrop.active}
+    <div class="pin-drop" class:target={pinDrop.over} data-pin-drop bind:this={pinBlock}>
       <div class="row folder">
         <button class="path" onclick={foldPinned}>
           <svg class="caret" class:shut={pinnedFolded} viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
@@ -424,17 +506,23 @@
         {/each}
         {#each pinnedDocs as doc (doc.path)}
           <div class="row chat" class:active={docOnShow(doc.path)}>
-            <button
-              class="open"
-              title={doc.path}
-              onclick={() => void app.current.openFile(doc.path)}
-              oncontextmenu={(e) => docMenu(e, doc)}
-            >
+            {#if renamingDoc === doc.path}
               <span class="dot doc"><PanelIcon view="docs" /></span>
-              <span class="title">{docLabel(doc)}</span>
-              <span class="proj">{folderName(doc.project)}</span>
-            </button>
-            <span class="end"></span>
+              <RenameField class="in-row" value={docLabel(doc)} done={(save, text) => finishDocRename(doc, save, text)} />
+            {:else}
+              <button
+                class="open"
+                title={doc.path}
+                onclick={() => void app.current.openFile(doc.path)}
+                ondblclick={() => (renamingDoc = doc.path)}
+                oncontextmenu={(e) => docMenu(e, doc)}
+              >
+                <span class="dot doc"><PanelIcon view="docs" /></span>
+                <span class="title">{docLabel(doc)}</span>
+                <span class="proj">{folderName(doc.project)}</span>
+              </button>
+              <span class="end"></span>
+            {/if}
           </div>
         {/each}
       {/if}
@@ -533,6 +621,13 @@
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
 {/if}
 
+<!-- A chat or doc tab being dragged to the pinned section, under the pointer. -->
+{#if pinDrop.ghost}
+  <div class="ghost" style:left="{pinDrop.ghost.x + 12}px" style:top="{pinDrop.ghost.y + 8}px">
+    {pinDrop.ghost.label}{#if pinDrop.over}<span class="hint">pin</span>{/if}
+  </div>
+{/if}
+
 {#if peek}
   <PeekCard
     {app}
@@ -589,6 +684,9 @@
        pinned doc's icon), which the sideways clip would cut off. */
     margin-left: -0.5em;
     padding-left: 0.5em;
+    /* The same above, for the pinned section's drop highlight (see .pin-drop). */
+    margin-top: -0.5em;
+    padding-top: 0.5em;
     scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
@@ -609,6 +707,30 @@
     display: flex;
     align-items: baseline;
     gap: 1ch;
+  }
+  /* The pinned section while something dragged is over it. The highlight
+     reaches a little past the rows on every side, so it doesn't touch them;
+     the margins give the room back, so nothing moves. */
+  .pin-drop {
+    margin: -0.5em;
+    padding: 0.5em;
+  }
+  .pin-drop.target {
+    background: var(--line);
+  }
+  .ghost {
+    position: fixed;
+    z-index: 100;
+    pointer-events: none;
+    padding: 0 1ch;
+    color: var(--bright);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .hint {
+    margin-left: 2ch;
+    color: var(--dim);
   }
   .folder {
     color: var(--faint);

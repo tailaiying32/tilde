@@ -68,9 +68,11 @@
   let mirror = $state<HTMLElement>();
 
   // Opening a chat puts the cursor in its message box, sized to any unsent text.
+  // Not out of a name being edited: double-clicking a chat that isn't open
+  // opens it with the first click, and the rename field is up before it loads.
   onMount(() => {
     grow();
-    box.focus();
+    if (!document.activeElement?.matches("input.rename")) box.focus();
     let lastWidth = box.clientWidth;
     const resize = new ResizeObserver(() => {
       if (box.clientWidth === lastWidth) return;

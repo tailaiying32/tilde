@@ -1,5 +1,5 @@
 <script lang="ts" module>
-  export type MenuItem = { label: string; run: () => void; danger?: boolean };
+  export type MenuItem = { label: string; run: () => void; danger?: boolean; disabled?: boolean };
 </script>
 
 <script lang="ts">
@@ -55,6 +55,7 @@
     <button
       role="menuitem"
       class:danger={item.danger}
+      disabled={item.disabled}
       onclick={() => {
         onclose();
         item.run();
@@ -81,7 +82,10 @@
     text-align: left;
     color: var(--fg);
   }
-  button:hover,
+  button:disabled {
+    color: var(--faint);
+  }
+  button:hover:not(:disabled),
   button:focus-visible {
     background: var(--line);
     color: var(--bright);

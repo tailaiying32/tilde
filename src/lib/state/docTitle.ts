@@ -27,3 +27,30 @@ export function isUntitled(path: string): boolean {
 export function isBlankDoc(text: string): boolean {
   return /^[#\s]*$/.test(text);
 }
+
+/** `text` with its title set to `title`: the first heading's text replaced, at its level, or a heading put on top when it starts with anything else. */
+export function withTitle(text: string, title: string): string {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => l.trim());
+  const found = at < 0 ? null : lines[at].match(/^(\s*#{1,6})[ \t]+/);
+  if (!found) return `# ${title}\n\n${text.replace(/^\s*\n/, "")}`;
+  lines[at] = `${found[1]} ${title}`;
+  return lines.join("\n");
+}
+
+/**
+ * A title as a file name, without its ending: lower case words joined by
+ * dashes, at most 60 bytes. The core names an untitled doc the same way
+ * (`file_stem_for` in docs.rs); keep the two in step.
+ */
+export function fileStemFor(title: string): string {
+  const bytes = (s: string) => new TextEncoder().encode(s).length;
+  let stem = "";
+  for (const part of title.split(/[^\p{L}\p{N}]+/u)) {
+    if (!part) continue;
+    const word = part.toLowerCase();
+    if (bytes(stem) + bytes(word) + 1 > 60) break;
+    stem = stem ? `${stem}-${word}` : word;
+  }
+  return stem;
+}

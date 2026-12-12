@@ -85,7 +85,7 @@ import { ChatInfo } from "./chatInfo.svelte";
 import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
 import { pins } from "./pins.svelte";
-import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./docTitle";
+import { docTitle, fileStemFor, isBlankDoc, isUntitled, NEW_DOC, withTitle } from "./docTitle";
 import { saveStagedImages } from "../chat/docImages";
 import { SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
 
@@ -773,6 +773,17 @@ export class Chat {
 
   private movingFile: { from: string; to?: string } | null = null;
 
+  /** Moves this chat made, as `from\nto`: their echo from the core comes back to it, and isn't another chat's news. */
+  private ownMoves = new Set<string>();
+
+  /** Told of each doc this chat moved or renamed, so other open chats' tabs follow. Set by the window. */
+  onDocMoved: ((from: string, to: string) => void) | null = null;
+
+  /** Another chat moved or renamed a doc: a tab of it here follows. */
+  followDoc(from: string, to: string): void {
+    if (this.docs.some((d) => d.path === from)) this.docSaved(from, to);
+  }
+
   private moveFile(path: string, move: (from: string) => Promise<string>): Promise<string> {
     const doc = this.docs.find((d) => d.path === path);
     void this.flushTyping?.();
@@ -785,8 +796,13 @@ export class Chat {
       } finally {
         // Even a later failure (e.g. pinning after the move) can leave the
         // file at the destination already reported by the core.
-        if (this.movingFile.to) this.docSaved(from, this.movingFile.to);
+        const to = this.movingFile.to;
         this.movingFile = null;
+        if (to) this.docSaved(from, to);
+        if (to && to !== from) {
+          this.ownMoves.add(`${from}\n${to}`);
+          this.onDocMoved?.(from, to);
+        }
       }
     });
   }
@@ -1019,6 +1035,49 @@ export class Chat {
     if (renamed === path) return true;
     this.appNotes.push(`The user renamed the doc ${path}; it is now ${renamed}, so edit it there.`);
     void pins.load();
+    return true;
+  }
+
+  /**
+   * Renames a doc from the sidebar's pinned section: its file takes the title
+   * as its name (with -2, -3... when that is taken), then its first heading
+   * becomes the title (one is put on top if it has none), so the sidebar, its
+   * tab and its file agree. `project` is the doc's project, which may not be
+   * this chat's. Whether it worked.
+   */
+  async retitleDoc(path: string, project: string, title: string): Promise<boolean> {
+    if (this.owner) return this.owner.retitleDoc(path, project, title);
+    title = title.trim();
+    const stem = fileStemFor(title);
+    if (!title) return false;
+    await this.flushTyping?.();
+    let at = path;
+    if (stem) {
+      try {
+        at = await this.moveFile(path, async (from) => {
+          for (let n = 1; ; n++) {
+            try {
+              return await renameDoc(this.sessionId, project, from, n === 1 ? stem : `${stem}-${n}`);
+            } catch (e) {
+              if (n >= 50 || !String(e).includes("already a doc named")) throw e;
+            }
+          }
+        });
+      } catch (e) {
+        this.showError(`Couldn't rename it: ${e}`);
+        return false;
+      }
+    }
+    const open = this.docs.some((d) => d.path === at);
+    if (at !== path && open) this.appNotes.push(`The user renamed the doc ${path}; it is now ${at}, so edit it there.`);
+    try {
+      const text = withTitle(await readDoc(at), title);
+      if (open) await this.saveDoc(at, text);
+      else await writeDoc(at, text);
+    } catch (e) {
+      this.showError(`Couldn't rename it: ${e}`);
+    }
+    await pins.load();
     return true;
   }
 
@@ -1789,6 +1848,8 @@ export class Chat {
     const doc = this.docs.find((d) => d.path === path);
     if (!doc) return;
     doc.text = text;
+    // Other chats show the pinned row's new name too, without reading the pins again.
+    pins.retitle(path, docTitle(text));
     await this.queueDoc(async () => {
       if (!this.docs.includes(doc)) return;
       const at = doc.path;
@@ -2237,10 +2298,12 @@ export class Chat {
         break;
 
       case "doc_saved":
-        // The window started every live move. Its command updates the tab;
-        // a delayed echo must never rename a new file now occupying `from`.
+        // A live move this chat started: its command updates the tab, and a
+        // delayed echo must never rename a new file now occupying `from`.
+        // Any other is another chat's rename of a project doc this one names.
         if (this.replaying) this.docSaved(event.from, event.to);
         else if (this.movingFile?.from === event.from) this.movingFile.to = event.to;
+        else if (!this.ownMoves.has(`${event.from}\n${event.to}`)) this.followDoc(event.from, event.to);
         break;
 
       // The agent asked to show something in the panel, or opened a terminal

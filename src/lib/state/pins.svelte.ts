@@ -24,6 +24,12 @@ class Pins {
     return this.list.some((doc) => doc.path === path);
   }
 
+  /** A pinned doc's heading changed (typed in): its row shows it at once, without asking the core. */
+  retitle(path: string, title: string | null): void {
+    const doc = this.all.find((d) => d.path === path);
+    if (doc && doc.title !== title) doc.title = title;
+  }
+
   /** Reads the pins again. Left as they were if they can't be read. */
   async load(): Promise<void> {
     this.asked = true;
