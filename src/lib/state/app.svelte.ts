@@ -361,6 +361,8 @@ export class AppState {
   newChat(folder?: string): void {
     this.focusBox++;
     const left = this.current;
+    // A full-screen panel would hide the new chat's screen.
+    left.panelWide = false;
     if (!left.started && (!folder || sameFolder(left.projectPath, folder))) return;
     const target = folder ?? (left.projectPath || this.home);
     const unsent = this.unsentIn(target);
@@ -370,6 +372,7 @@ export class AppState {
       return;
     }
     this.current = unsent ?? this.blankIn(target);
+    this.current.panelWide = false;
     this.leave(left);
   }
 
