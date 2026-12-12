@@ -1436,8 +1436,21 @@ impl SessionManager {
         answers: Option<BTreeMap<String, String>>,
         plan: Option<String>,
     ) -> Result<(), String> {
-        self.agent(session_id)?
-            .answer_approval(request_id, decision.clone(), message, answers.clone(), plan.clone())?;
+        let agent = self.agent(session_id)?;
+        if let Err(e) = agent.answer_approval(request_id, decision.clone(), message, answers.clone(), plan.clone()) {
+            // The agent no longer waits on this one (it moved on without
+            // saying so): the card closes, where it would otherwise fail on
+            // every press and hide the questions behind it.
+            if !agent.open_requests().iter().any(|id| id == request_id) {
+                self.record(
+                    session_id,
+                    AgentEvent::ApprovalCancelled {
+                        request_id: request_id.to_string(),
+                    },
+                );
+            }
+            return Err(e);
+        }
         // Saved before the answer, so a reopened chat shows the plan as approved.
         if let Some(plan) = plan {
             self.record(
@@ -1698,6 +1711,10 @@ mod tests {
             _: Option<BTreeMap<String, String>>,
             _: Option<String>,
         ) -> Result<(), String> {
+            // One the agent dropped without saying so.
+            if request_id.starts_with("gone") {
+                return Err("This request is no longer waiting for an answer".into());
+            }
             let decision = format!("{decision:?}").to_lowercase();
             self.open.lock().unwrap().retain(|id| id != request_id);
             self.told.lock().unwrap().push(format!("answer {request_id} {decision}"));
@@ -2290,6 +2307,17 @@ are there now, so use the new paths.)\n\ncarry on",
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(!rig.manager.is_live("s1"), "not closed after going idle");
         assert_eq!(rig.told().iter().filter(|t| *t == "close").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn answering_a_request_the_agent_dropped_closes_its_card() {
+        let rig = rig(LONG);
+        rig.send("hi").await;
+        let answer = rig.manager.answer_approval("s1", "gone1", Decision::Allow, None, None, None);
+        assert!(answer.unwrap_err().contains("no longer waiting"));
+        let saved = rig.store.events("s1").unwrap();
+        assert!(matches!(saved.last(), Some(AgentEvent::ApprovalCancelled { request_id }) if request_id == "gone1"));
+        assert_eq!(rig.saw(|e| matches!(e, AgentEvent::ApprovalAnswered { .. })), 0);
     }
 
     #[tokio::test]
@@ -2999,6 +3027,65 @@ are there now, so use the new paths.)\n\ncarry on",
         assert_eq!((row.status, row.choice), (None, None));
         // The merged pull request stays, so the sidebar keeps its purple mark.
         assert_eq!(row.prs.iter().map(|pr| pr.state.as_str()).collect::<Vec<_>>(), ["merged"]);
+        assert_eq!(rig.saw(|e| matches!(e, AgentEvent::WorktreeChanged { status, .. } if status == "merged")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_half_removed_worktree_is_finished_by_the_sweep() {
+        let found: Arc<Mutex<Option<PrInfo>>> = Arc::default();
+        let lookup = {
+            let found = found.clone();
+            PrLookup {
+                by_branch: Arc::new(move |_: &Path, _: &str| Ok(found.lock().unwrap().clone())),
+                ..PrLookup::none()
+            }
+        };
+        let rig = rig_with(LONG, LONG, LONG, lookup);
+        let repo = scratch_repo();
+        let wt = rig.into_worktree(&repo).await;
+        std::fs::write(wt.path.join("app.py"), "done\n").unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&wt.path, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "work"]);
+        let tip = git(&wt.path, &["rev-parse", "HEAD"]);
+        rig.manager.close("s1");
+
+        // As a removal that failed partway left it: git's record dropped,
+        // and a file that isn't on the branch written since.
+        std::fs::remove_dir_all(repo.join(".git/worktrees").join(wt.path.file_name().unwrap())).unwrap();
+        std::fs::write(wt.path.join("notes.txt"), "new\n").unwrap();
+        rig.sweep().await;
+        assert!(wt.path.join("notes.txt").exists(), "new work is left alone");
+        assert_eq!(rig.store.chat_git("s1").unwrap().unwrap().status.as_deref(), Some("live"));
+
+        // Without it, the folder goes and the branch stays, as put away.
+        std::fs::remove_file(wt.path.join("notes.txt")).unwrap();
+        rig.sweep().await;
+        assert!(!wt.path.exists());
+        assert_eq!(rig.store.chat_git("s1").unwrap().unwrap().status.as_deref(), Some("put_away"));
+        assert!(!git(&repo, &["branch", "--list", &wt.branch]).is_empty(), "branch kept");
+        assert_eq!(rig.saw(|e| matches!(e, AgentEvent::WorktreeChanged { status, .. } if status == "put_away")), 1);
+
+        // Half removed again, with its work merged: all of it goes in one sweep.
+        let chat = "s1".to_string();
+        let back = wt.clone();
+        blocking(move || worktree::restore(&back, &chat)).await.unwrap();
+        rig.store.set_worktree("s1", &wt, "live").unwrap();
+        std::fs::remove_dir_all(repo.join(".git/worktrees").join(wt.path.file_name().unwrap())).unwrap();
+        *found.lock().unwrap() = Some(PrInfo {
+            number: 3,
+            state: "merged".into(),
+            url: "u".into(),
+            head: tip,
+            branch: wt.branch.clone(),
+        });
+        rig.manager.0.pr_checked.lock().unwrap().clear();
+        rig.sweep().await;
+        assert!(!wt.path.exists());
+        assert!(git(&repo, &["branch", "--list", &wt.branch]).is_empty(), "branch deleted");
+        assert_eq!(rig.store.chat_git("s1").unwrap().unwrap().status, None);
         assert_eq!(rig.saw(|e| matches!(e, AgentEvent::WorktreeChanged { status, .. } if status == "merged")), 1);
     }
 

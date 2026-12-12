@@ -440,7 +440,6 @@ struct State {
     children: HashMap<String, Child>,
     /// The agent's requests waiting for the user, by the app's request ID.
     waiting: HashMap<String, Waiting>,
-    next_request: u64,
     config: Config,
     mode: Option<String>,
     /// The effort level picked for this chat, re-applied after a model change.
@@ -1657,8 +1656,9 @@ fn request(shared: &Shared, method: &str, rpc_id: &Value, params: &Value) {
 /// Keeps a request until the user answers; returns the app's ID for it.
 fn wait(shared: &Shared, waiting: Waiting) -> String {
     let mut state = shared.state.lock().unwrap();
-    state.next_request += 1;
-    let id = format!("acp-{}", state.next_request);
+    // Unlike any other in the chat's history: a count would start over with
+    // each process, and an answer to "acp-1" would land on an older card.
+    let id = format!("acp-{}", uuid::Uuid::new_v4().simple());
     state.waiting.insert(id.clone(), waiting);
     id
 }
