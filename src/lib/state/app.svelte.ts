@@ -177,6 +177,10 @@ export class AppState {
   private adopt(chat: Chat): void {
     this.chats.set(chat.sessionId, chat);
     chat.onSent = () => void this.refresh();
+    // A doc renamed or moved in one chat: its tab in every other open chat follows.
+    chat.onDocMoved = (from, to) => {
+      for (const other of this.chats.values()) if (other !== chat) other.followDoc(from, to);
+    };
     // A chat named in another (found by its agent, or picked with @) opens by
     // its ID or the start of it: agents are shown the first 8 characters.
     chat.onOpenChat = (id) => {

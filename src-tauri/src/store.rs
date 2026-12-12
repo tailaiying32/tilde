@@ -1110,6 +1110,20 @@ impl Store {
             .map_err(err)
     }
 
+    /// The chats whose history names `text` anywhere, as it is written in an
+    /// event's JSON. Reads every event, so only for things done now and then
+    /// (a project doc renamed).
+    pub fn sessions_naming(&self, text: &str) -> Result<Vec<String>, String> {
+        let quoted = serde_json::to_string(text).map_err(|e| e.to_string())?;
+        let inner = &quoted[1..quoted.len() - 1];
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT session_id FROM events WHERE instr(payload, ?1) > 0")
+            .map_err(err)?;
+        let ids = stmt.query_map(params![inner], |row| row.get::<_, String>(0)).map_err(err)?;
+        ids.collect::<Result<Vec<_>, _>>().map_err(err)
+    }
+
     /// Adds one event to a chat's history. A chat that doesn't exist (deleted
     /// while its process was still talking) is skipped quietly.
     pub fn append_event(&self, session_id: &str, event: &AgentEvent) -> Result<(), String> {
@@ -1654,6 +1668,23 @@ mod tests {
         // An event for a chat that isn't saved is dropped, not an error.
         store.append_event("ghost", &user("lost")).unwrap();
         assert!(store.events("ghost").unwrap().is_empty());
+    }
+
+    #[test]
+    fn chats_naming_a_path_are_found_by_its_text() {
+        let store = Store::in_memory();
+        for id in ["a", "b", "c"] {
+            store.touch_session(id, "/p", id, "default", "default").unwrap();
+        }
+        store.append_event("a", &user("see /docs/plan_v1.md")).unwrap();
+        store.append_event("a", &user("and again /docs/plan_v1.md")).unwrap();
+        store.append_event("b", &user("a \"quoted\" /docs/plan_v1.md")).unwrap();
+        store.append_event("c", &user("only /docs/planXv1.md")).unwrap();
+        let mut found = store.sessions_naming("/docs/plan_v1.md").unwrap();
+        found.sort();
+        assert_eq!(found, vec!["a", "b"]);
+        // As written in JSON: a quote in the path is matched escaped.
+        assert_eq!(store.sessions_naming("\"quoted\"").unwrap(), vec!["b"]);
     }
 
     #[test]

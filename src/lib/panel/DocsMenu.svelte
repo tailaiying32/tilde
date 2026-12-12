@@ -6,20 +6,21 @@
   // and delete. Each group's + starts a doc there. A pinned doc sits in the
   // sidebar's pinned section, and comes first here. A doc can be
   // dragged to the other group (saved to the project, or moved back into the
-  // chat), onto the tab row (opened), or into the message box (added like a
-  // dropped file).
+  // chat), onto the tab row (opened), into the message box (added like a
+  // dropped file), or onto the sidebar's pinned section (pinned).
   import BarIcon from "../BarIcon.svelte";
   import RenameField from "../RenameField.svelte";
   import { dropFiles, type DocEntry } from "../ipc";
   import { PLAN_TAB, type Chat } from "../state/chat.svelte";
   import { isUntitled } from "../state/docTitle";
   import { pins } from "../state/pins.svelte";
+  import { pinDrop } from "../state/pinDrop.svelte";
 
   let { chat }: { chat: Chat } = $props();
 
   type Group = "chat" | "project";
   /** Where a dragged doc would land. */
-  type Target = Group | "tabs" | "composer";
+  type Target = Group | "tabs" | "composer" | "pin";
 
   let open = $state(false);
   let box = $state<HTMLElement>();
@@ -137,7 +138,11 @@
     chat: "move to this chat",
     tabs: "open",
     composer: "add to message",
+    pin: "pin",
   };
+
+  /** Whether a doc can be dropped on the pinned section: not pinned yet, and not one of this chat's while it works (pinning moves it to the project). */
+  const pinnable = (doc: DocEntry, from: Group) => !doc.pinned && !(chat.busy && from === "chat");
 
   function press(e: PointerEvent, doc: DocEntry, from: Group) {
     if (e.button !== 0 || renaming || deleting) return;
@@ -153,6 +158,7 @@
     const group = at.closest("[data-doc-group]")?.getAttribute("data-doc-group") as Group | undefined;
     if (group && box?.contains(at)) return group === from ? null : group;
     if (box?.contains(at)) return null;
+    if (at.closest("[data-pin-drop]")) return "pin";
     if (at.closest("[data-doc-drop]")) return "composer";
     if (at.closest("[data-doc-tabs]")) return "tabs";
     return null;
@@ -162,11 +168,16 @@
     if (!pressed) return;
     if (!drag && Math.hypot(e.clientX - pressed.x, e.clientY - pressed.y) < 4) return;
     const { doc, from } = pressed;
-    drag = { doc, from, x: e.clientX, y: e.clientY, over: targetAt(e.clientX, e.clientY, from) };
+    // The sidebar shows its pinned section to drop on.
+    if (pinnable(doc, from)) pinDrop.track(e.clientX, e.clientY);
+    let over = targetAt(e.clientX, e.clientY, from);
+    if (over === "pin" && !pinnable(doc, from)) over = null;
+    drag = { doc, from, x: e.clientX, y: e.clientY, over };
   }
 
   function stop() {
     pressed = null;
+    pinDrop.end();
     window.removeEventListener("pointermove", move);
     window.removeEventListener("pointerup", release);
     window.removeEventListener("pointercancel", cancel);
@@ -185,7 +196,8 @@
     dragged = true;
     setTimeout(() => (dragged = false));
     const path = done.doc.path;
-    if (done.over === "project") void saveToProject(path);
+    if (done.over === "pin") void pin(done.doc);
+    else if (done.over === "project") void saveToProject(path);
     else if (done.over === "chat") void moveToChat(path);
     else if (done.over === "tabs") {
       close();

@@ -1152,6 +1152,23 @@ fn doc_moved(state: &DocState, chat_id: &str, from: &str, to: &str) -> Result<()
     state.docs.read(Path::new(to)).map(|_| ())
 }
 
+/// A project doc moved or was renamed: `doc_moved` for the chat that did
+/// it, and every other chat whose history names it hears of it too, so its
+/// tab and old tool calls follow when it is next opened (and at once, if it
+/// is open in the window).
+fn shared_doc_moved(state: &DocState, chat_id: &str, from: &str, to: &str) -> Result<(), String> {
+    doc_moved(state, chat_id, from, to)?;
+    match state.store.sessions_naming(from) {
+        Ok(others) => {
+            for other in others.iter().filter(|id| *id != chat_id) {
+                state.sessions.doc_saved(other, from, to);
+            }
+        }
+        Err(e) => crate::log_warn!("docs", "couldn't tell other chats {from} moved: {e}"),
+    }
+    Ok(())
+}
+
 /// What the doc commands use, off the main thread.
 struct DocState {
     sessions: SessionManager,
@@ -1226,8 +1243,10 @@ async fn name_doc(state: State<'_, AppState>, chat_id: String, project: String, 
         let named = named.display().to_string();
         if shared {
             state.store.rename_pinned_doc(&project, &doc_name(&path), &doc_name(&named))?;
+            shared_doc_moved(&state, &chat_id, &path, &named)?;
+        } else {
+            doc_moved(&state, &chat_id, &path, &named)?;
         }
-        doc_moved(&state, &chat_id, &path, &named)?;
         Ok(named)
     })
     .await
@@ -1332,8 +1351,10 @@ async fn rename_doc(state: State<'_, AppState>, chat_id: String, project: String
         let renamed = renamed.display().to_string();
         if shared {
             state.store.rename_pinned_doc(&project, &doc_name(&path), &doc_name(&renamed))?;
+            shared_doc_moved(&state, &chat_id, &path, &renamed)?;
+        } else {
+            doc_moved(&state, &chat_id, &path, &renamed)?;
         }
-        doc_moved(&state, &chat_id, &path, &renamed)?;
         Ok(renamed)
     })
     .await
@@ -1350,7 +1371,7 @@ async fn move_doc_to_chat(state: State<'_, AppState>, chat_id: String, project: 
         let moved = docs::move_to_chat(Path::new(&path), &doc_places(&state.sessions, &chat_id, &project)?)?;
         let moved = moved.display().to_string();
         state.store.unpin_doc(&project, &doc_name(&path))?;
-        doc_moved(&state, &chat_id, &path, &moved)?;
+        shared_doc_moved(&state, &chat_id, &path, &moved)?;
         Ok(moved)
     })
     .await
