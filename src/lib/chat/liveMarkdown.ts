@@ -103,6 +103,49 @@ function touched(view: EditorView, from: number, to: number): boolean {
   return view.state.selection.ranges.some((r) => r.from <= to && r.to >= from);
 }
 
+/** A typed dash (`--` or `---`) drawn as an en or em dash, until the cursor touches it. */
+class DashWidget extends WidgetType {
+  constructor(readonly char: string) {
+    super();
+  }
+  eq(other: DashWidget) {
+    return other.char === this.char;
+  }
+  toDOM() {
+    const span = document.createElement("span");
+    span.textContent = this.char;
+    return span;
+  }
+}
+
+/** Parts of the text where a run of hyphens means something else. */
+const NO_DASH = /^(InlineCode|CodeText|CodeBlock|FencedCode|URL|Autolink|Image|LinkReference|LinkMark|HeaderMark|HorizontalRule|Table|TableDelimiter|HTMLBlock|HTMLTag|CommentBlock|Comment)$/;
+
+function dashes(view: EditorView, from: number, to: number, out: Range<Decoration>[]) {
+  const doc = view.state.doc;
+  const tree = syntaxTree(view.state);
+  const re = /(?<!-)-{2,3}(?!-)/g;
+  for (let pos = from; pos <= to; ) {
+    const l = doc.lineAt(pos);
+    pos = l.to + 1;
+    if (!l.text.includes("--")) continue;
+    re.lastIndex = 0;
+    for (let m = re.exec(l.text); m; m = re.exec(l.text)) {
+      const start = l.from + m.index;
+      const end = start + m[0].length;
+      if (touched(view, start, end)) continue;
+      let bad = false;
+      for (let n: { name: string; parent: any } | null = tree.resolveInner(start, 1); n; n = n.parent) {
+        if (NO_DASH.test(n.name)) {
+          bad = true;
+          break;
+        }
+      }
+      if (!bad) out.push(Decoration.replace({ widget: new DashWidget(m[0].length === 2 ? "\u2013" : "\u2014") }).range(start, end));
+    }
+  }
+}
+
 function decorate(view: EditorView): DecorationSet {
   const out: Range<Decoration>[] = [];
   const doc = view.state.doc;
@@ -240,6 +283,7 @@ function decorate(view: EditorView): DecorationSet {
         }
       },
     });
+    dashes(view, from, to, out);
   }
   return Decoration.set(out, true);
 }
