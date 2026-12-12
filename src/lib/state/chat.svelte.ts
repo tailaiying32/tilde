@@ -1873,6 +1873,21 @@ export class Chat {
     return this.items[this.items.length - 1] as T;
   }
 
+  /**
+   * The card an answer to this request belongs to: the one still open, else
+   * the latest. Agents used to count their requests from one in each process,
+   * so an older chat's history holds several cards under one ID.
+   */
+  private askOf(requestId: string): ApprovalItem | undefined {
+    let latest: ApprovalItem | undefined;
+    for (const item of this.items) {
+      if (item.type !== "approval" || item.requestId !== requestId) continue;
+      if (!item.answered && !item.cancelled) return item;
+      latest = item;
+    }
+    return latest;
+  }
+
   private flushText = () => {
     this.frame = 0;
     for (const [key, piece] of this.pendingText) {
@@ -2092,9 +2107,7 @@ export class Chat {
 
       // The core's record of the pick. Live, the card already shows it.
       case "site_chosen": {
-        const item = this.items.find(
-          (i): i is ApprovalItem => i.type === "approval" && i.requestId === event.request_id,
-        );
+        const item = this.askOf(event.request_id);
         if (item && !item.answered) item.answered = event.decision;
         break;
       }
@@ -2144,9 +2157,7 @@ export class Chat {
         break;
 
       case "approval_cancelled": {
-        const item = this.items.find(
-          (i): i is ApprovalItem => i.type === "approval" && i.requestId === event.request_id,
-        );
+        const item = this.askOf(event.request_id);
         if (item && !item.answered) this.cancel(item);
         break;
       }
@@ -2154,9 +2165,7 @@ export class Chat {
       // The core's record of an answer. Live, the card already shows it.
       // The user edited a plan before approving it; it shows as they wrote it.
       case "plan_edited": {
-        const item = this.items.find(
-          (i): i is ApprovalItem => i.type === "approval" && i.requestId === event.request_id,
-        );
+        const item = this.askOf(event.request_id);
         if (item && item.input && typeof item.input === "object") {
           item.input = { ...(item.input as Record<string, unknown>), plan: event.plan };
         }
@@ -2164,9 +2173,7 @@ export class Chat {
       }
 
       case "approval_answered": {
-        const item = this.items.find(
-          (i): i is ApprovalItem => i.type === "approval" && i.requestId === event.request_id,
-        );
+        const item = this.askOf(event.request_id);
         if (item && !item.answered) {
           item.answered = event.decision;
           item.answers = event.answers ?? undefined;

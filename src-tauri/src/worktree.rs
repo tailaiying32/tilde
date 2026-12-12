@@ -529,8 +529,19 @@ pub fn save_edits(wt: &Path, chat_id: &str) -> Result<bool, String> {
 
 /// Removes the worktree's folder after saving its uncommitted edits. The
 /// branch stays. If saving fails, nothing is removed.
+///
+/// What a failed removal left (see `is_leftover`) is finished, unless it
+/// holds work that isn't on the branch: git can't save edits from it.
 pub fn put_away(wt: &Worktree, chat_id: &str) -> Result<(), String> {
-    if wt.path.join(".git").exists() {
+    if is_leftover(wt) {
+        if leftover_has_edits(wt)? {
+            return Err(format!(
+                "{} was half removed and has new files in it, so it is left alone",
+                wt.path.display()
+            ));
+        }
+        remove_folder(wt)?;
+    } else if wt.path.join(".git").exists() {
         save_edits(&wt.path, chat_id)?;
         remove_folder(wt)?;
     }
@@ -538,30 +549,185 @@ pub fn put_away(wt: &Worktree, chat_id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Where folders being removed wait, inside the worktrees folder.
+const REMOVING: &str = ".removing";
+
 /// Removes the worktree's folder without saving anything: only for one whose
-/// work is merged and has no uncommitted edits.
+/// work is merged and has no uncommitted edits, or whose edits were just saved.
+///
+/// The folder is first moved aside, into `.removing` beside it, and deleted
+/// from there. A move takes the folder whole or not at all. A delete in place
+/// that fails partway (a dev server writing files back) leaves half a folder
+/// that git no longer knows, which looks like one to protect. What can't be
+/// deleted yet waits in `.removing` for `clear_removed`.
 pub fn remove_folder(wt: &Worktree) -> Result<(), String> {
-    if wt.path.exists() {
-        git(
-            &wt.repo_root,
-            [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), wt.path.as_os_str()],
-        )?;
+    if !wt.path.exists() {
+        let _ = git(&wt.repo_root, ["worktree", "prune"]);
+        return Ok(());
     }
-    let _ = git(&wt.repo_root, ["worktree", "prune"]);
+    match move_aside(&wt.path) {
+        Ok(aside) => {
+            // Before the delete, which can take a while: the branch is free at once.
+            let _ = git(&wt.repo_root, ["worktree", "prune"]);
+            delete_aside(&aside, 3);
+        }
+        // It can't be moved (on Windows, while a program has it open): removed where it is.
+        Err(_) => {
+            let removed = git(
+                &wt.repo_root,
+                [OsStr::new("worktree"), OsStr::new("remove"), OsStr::new("--force"), wt.path.as_os_str()],
+            );
+            if let Err(e) = removed {
+                // git drops its record even when the folder stays: the rest goes by hand.
+                if !is_leftover(wt) {
+                    return Err(e);
+                }
+                std::fs::remove_dir_all(&wt.path)
+                    .map_err(|e| format!("Couldn't remove {}: {e}", wt.path.display()))?;
+            }
+            let _ = git(&wt.repo_root, ["worktree", "prune"]);
+        }
+    }
     Ok(())
+}
+
+/// Moves a folder into `.removing` beside it, under a name of its own.
+fn move_aside(path: &Path) -> std::io::Result<PathBuf> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let dir = parent.join(REMOVING);
+    std::fs::create_dir_all(&dir)?;
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let aside = dir.join(format!("{}-{}", name.to_string_lossy(), &id[..6]));
+    std::fs::rename(path, &aside)?;
+    Ok(aside)
+}
+
+/// Deletes a folder that was moved aside, trying up to `tries` times: a
+/// program still running in it may put a file back for a moment. Returns
+/// whether it is gone.
+fn delete_aside(aside: &Path, tries: u32) -> bool {
+    let mut last = None;
+    for attempt in 0..tries {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        match std::fs::remove_dir_all(aside) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(e) => last = Some(e),
+        }
+    }
+    if let Some(e) = last {
+        crate::log_warn!(
+            "worktree",
+            "couldn't finish removing {}: {e}. It will be tried again.",
+            aside.display()
+        );
+    }
+    false
+}
+
+/// Deletes what earlier removals couldn't (see `remove_folder`). Run by every sweep.
+pub fn clear_removed(worktrees_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(worktrees_dir.join(REMOVING)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        delete_aside(&entry.path(), 1);
+    }
+}
+
+/// Whether the worktree's folder is what a removal that failed partway left:
+/// there, but no longer a worktree git knows. Its `.git` file is gone, or
+/// names a record git has dropped (`git worktree remove` drops it even when
+/// it can't delete the folder). Older builds removed folders in place and
+/// left these; so does the fallback in `remove_folder`.
+///
+/// False when the main repo isn't there to tell by.
+pub fn is_leftover(wt: &Worktree) -> bool {
+    if !wt.path.is_dir() || !wt.repo_root.join(".git").is_dir() {
+        return false;
+    }
+    let link = wt.path.join(".git");
+    match link.symlink_metadata() {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        // A repo of its own.
+        Ok(meta) if meta.is_dir() => false,
+        Ok(_) => match std::fs::read_to_string(&link) {
+            Ok(text) => match text.trim().strip_prefix("gitdir:") {
+                // Joined in case it is relative; an absolute one stands alone.
+                Some(record) => !wt.path.join(record.trim()).exists(),
+                None => false,
+            },
+            Err(_) => false,
+        },
+    }
+}
+
+/// Whether a leftover folder (see `is_leftover`) holds work that isn't on its
+/// branch: a file that differs from the branch's, or a new one git wouldn't
+/// ignore. Files the failed removal already took don't count.
+///
+/// The folder has no git record of its own, so it is read against the branch
+/// in the main repo, with an index of its own. Ignore files the removal took
+/// are put back first, or build output would read as new files.
+pub fn leftover_has_edits(wt: &Worktree) -> Result<bool, String> {
+    let tip = resolve(&wt.repo_root, &format!("refs/heads/{}", wt.branch))
+        .ok_or_else(|| format!("The branch {} no longer exists", wt.branch))?;
+    let git_dir = PathBuf::from(git(&wt.repo_root, ["rev-parse", "--absolute-git-dir"])?);
+    let index = git_dir.join(format!("tilde-leftover-index-{}", uuid::Uuid::new_v4().simple()));
+    struct Remove<'a>(&'a Path);
+    impl Drop for Remove<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _cleanup = Remove(&index);
+    let in_folder = |args: &[&str]| {
+        let mut cmd = git_cmd(&wt.path);
+        cmd.env("GIT_DIR", &git_dir)
+            .env("GIT_WORK_TREE", &wt.path)
+            .env("GIT_INDEX_FILE", &index)
+            .args(args);
+        run(cmd)
+    };
+    in_folder(&["read-tree", &tip])?;
+    let tracked = in_folder(&["ls-files", "-z"])?;
+    let ignore_files: Vec<&str> = tracked
+        .split('\0')
+        .filter(|f| *f == ".gitignore" || f.ends_with("/.gitignore"))
+        .collect();
+    if !ignore_files.is_empty() {
+        // Only missing ones are written. It fails when any is there
+        // already, having written the rest.
+        let mut args = vec!["checkout-index", "-q", "--"];
+        args.extend(ignore_files);
+        let _ = in_folder(&args);
+    }
+    let status = in_folder(&["status", "--porcelain"])?;
+    // Each line is "XY path": Y is the folder against the branch. A deleted
+    // file (D) is what the removal took; anything else there is new work.
+    Ok(status.lines().any(|line| !matches!(line.as_bytes().get(1), Some(b' ' | b'D') | None)))
 }
 
 /// Brings a put-away worktree back at the same place, with its saved edits as
 /// uncommitted edits again and fresh copies of the main folder's ignored files.
 pub fn restore(wt: &Worktree, chat_id: &str) -> Result<(), String> {
     let _ = git(&wt.repo_root, ["worktree", "prune"]);
-    if wt.path.join(".git").exists() {
+    let leftover = is_leftover(wt);
+    if wt.path.join(".git").exists() && !leftover {
         return Ok(()); // already there
     }
     if wt.path.exists() {
-        // Only an empty leftover folder is cleared; anything else is left alone.
-        std::fs::remove_dir(&wt.path)
-            .map_err(|_| format!("Something is in the way at {}", wt.path.display()))?;
+        // An empty folder is cleared, and so is what a failed removal left
+        // with no new work in it; anything else is left alone.
+        let cleared = std::fs::remove_dir(&wt.path).is_ok()
+            || (leftover && leftover_has_edits(wt) == Ok(false) && remove_folder(wt).is_ok());
+        if !cleared || wt.path.exists() {
+            return Err(format!("Something is in the way at {}", wt.path.display()));
+        }
     }
     if resolve(&wt.repo_root, &format!("refs/heads/{}", wt.branch)).is_none() {
         return Err(format!("This chat's branch {} no longer exists", wt.branch));
@@ -863,6 +1029,82 @@ mod tests {
         assert_eq!(repo.git(&["rev-parse", &wt.branch]), tip);
         assert!(!git(&wt.path, ["status", "--porcelain"]).unwrap().is_empty());
         assert!(resolve(&repo.root, &saved_ref("chat1")).is_none());
+    }
+
+    /// Leaves the worktree as a removal that failed partway does: git's
+    /// record dropped, some files taken, build output still there.
+    fn half_remove(repo: &Repo, wt: &Worktree) {
+        std::fs::create_dir_all(wt.path.join("target")).unwrap();
+        std::fs::write(wt.path.join("target/cache.bin"), "put back by a dev server").unwrap();
+        std::fs::write(wt.path.join(".env"), "SECRET=1\n").unwrap();
+        let record = repo.root.join(".git/worktrees").join(wt.path.file_name().unwrap());
+        std::fs::remove_dir_all(record).unwrap();
+        std::fs::remove_file(wt.path.join("old.txt")).unwrap();
+        std::fs::remove_file(wt.path.join(".gitignore")).unwrap();
+    }
+
+    #[test]
+    fn a_removed_folder_goes_whole_and_leaves_nothing_aside() {
+        let repo = Repo::new();
+        let wt = repo.create(Some("main"));
+        assert!(!is_leftover(&wt));
+        remove_folder(&wt).unwrap();
+        assert!(!wt.path.exists());
+        let aside = repo.worktrees().join(REMOVING);
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 0);
+        // The branch is free to delete: git no longer has it checked out.
+        repo.git(&["branch", "-D", &wt.branch]);
+
+        // What a removal couldn't delete goes with the next sweep.
+        std::fs::create_dir_all(aside.join("app-123456/node_modules")).unwrap();
+        std::fs::write(aside.join("app-123456/node_modules/x"), "x").unwrap();
+        clear_removed(&repo.worktrees());
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_half_removed_folder_is_finished_and_comes_back_whole() {
+        let repo = Repo::new();
+        let wt = repo.create(Some("main"));
+        commit_in(&wt.path, "app.py", "work\n");
+        half_remove(&repo, &wt);
+        assert!(is_leftover(&wt));
+        // Its .git file still names the record git dropped: no branch to read.
+        assert!(wt.path.join(".git").exists() && current_branch(&wt).is_none());
+        assert_eq!(leftover_has_edits(&wt), Ok(false));
+
+        put_away(&wt, "chat1").unwrap();
+        assert!(!wt.path.exists());
+        restore(&wt, "chat1").unwrap();
+        assert!(!is_leftover(&wt));
+        assert_eq!(std::fs::read_to_string(wt.path.join("app.py")).unwrap(), "work\n");
+        assert!(wt.path.join("old.txt").exists());
+
+        // With its .git file taken too, a message brings it straight back.
+        half_remove(&repo, &wt);
+        std::fs::remove_file(wt.path.join(".git")).unwrap();
+        assert!(is_leftover(&wt));
+        restore(&wt, "chat1").unwrap();
+        assert!(!is_leftover(&wt) && wt.path.join("old.txt").exists());
+        assert!(!wt.path.join("target").exists(), "the leftover build output went");
+    }
+
+    #[test]
+    fn a_half_removed_folder_with_new_work_is_left_alone() {
+        let repo = Repo::new();
+        for (file, text) in [("notes.txt", "new\n"), ("app.py", "changed since\n")] {
+            let wt = repo.create(Some("main"));
+            half_remove(&repo, &wt);
+            std::fs::write(wt.path.join(file), text).unwrap();
+            assert_eq!(leftover_has_edits(&wt), Ok(true), "{file}");
+            assert!(put_away(&wt, "chat1").is_err());
+            assert!(restore(&wt, "chat1").unwrap_err().contains("in the way"));
+            assert_eq!(std::fs::read_to_string(wt.path.join(file)).unwrap(), text);
+        }
+        // The main repo gone (a drive unplugged) says nothing about the folder.
+        let wt = repo.create(Some("main"));
+        let elsewhere = Worktree { repo_root: repo.dir.join("missing"), ..wt.clone() };
+        assert!(!is_leftover(&elsewhere));
     }
 
     #[test]

@@ -623,7 +623,7 @@
                   <span class="arrow">{pickerOpen ? "▾" : "▸"}</span>
                 </button>
                 {#if result.scope === "branch" && result.base_label}
-                  <span class="dim">vs {result.base_label}</span>
+                  <span class="dim base" title={result.base_label}>vs {result.base_label}</span>
                 {/if}
                 {#if result.total_added}<span class="add">+{result.total_added}</span>{/if}
                 {#if result.total_removed}<span class="del">−{result.total_removed}</span>{/if}
@@ -795,6 +795,17 @@
   }
   .summary-left {
     min-width: 0;
+  }
+  /* A long branch name is cut short; the counts beside it stay whole. */
+  .summary-left > * {
+    flex-shrink: 0;
+  }
+  .summary-left > .base,
+  .summary-left > .reading {
+    flex-shrink: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .summary-right {
     flex-shrink: 0;

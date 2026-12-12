@@ -138,7 +138,6 @@ struct State {
     plan: Option<(String, String)>,
     /// The app's requests waiting for the user, by the app's request ID.
     waiting: HashMap<String, Waiting>,
-    next_request: u64,
     /// Tool calls already shown, and those with a result.
     shown: HashSet<String>,
     done: HashSet<String>,
@@ -1381,8 +1380,9 @@ fn receive(shared: &Shared, v: &Value) {
 
 /// Keeps a request until the user answers; returns the app's ID for it.
 fn wait(state: &mut State, waiting: Waiting) -> String {
-    state.next_request += 1;
-    let id = format!("codex-{}", state.next_request);
+    // Unlike any other in the chat's history: a count would start over with
+    // each process, and an answer to "codex-1" would land on an older card.
+    let id = format!("codex-{}", uuid::Uuid::new_v4().simple());
     state.waiting.insert(id.clone(), waiting);
     id
 }
@@ -2384,6 +2384,14 @@ impl Drop for CodexProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chat's history spans processes, and an answer finds its card by this ID.
+    #[test]
+    fn request_ids_dont_repeat_from_one_process_to_the_next() {
+        let (mut first, mut second) = (State::default(), State::default());
+        let plan = || Waiting::Plan { tool_id: "t".into() };
+        assert_ne!(wait(&mut first, plan()), wait(&mut second, plan()));
+    }
 
     struct Rig {
         shared: Arc<Shared>,

@@ -213,10 +213,10 @@ impl SessionManager {
         let Some(wt) = git.worktree.clone().filter(|_| git.status.is_some()) else {
             return project_path.to_path_buf();
         };
-        if git.status.as_deref() == Some("live") && wt.path.join(".git").exists() {
+        if git.status.as_deref() == Some("live") && wt.path.join(".git").exists() && !worktree::is_leftover(&wt) {
             return wt.work_path();
         }
-        // Put away (or its folder went missing): bring it back.
+        // Put away (or its folder went missing, or a removal left half of it): bring it back.
         let chat = session_id.to_string();
         let back = wt.clone();
         match blocking(move || worktree::restore(&back, &chat)).await {
@@ -692,10 +692,14 @@ impl SessionManager {
     /// `merged_hours`) it loses its folder and branches; one with no message
     /// for the idle limit has its folder put away; one put away past the keep
     /// limit loses its branch. Trashed chats past the keep limit are deleted.
+    ///
+    /// Folders an earlier removal couldn't delete are tried again, first.
     pub async fn sweep(&self) {
         let Ok(_one_at_a_time) = self.0.sweep_lock.try_lock() else {
             return;
         };
+        let dir = self.worktrees_dir();
+        blocking(move || worktree::clear_removed(&dir)).await;
         let Ok(rows) = self.0.store.sweep_list() else {
             return;
         };
@@ -720,7 +724,7 @@ impl SessionManager {
             } else {
                 row.prs.clone()
             };
-            let (Some(wt), Some(status)) = (followed.or(row.worktree.clone()), row.status.clone()) else {
+            let (Some(wt), Some(mut status)) = (followed.or(row.worktree.clone()), row.status.clone()) else {
                 continue;
             };
             // A repo that isn't there (its folder moved, or its drive is
@@ -735,12 +739,6 @@ impl SessionManager {
             if self.is_live(&id) {
                 continue;
             }
-            let check = wt.clone();
-            let chat = id.clone();
-            let merged = {
-                let prs = prs.clone();
-                blocking(move || worktree::is_merged(&check, &prs, &chat)).await
-            };
             let changed = |status: &str| {
                 self.record(
                     &id,
@@ -749,6 +747,33 @@ impl SessionManager {
                         branch: Some(wt.branch.clone()),
                     },
                 )
+            };
+            // What a failed removal left of the folder is finished now,
+            // whatever the chat's age: nothing can work in it. The branch
+            // stays, as for one put away.
+            let mut finished = false;
+            let left = wt.clone();
+            if status == "live" && blocking(move || worktree::is_leftover(&left)).await {
+                self.terminal_gone(&wt.path, "cleaned up");
+                let (left, chat) = (wt.clone(), id.clone());
+                match blocking(move || worktree::put_away(&left, &chat)).await {
+                    Ok(()) => {
+                        crate::log_info!("worktree", "finished removing {}", wt.path.display());
+                        let _ = self.0.store.set_worktree(&id, &wt, "put_away");
+                        status = "put_away".into();
+                        finished = true;
+                    }
+                    Err(e) => {
+                        crate::log_warn!("worktree", "sweep skipped a chat: {e}");
+                        continue;
+                    }
+                }
+            }
+            let check = wt.clone();
+            let chat = id.clone();
+            let merged = {
+                let prs = prs.clone();
+                blocking(move || worktree::is_merged(&check, &prs, &chat)).await
             };
             let drop_all = {
                 let wt = wt.clone();
@@ -775,6 +800,9 @@ impl SessionManager {
                             continue;
                         }
                     }
+                    // Its shells and dev servers stop first, so nothing
+                    // writes into the folder while it goes.
+                    self.terminal_gone(&wt.path, "branch merged");
                     let done = {
                         let (drop_all, wt) = (drop_all.clone(), wt.clone());
                         blocking(move || {
@@ -784,19 +812,21 @@ impl SessionManager {
                         })
                         .await
                     };
-                    if done.is_ok() {
-                        let _ = self.0.store.clear_worktree(&id);
-                        changed("merged");
-                        self.terminal_gone(&wt.path, "branch merged");
+                    match done {
+                        Ok(()) => {
+                            let _ = self.0.store.clear_worktree(&id);
+                            changed("merged");
+                        }
+                        Err(e) => crate::log_warn!("worktree", "couldn't remove a merged worktree: {e}"),
                     }
                     continue;
                 }
                 // Its branch was deleted outside the app: nothing to bring back.
                 Err(_) if status == "put_away" => {
+                    self.terminal_gone(&wt.path, "cleaned up");
                     let _ = blocking(drop_all).await;
                     let _ = self.0.store.clear_worktree(&id);
                     changed("gone");
-                    self.terminal_gone(&wt.path, "cleaned up");
                     continue;
                 }
                 Err(e) => {
@@ -809,6 +839,10 @@ impl SessionManager {
                         let _ = self.0.store.set_merged_at(&id, None);
                     }
                 }
+            }
+            if finished {
+                changed("put_away");
+                continue;
             }
             if status == "live" && now - row.last_used_at > idle_limit {
                 // Not while the user has a shell in it.
@@ -830,10 +864,10 @@ impl SessionManager {
                     Err(e) => crate::log_warn!("worktree", "couldn't put a worktree away: {e}"),
                 }
             } else if status == "put_away" && row.put_away_at.is_some_and(|at| now - at > keep) {
+                self.terminal_gone(&wt.path, "cleaned up");
                 let _ = blocking(drop_all).await;
                 let _ = self.0.store.clear_worktree(&id);
                 changed("gone");
-                self.terminal_gone(&wt.path, "cleaned up");
             }
         }
     }
@@ -864,6 +898,8 @@ impl SessionManager {
         self.0.sessions.lock().unwrap().remove(session_id);
         let store = &self.0.store;
         if let Some(wt) = self.follow_branch(session_id).await {
+            // Before the folder goes, so nothing writes into it meanwhile.
+            self.terminal_gone(&wt.path, "chat deleted");
             let away = wt.clone();
             let chat = session_id.to_string();
             match blocking(move || worktree::put_away(&away, &chat)).await {
@@ -871,7 +907,6 @@ impl SessionManager {
                     if let Err(e) = store.set_worktree(session_id, &wt, "put_away") {
                         crate::log_warn!("worktree", "couldn't save a put-away worktree: {e}");
                     }
-                    self.terminal_gone(&wt.path, "chat deleted");
                 }
                 Err(e) => crate::log_warn!("worktree", "couldn't put a worktree away: {e}"),
             }
@@ -907,7 +942,9 @@ impl SessionManager {
             self.terminal_gone(&wt.path, "cleaned up");
             let chat = row.id.clone();
             blocking(move || {
-                let _ = worktree::remove_folder(&wt);
+                if let Err(e) = worktree::remove_folder(&wt) {
+                    crate::log_warn!("worktree", "couldn't remove a deleted chat's worktree: {e}");
+                }
                 worktree::drop_branch(&wt.repo_root, &wt.branch, &chat);
             })
             .await;
