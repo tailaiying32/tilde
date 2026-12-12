@@ -595,6 +595,7 @@ mod tests {
             trashed_at: None,
             agent: "claude-code".into(),
             former_paths: Vec::new(),
+            pinned_at: None,
         }
     }
 

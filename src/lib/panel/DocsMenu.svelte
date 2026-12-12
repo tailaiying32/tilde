@@ -3,8 +3,8 @@
   // chat's plan and docs, and the project's docs (shared by all its chats),
   // read fresh each time it opens. A row opens its doc, named by its first
   // heading; the row under the pointer shows pin, rename
-  // and delete. Each group's + starts a doc there. A pinned doc has a tab in
-  // every chat of the project, and comes first. A doc can be
+  // and delete. Each group's + starts a doc there. A pinned doc sits in the
+  // sidebar's pinned section, and comes first here. A doc can be
   // dragged to the other group (saved to the project, or moved back into the
   // chat), onto the tab row (opened), or into the message box (added like a
   // dropped file).
@@ -31,7 +31,7 @@
   let closeAfterRename = false;
 
   async function reload() {
-    void pins.load(chat.projectPath.trim());
+    void pins.load();
     const { chat: own, project } = await chat.listDocs();
     // Pinned docs first; the sort keeps the rest newest first.
     lists = { chat: own, project: [...project].sort((a, b) => Number(b.pinned) - Number(a.pinned)) };

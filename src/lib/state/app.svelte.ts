@@ -11,6 +11,7 @@ import {
   loadSession,
   checkPrs,
   pickFolder,
+  pinChat,
   relocateProject,
   renameSession,
   restoreChat,
@@ -473,6 +474,27 @@ export class AppState {
     this.problem = "";
     try {
       await renameSession(sessionId, title);
+    } catch (e) {
+      this.problem = String(e);
+      return;
+    }
+    await this.refresh();
+  }
+
+  /** Pinned chats, for the sidebar's pinned section, in the order pinned. */
+  get pinnedChats(): { session: SessionRow; project: ProjectRow }[] {
+    const out: { session: SessionRow; project: ProjectRow }[] = [];
+    for (const project of this.projects) {
+      for (const session of project.sessions) if (session.pinned_at !== null) out.push({ session, project });
+    }
+    return out.sort((a, b) => a.session.pinned_at! - b.session.pinned_at!);
+  }
+
+  /** Pins a chat to the sidebar's pinned section, or unpins it. */
+  async pin(sessionId: string, pinned: boolean): Promise<void> {
+    this.problem = "";
+    try {
+      await pinChat(sessionId, pinned);
     } catch (e) {
       this.problem = String(e);
       return;

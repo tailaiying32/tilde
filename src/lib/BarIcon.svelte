@@ -24,7 +24,7 @@
     <path d="M12.75 9v3.75a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1v-8.5a1 1 0 0 1 1-1H7" />
     <path d="M9.5 2.25h4.25V6.5M13.75 2.25L7.5 8.5" />
   {:else if name === "pin"}
-    <!-- A pushpin: a doc pinned to every chat of the project. -->
+    <!-- A pushpin: a doc pinned to the sidebar. -->
     <path d="M5.5 2.25h5M6.25 2.25v3.5L4.25 8.75h7.5l-2-3V2.25M8 8.75v5" />
   {:else if name === "docs"}
     <!-- A folder: the docs menu (the docs view's own icon is a page). -->

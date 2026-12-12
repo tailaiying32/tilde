@@ -51,6 +51,8 @@ pub struct SessionRow {
     /// Where the project's folder used to be, oldest first, when it was moved
     /// or renamed: paths in the chat's history may still name these.
     pub former_paths: Vec<String>,
+    /// When the chat was pinned to the sidebar's pinned section (ms); None when it isn't.
+    pub pinned_at: Option<i64>,
 }
 
 /// Everything about a chat's git state, for the session manager and the sweep.
@@ -144,7 +146,7 @@ fn title_from(text: &str) -> String {
 }
 
 const SESSION_COLUMNS: &str = "s.id, p.path, s.title, s.mode, s.model, s.agent_session_id, \
-     s.last_used_at, s.wt, s.wt_status, s.prs, s.trashed_at, s.effort, s.agent, p.former_paths";
+     s.last_used_at, s.wt, s.wt_status, s.prs, s.trashed_at, s.effort, s.agent, p.former_paths, s.pinned_at";
 
 /// A JSON column read leniently: unreadable means absent.
 fn json_col<T: serde::de::DeserializeOwned>(row: &rusqlite::Row, i: usize) -> rusqlite::Result<Option<T>> {
@@ -172,6 +174,7 @@ fn session_from(row: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         effort: row.get(11)?,
         agent: row.get(12)?,
         former_paths: json_col(row, 13)?.unwrap_or_default(),
+        pinned_at: row.get(14)?,
     })
 }
 
@@ -223,6 +226,8 @@ const ADDED_SESSION_COLUMNS: &[(&str, &str)] = &[
     // Something the app has to tell the chat's agent with its next message
     // (its folder moved, say). Cleared once told.
     ("pending_note", "TEXT"),
+    // When the chat was pinned to the top of the sidebar (ms); None = not pinned.
+    ("pinned_at", "INTEGER"),
 ];
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -1035,6 +1040,19 @@ impl Store {
         Ok((prs, true))
     }
 
+    /// Pins a chat to the sidebar's pinned section, or unpins it. A chat
+    /// already pinned keeps its place.
+    pub fn set_chat_pinned(&self, session_id: &str, pinned: bool) -> Result<(), String> {
+        if pinned {
+            self.exec(
+                "UPDATE sessions SET pinned_at = COALESCE(pinned_at, ?2) WHERE id = ?1",
+                params![session_id, now_ms()],
+            )
+        } else {
+            self.exec("UPDATE sessions SET pinned_at = NULL WHERE id = ?1", params![session_id])
+        }
+    }
+
     /// Moves a chat to the trash (`Some(now)`) or back out (`None`).
     pub fn set_trashed(&self, session_id: &str, at: Option<i64>) -> Result<(), String> {
         self.exec(
@@ -1459,7 +1477,7 @@ impl Store {
             .map_err(err)
     }
 
-    /// The project docs pinned to every chat of a project, by file name in
+    /// A project's docs pinned to the sidebar, by file name in
     /// its docs folder, in the order pinned. `project`: its main folder.
     pub fn pinned_docs(&self, project: &str) -> Result<Vec<String>, String> {
         let conn = self.conn.lock().unwrap();
@@ -1468,6 +1486,20 @@ impl Store {
             .map_err(err)?;
         let rows = stmt
             .query_map([project], |row| row.get(0))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err);
+        rows
+    }
+
+    /// Every project's pinned docs as (project, file name), in the order pinned.
+    pub fn all_pinned_docs(&self) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT project, name FROM pinned_docs ORDER BY pinned_at, project, name")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(err)?
             .collect::<Result<_, _>>()
             .map_err(err);
@@ -2152,6 +2184,20 @@ mod tests {
     }
 
     #[test]
+    fn a_pinned_chat_keeps_its_place_until_unpinned() {
+        let store = Store::in_memory();
+        store.touch_session("s1", "/p", "One", "default", "default").unwrap();
+        assert_eq!(store.session("s1").unwrap().unwrap().pinned_at, None);
+        store.set_chat_pinned("s1", true).unwrap();
+        let at = store.session("s1").unwrap().unwrap().pinned_at.expect("pinned");
+        store.set_chat_pinned("s1", true).unwrap();
+        assert_eq!(store.session("s1").unwrap().unwrap().pinned_at, Some(at), "pinned once");
+        assert_eq!(store.sidebar().unwrap()[0].sessions[0].pinned_at, Some(at));
+        store.set_chat_pinned("s1", false).unwrap();
+        assert_eq!(store.session("s1").unwrap().unwrap().pinned_at, None);
+    }
+
+    #[test]
     fn pinned_docs_keep_their_order_and_follow_a_rename() {
         let store = Store::in_memory();
         for name in ["TODO.md", "plan.md", "TODO.md"] {
@@ -2169,5 +2215,9 @@ mod tests {
         store.unpin_doc("/w/app", "plan.md").unwrap();
         assert_eq!(store.pinned_docs("/w/app").unwrap(), ["later.md"]);
         assert_eq!(store.pinned_docs("/w/other").unwrap(), ["theirs.md"]);
+        assert_eq!(
+            store.all_pinned_docs().unwrap(),
+            [("/w/app".to_string(), "later.md".to_string()), ("/w/other".to_string(), "theirs.md".to_string())]
+        );
     }
 }

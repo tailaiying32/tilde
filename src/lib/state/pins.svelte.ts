@@ -1,34 +1,34 @@
-// Pinned docs, which belong to a project rather than a chat: a pinned doc has
-// a tab in every chat of its project. Keyed by the project's main folder, as
-// chats name it (`Chat.projectPath`). The core keeps the list (`pinned_docs`);
-// this is the window's copy, read again after anything that may change it.
+// Pinned docs, which belong to a project rather than a chat: every
+// project's pinned docs sit in the sidebar's pinned section. The core keeps
+// the list (`all_pinned_docs`); this is the window's copy, read again after
+// anything that may change it.
 
-import { pinnedDocs, type DocEntry } from "../ipc";
-
-const NONE: DocEntry[] = [];
+import { allPinnedDocs, type PinnedDoc } from "../ipc";
 
 class Pins {
-  private byProject = $state<Record<string, DocEntry[]>>({});
-  /** Projects whose pins were asked for, so each is read once without being told to. */
-  private asked = new Set<string>();
+  /** Every project's pinned docs, in the order pinned. */
+  all = $state<PinnedDoc[]>([]);
+  private asked = false;
 
-  /** A project's pinned docs, in the order pinned. Read from the core the first time. */
-  of(project: string): DocEntry[] {
-    if (!project) return NONE;
-    if (!this.asked.has(project)) {
-      this.asked.add(project);
+  /** The list, read from the core the first time it is asked for. */
+  get list(): PinnedDoc[] {
+    if (!this.asked) {
+      this.asked = true;
       // Not while something is being drawn: that may not change state.
-      queueMicrotask(() => void this.load(project));
+      queueMicrotask(() => void this.load());
     }
-    return this.byProject[project] ?? NONE;
+    return this.all;
   }
 
-  /** Reads a project's pins again. Left as they were if they can't be read. */
-  async load(project: string): Promise<void> {
-    if (!project) return;
-    this.asked.add(project);
+  has(path: string): boolean {
+    return this.list.some((doc) => doc.path === path);
+  }
+
+  /** Reads the pins again. Left as they were if they can't be read. */
+  async load(): Promise<void> {
+    this.asked = true;
     try {
-      this.byProject[project] = await pinnedDocs(project);
+      this.all = await allPinnedDocs();
     } catch {
       // No core (the preview), or the store couldn't be read.
     }

@@ -215,12 +215,6 @@
     return path.split(/[\\/]/).slice(-2).join("/");
   }
 
-  // Pinned docs are read from disk, so their tabs carry their titles.
-  $effect(() => {
-    void chat.pinned;
-    untrack(() => chat.loadPinned());
-  });
-
   // ---- Browser (its address row is in BrowserView) ----
   const page = $derived(chat.browser);
 
@@ -492,14 +486,6 @@
     <!-- Many tabs scroll sideways. A doc dragged from the docs menu onto them opens. -->
     <!-- Marked so the tab keys know the docs have the keys (see tabKeys.ts). -->
     <div class="tabs" class:none={chat.tabCount === 0} data-doc-tabs data-tabs="docs">
-      <!-- The project's pinned docs: first, in every chat. The pin unpins;
-           then the tab closes like any other. -->
-      {#each chat.pinned as doc (doc.path)}
-        <span class="tab" class:on={active === doc.path}>
-          <button title={doc.path} onclick={() => chat.openPanel(doc.path)}>{label(doc.path)}</button>
-          <button class="pin" title="Unpin" onclick={() => chat.unpin(doc.path)}><BarIcon name="pin" /></button>
-        </span>
-      {/each}
       {#if chat.planTab}
         <span class="tab" class:on={active === PLAN_TAB}>
           <button onclick={() => chat.openPanel(PLAN_TAB)}>plan</button>
@@ -509,7 +495,7 @@
           {/if}
         </span>
       {/if}
-      <!-- Documents can be dragged along the row; pinned docs and the plan stay first. -->
+      <!-- Documents can be dragged along the row; the plan stays first. -->
       {#each drag.arrange(chat.openDocs, (d) => d.path) as doc (doc.path)}
         <span
           class="tab"
@@ -595,16 +581,8 @@
   .tab:hover .shut {
     visibility: visible;
   }
-  .icon,
-  .pin {
+  .icon {
     display: flex;
-  }
-  .pin {
-    align-items: center;
-    color: var(--faint);
-  }
-  .pin:hover {
-    color: var(--bright);
   }
   /* Changes' scope menus sit side by side. */
   .info {

@@ -167,7 +167,7 @@ pub struct DocEntry {
     pub title: Option<String>,
     /// When it last changed, in milliseconds since 1970.
     pub modified: u64,
-    /// Pinned: it has a tab in every chat of the project. Set by the caller.
+    /// Pinned to the sidebar's pinned section. Set by the caller.
     pub pinned: bool,
 }
 
