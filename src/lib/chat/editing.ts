@@ -229,9 +229,14 @@ function target(text: string, start: number, end: number): { from: number; to: n
  * Cmd+B (`bit` 2, `**`) and Cmd+I (`bit` 1, `*`): turns bold or italic on or
  * off for the selection, or the word at the cursor. Marks just outside it, or
  * at the selection's own ends, count as on; `***` is both. With no word, an
- * empty pair goes in with the cursor between.
+ * empty pair goes in with the cursor between. At the end of bold or italic
+ * text, just before its closing marks, the key steps the cursor past them
+ * instead, so typing goes on plain.
  */
 export function emphasis(text: string, start: number, end: number, bit: 1 | 2): Edit {
+  if (start === end && closesAt(text, start, bit)) {
+    return { from: start, to: start, insert: "", selStart: start + bit, selEnd: start + bit };
+  }
   let { from, to } = target(text, start, end);
   while (from < to && text[from] === "*") from++;
   while (to > from && text[to - 1] === "*") to--;
@@ -254,6 +259,31 @@ export function emphasis(text: string, start: number, end: number, bit: 1 | 2): 
     selStart: keep ? Math.min(Math.max(start - have + want, at), at + core.length) : at,
     selEnd: keep ? Math.min(Math.max(start - have + want, at), at + core.length) : at + core.length,
   };
+}
+
+/**
+ * Whether `at` is the end of `bit`'s emphasis: text just before, closing
+ * stars just after that include `bit` (`***` closes both, inner one first),
+ * and an opening run with `bit` earlier on the line (stars after the line's
+ * start or a non-word character, before text).
+ */
+function closesAt(text: string, at: number, bit: 1 | 2): boolean {
+  const before = text[at - 1];
+  if (!before || /[\s*]/.test(before)) return false;
+  let right = 0;
+  while (text[at + right] === "*") right++;
+  if (!(Math.min(right, 3) & bit)) return false;
+  const ls = lineStart(text, at);
+  for (let i = at - 1; i >= ls; i--) {
+    if (text[i] !== "*") continue;
+    let run = 1;
+    while (i - run >= ls && text[i - run] === "*") run++;
+    const lead = i - run + 1;
+    i = lead;
+    const opens = /\S/.test(text[lead + run] ?? "") && (lead === ls || !/[\p{L}\p{N}_]/u.test(text[lead - 1]));
+    if (opens) return !!(Math.min(run, 3) & bit);
+  }
+  return false;
 }
 
 const LINK = /\[([^\]\n]*)\]\(([^)\n]*)\)/g;
