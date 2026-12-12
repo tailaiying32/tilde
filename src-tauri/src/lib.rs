@@ -383,6 +383,12 @@ fn check_prs(state: State<'_, AppState>, session_id: String) {
     tauri::async_runtime::spawn(async move { sessions.check_prs(&session_id).await });
 }
 
+/// Pins a chat to the sidebar's pinned section, or unpins it.
+#[tauri::command]
+fn pin_chat(state: State<'_, AppState>, session_id: String, pinned: bool) -> Result<(), String> {
+    state.store.set_chat_pinned(&session_id, pinned)
+}
+
 #[tauri::command]
 fn rename_session(state: State<'_, AppState>, session_id: String, title: String) -> Result<(), String> {
     state.sessions.rename(&session_id, &title)
@@ -1249,8 +1255,8 @@ async fn discard_doc(state: State<'_, AppState>, chat_id: String, project: Strin
     .map_err(|e| e.to_string())?
 }
 
-/// Pins a doc: it gets a tab in every chat of the project. A doc of the
-/// chat's is saved to the project first. Returns its path now.
+/// Pins a doc to the sidebar's pinned section. A doc of the chat's is
+/// saved to the project first. Returns its path now.
 #[tauri::command]
 async fn pin_doc(state: State<'_, AppState>, chat_id: String, project: String, path: String) -> Result<String, String> {
     let state = DocState::of(&state);
@@ -1277,17 +1283,24 @@ async fn unpin_doc(state: State<'_, AppState>, project: String, path: String) ->
         .map_err(|e| e.to_string())?
 }
 
-/// A project's pinned docs, in the order pinned. A pin whose doc is gone
-/// (deleted outside the app, say) is dropped.
+/// A pinned doc with the project it belongs to (its main folder).
+#[derive(serde::Serialize)]
+struct PinnedDoc {
+    project: String,
+    #[serde(flatten)]
+    doc: docs::DocEntry,
+}
+
+/// Every project's pinned docs, in the order pinned, for the sidebar. A pin
+/// whose doc is gone is dropped.
 #[tauri::command]
-async fn pinned_docs(state: State<'_, AppState>, project: String) -> Result<Vec<docs::DocEntry>, String> {
+async fn all_pinned_docs(state: State<'_, AppState>) -> Result<Vec<PinnedDoc>, String> {
     let state = DocState::of(&state);
     tauri::async_runtime::spawn_blocking(move || {
-        let folder = state.sessions.home().project_docs(&project);
         let mut pinned = Vec::new();
-        for name in state.store.pinned_docs(&project)? {
-            match docs::entry(&folder.join(&name)) {
-                Some(doc) => pinned.push(docs::DocEntry { pinned: true, ..doc }),
+        for (project, name) in state.store.all_pinned_docs()? {
+            match docs::entry(&state.sessions.home().project_docs(&project).join(&name)) {
+                Some(doc) => pinned.push(PinnedDoc { project, doc: docs::DocEntry { pinned: true, ..doc } }),
                 None => state.store.unpin_doc(&project, &name)?,
             }
         }
@@ -2277,7 +2290,8 @@ pub fn run() {
             discard_doc,
             pin_doc,
             unpin_doc,
-            pinned_docs,
+            all_pinned_docs,
+            pin_chat,
             chat_folder,
             rename_doc,
             move_doc_to_chat,

@@ -471,7 +471,7 @@ export class Chat {
   }
   /**
    * Something the chat itself has open: a plan, a document, the side chat or
-   * the browser (not a pinned doc, which every chat has). Closing one of
+   * the browser. Closing one of
    * those closes the panel when nothing else is left.
    */
   get hasPanelWork(): boolean {
@@ -698,40 +698,20 @@ export class Chat {
     return this.plan !== null && !this.planClosed;
   }
 
-  /** Documents whose tab is showing, besides the pinned ones (which come first in the row). */
+  /** Documents whose tab is showing. */
   get openDocs(): DocTab[] {
-    return this.docs.filter((doc) => !doc.closed && !this.isPinned(doc.path));
+    return this.docs.filter((doc) => !doc.closed);
   }
 
-  /**
-   * The project's pinned docs, in the order pinned: each has a tab in every
-   * chat of the project, first in the row, that can't be closed.
-   */
-  get pinned(): DocEntry[] {
-    return this.owner ? this.owner.pinned : pins.of(this.projectPath.trim());
-  }
-
+  /** Pinned to the sidebar's pinned section. */
   isPinned(path: string): boolean {
-    return this.pinned.some((doc) => doc.path === path);
-  }
-
-  /**
-   * Gives each pinned doc its text, read from disk. Its tab entry counts as
-   * closed, so a doc that is unpinned elsewhere leaves this chat's row.
-   */
-  loadPinned(): void {
-    if (this.owner) return this.owner.loadPinned();
-    for (const { path } of this.pinned) {
-      if (this.docs.some((d) => d.path === path)) continue;
-      this.docs.push({ path, text: "", closed: true });
-      void this.refreshDoc(path);
-    }
+    return pins.has(path);
   }
 
   /** A doc's name as the app shows it: its first heading, else its file name. */
   docLabel(path: string): string {
     const doc = this.docs.find((d) => d.path === path);
-    const title = doc?.text ? docTitle(doc.text) : (this.pinned.find((d) => d.path === path)?.title ?? null);
+    const title = doc?.text ? docTitle(doc.text) : null;
     if (title) return title;
     const name = baseName(path);
     return isUntitled(path) ? "untitled" : name;
@@ -739,7 +719,7 @@ export class Chat {
 
   /**
    * A document's tab dragged to place `to` among the open ones (after the
-   * pinned docs and the plan, which stay put). Not saved: a reloaded chat lists them in the
+   * plan, which stays put). Not saved: a reloaded chat lists them in the
    * order first written again, as it brings closed ones back.
    */
   moveDoc(path: string, to: number): void {
@@ -754,24 +734,24 @@ export class Chat {
   }
 
   get tabCount(): number {
-    return this.pinned.length + (this.planTab ? 1 : 0) + this.openDocs.length;
+    return (this.planTab ? 1 : 0) + this.openDocs.length;
   }
 
   /**
    * The tab on show: the chosen one if it still exists, else the plan, else
-   * the first pinned doc, else the first doc. With every tab closed, "": the
+   * the first doc. With every tab closed, "": the
    * docs view is empty but for its menu.
    */
   get activeTab(): string {
     if (this.panelTab === PLAN_TAB && this.planTab) return PLAN_TAB;
-    if (this.isPinned(this.panelTab) || this.openDocs.some((doc) => doc.path === this.panelTab)) return this.panelTab;
+    if (this.openDocs.some((doc) => doc.path === this.panelTab)) return this.panelTab;
     if (this.planTab) return PLAN_TAB;
-    return this.pinned[0]?.path ?? this.openDocs[0]?.path ?? "";
+    return this.openDocs[0]?.path ?? "";
   }
 
-  /** The docs view's tabs in row order: pinned docs, the plan, open docs. */
+  /** The docs view's tabs in row order: the plan, then open docs. */
   private get tabOrder(): string[] {
-    return [...this.pinned.map((d) => d.path), ...(this.planTab ? [PLAN_TAB] : []), ...this.openDocs.map((d) => d.path)];
+    return [...(this.planTab ? [PLAN_TAB] : []), ...this.openDocs.map((d) => d.path)];
   }
 
   /** Shows the tab `by` places along the row, going round at the ends. */
@@ -922,7 +902,7 @@ export class Chat {
       );
       if (named === path) return;
       if (this.toldShown.includes(path)) this.appNotes.push(`The doc ${path} is now ${named}, so edit it there.`);
-      void pins.load(this.projectPath.trim());
+      void pins.load();
     } catch {
       // Left untitled; the next time it is left tries again.
     } finally {
@@ -931,8 +911,8 @@ export class Chat {
   }
 
   /**
-   * Pins a doc: it gets a tab in every chat of the project. A doc of this
-   * chat's is saved to the project first, and the agent is told.
+   * Pins a doc to the sidebar's pinned section. A doc of this chat's is
+   * saved to the project first, and the agent is told.
    */
   async pin(path: string): Promise<void> {
     if (this.owner) return this.owner.pin(path);
@@ -947,11 +927,10 @@ export class Chat {
     if (at !== path) {
       this.appNotes.push(`The user saved the doc ${path} to the project's docs folder; it is now ${at}, so edit it there.`);
     }
-    await pins.load(project);
-    this.loadPinned();
+    await pins.load();
   }
 
-  /** Unpins a doc. Its tab stays in this chat, as an ordinary one, and leaves the others. */
+  /** Unpins a doc. The doc itself, and any tab it has, stay. */
   async unpin(path: string): Promise<void> {
     if (this.owner) return this.owner.unpin(path);
     const project = this.projectPath.trim();
@@ -961,11 +940,7 @@ export class Chat {
       this.showError(`Couldn't unpin it: ${e}`);
       return;
     }
-    const doc = this.docs.find((d) => d.path === path);
-    if (doc) doc.closed = false;
-    // On show, it stays on show.
-    if (this.activeTab === path) this.panelTab = path;
-    await pins.load(project);
+    await pins.load();
   }
 
   /**
@@ -1043,7 +1018,7 @@ export class Chat {
     }
     if (renamed === path) return true;
     this.appNotes.push(`The user renamed the doc ${path}; it is now ${renamed}, so edit it there.`);
-    void pins.load(this.projectPath.trim());
+    void pins.load();
     return true;
   }
 
@@ -1058,7 +1033,7 @@ export class Chat {
       return;
     }
     this.appNotes.push(`The user moved the project doc ${path} into this chat's folder; it is now ${moved}, so edit it there.`);
-    await pins.load(this.projectPath.trim());
+    await pins.load();
     const doc = this.docs.find((d) => d.path === moved);
     if (doc) doc.closed = false;
   }
@@ -1080,13 +1055,13 @@ export class Chat {
       return;
     }
     this.appNotes.push(`The user deleted the doc ${path} (moved to the Trash).`);
-    void pins.load(this.projectPath.trim());
+    void pins.load();
   }
 
   /** A doc that is gone: its tab and comments go. */
   private dropDoc(path: string): void {
     // A pinned doc that is gone was deleted somewhere else: the pins are read again.
-    if (this.isPinned(path)) void pins.load(this.projectPath.trim());
+    if (this.isPinned(path)) void pins.load();
     this.docs = this.docs.filter((d) => d.path !== path);
     delete this.comments[path];
     delete this.docNotes[path];
@@ -1620,9 +1595,7 @@ export class Chat {
     if (this.owner) return this.owner.openPanel(tab);
     this.panelView = "docs";
     if (tab === PLAN_TAB) this.planClosed = false;
-    else if (tab && !this.isPinned(tab)) {
-      // (A pinned doc's tab is there anyway; its own stays closed, so it
-      // leaves the row if the doc is unpinned from another chat.)
+    else if (tab) {
       const doc = this.docs.find((d) => d.path === tab);
       if (doc) doc.closed = false;
     }
@@ -1632,8 +1605,7 @@ export class Chat {
   }
 
   /**
-   * Closes one tab (a plan still waiting for an answer can't be, nor a pinned
-   * doc: that is unpinned first). The last one leaves the docs view empty. An
+   * Closes one tab (a plan still waiting for an answer can't be). The last one leaves the docs view empty. An
    * untitled doc nothing was written in goes with its tab.
    */
   closeTab(tab: string): void {
@@ -1643,7 +1615,7 @@ export class Chat {
       return;
     }
     const doc = this.docs.find((d) => d.path === tab);
-    if (!doc || this.isPinned(tab)) return;
+    if (!doc) return;
     doc.closed = true;
     if (isUntitled(tab) && isBlankDoc(doc.text)) {
       void this.flushTyping?.();
@@ -2223,7 +2195,7 @@ export class Chat {
         this.stopping = false;
         // The agent may have written a document some other way (a shell
         // command, Cursor's tools).
-        for (const doc of this.docs) if (!doc.closed || this.isChatDoc(doc.path) || this.isPinned(doc.path)) void this.refreshDoc(doc.path);
+        for (const doc of this.docs) if (!doc.closed || this.isChatDoc(doc.path)) void this.refreshDoc(doc.path);
         this.dropSentComments();
         if (!this.replaying) this.diffRevision++;
         this.onTurnEnd?.();

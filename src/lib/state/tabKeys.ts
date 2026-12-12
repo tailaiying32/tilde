@@ -56,7 +56,7 @@ export function tabKey(chat: Chat, action: TabAction): void {
       return;
     }
     case "docs": {
-      // (A pinned doc's tab, and a waiting plan's, stay: `closeTab` leaves them.)
+      // (A waiting plan's tab stays: `closeTab` leaves it.)
       if (action === "new") void chat.newDoc();
       else if (action === "close") {
         if (chat.activeTab) chat.closeTab(chat.activeTab);

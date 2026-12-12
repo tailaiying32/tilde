@@ -4,12 +4,16 @@
   import type { AppState, Dot } from "./state/app.svelte";
   import type { SessionRow } from "./ipc";
   import BranchMark from "./BranchMark.svelte";
+  import PanelIcon from "./PanelIcon.svelte";
+  import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import PeekCard from "./PeekCard.svelte";
   import RenameField from "./RenameField.svelte";
   import { prLabel, shortPath } from "./paths";
   import { loadPrefs, savePrefs } from "./themes";
   import { onDestroy, onMount } from "svelte";
-  import { updateCheck, updateInstall } from "./ipc";
+  import { unpinDoc, updateCheck, updateInstall, type PinnedDoc } from "./ipc";
+  import { pins } from "./state/pins.svelte";
+  import { isUntitled } from "./state/docTitle";
 
   let { app, onsettings }: { app: AppState; onsettings: () => void } = $props();
 
@@ -175,6 +179,62 @@
     return needsYou(session) || session.prs.some((pr) => pr.state === "open" || pr.state === "draft");
   }
 
+  // ---- Pinned: chats and docs kept on top ----
+  // Above everything, not dragged among the projects. Pinned chats leave
+  // their folders for it, and stay here even when they need the user; then
+  // docs, from every project. Folded, the chats go back to their folders.
+  const PINNED = "tilde:pinned";
+  const pinnedFolded = $derived(folded.includes(PINNED));
+  const pinnedChats = $derived(app.pinnedChats);
+  const pinnedDocs = $derived(pins.list);
+  const pinnedIds = $derived(new Set(pinnedFolded ? [] : pinnedChats.map((p) => p.session.id)));
+
+  function foldPinned() {
+    folded = pinnedFolded ? folded.filter((p) => p !== PINNED) : [...folded, PINNED];
+    savePrefs({ foldedProjects: folded });
+  }
+
+  /** A doc's name: its first heading, else its file's name. */
+  const docLabel = (doc: PinnedDoc) => doc.title ?? (isUntitled(doc.path) ? "untitled" : doc.name);
+
+  /** The doc on show in the open chat's docs view. */
+  function docOnShow(path: string): boolean {
+    const chat = app.current;
+    return chat.panelOpen && chat.panelView === "docs" && chat.activeTab === path;
+  }
+
+  async function unpin(doc: PinnedDoc) {
+    try {
+      await unpinDoc(doc.project, doc.path);
+    } catch (e) {
+      app.problem = String(e);
+    }
+    await pins.load();
+  }
+
+  // ---- The right-click menu ----
+  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+
+  function chatMenu(e: MouseEvent, session: SessionRow) {
+    e.preventDefault();
+    closePeek();
+    const pinned = session.pinned_at !== null;
+    menu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { label: pinned ? "unpin" : "pin", run: () => void app.pin(session.id, !pinned) },
+        { label: "rename", run: () => (renaming = session.id) },
+        { label: "trash", run: () => (deleting = session.id), danger: true },
+      ],
+    };
+  }
+
+  function docMenu(e: MouseEvent, doc: PinnedDoc) {
+    e.preventDefault();
+    menu = { x: e.clientX, y: e.clientY, items: [{ label: "unpin", run: () => void unpin(doc) }] };
+  }
+
   // ---- The inbox: chats that need the user ----
   // Waiting on an answer or finished unseen: these leave their folders for a
   // section of their own, newest first, until answered or opened. It
@@ -182,7 +242,8 @@
   // folders, which show them even when folded: nothing that needs you hides.
   // The same goes with the inbox turned off in settings.
   const inboxFolded = $derived(folded.includes(INBOX));
-  const waiting = $derived(app.needing);
+  // A pinned chat stays in the pinned section.
+  const waiting = $derived(app.needing.filter((n) => !pinnedIds.has(n.session.id)));
   const needing = $derived(app.inbox && !inboxFolded ? waiting : []);
   /** How many projects come before the inbox. */
   const inboxAt = $derived.by(() => {
@@ -303,7 +364,7 @@
 
 <svelte:window onfocus={look} onblur={closePeek} onkeydown={(e) => e.key === "Escape" && peek && closePeek()} />
 
-<!-- One chat's row. In the inbox, where rows from every project mix, it names its project. -->
+<!-- One chat's row. In the inbox and the pinned section, where rows from every project mix, it names its project. -->
 {#snippet chatRow(session: SessionRow, projectName: string, inInbox = false)}
   {@const dot = app.dot(session.id)}
   {@const peekable = canPeek(session.id)}
@@ -327,6 +388,7 @@
         onpointermove={peekable ? (e) => (pointer = { x: e.clientX, y: e.clientY }) : undefined}
         onpointerleave={peekable ? leave : undefined}
         ondblclick={() => (closePeek(), (renaming = session.id))}
+        oncontextmenu={(e) => chatMenu(e, session)}
         onclick={() => (closePeek(), app.open(session.id))}
         title={peekable ? undefined : session.title}
       >
@@ -334,18 +396,50 @@
         <span class="title">{session.title || "untitled"}</span>
         {#if inInbox}<span class="proj">{projectName}</span>{/if}
       </button>
-      <!-- The pull request mark and delete share one slot: the mark
-           normally, delete while the pointer is on the row. A chat's
-           worktree alone gets no mark; only a pull request does. One
-           mark stands for all of a chat's pull requests. -->
+      <!-- The pull request mark. A chat's worktree alone gets no mark; only
+           a pull request does. One mark stands for all of a chat's pull
+           requests. Pin, rename and trash are in the right-click menu. -->
       <span class="end">
         {#if session.prs.length}
           <span class="branch" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
         {/if}
-        <button class="quiet" title="Trash" onclick={() => (closePeek(), (deleting = session.id))}>×</button>
       </span>
     {/if}
   </div>
+{/snippet}
+
+<!-- Pinned chats and docs, there only while something is pinned. -->
+{#snippet pinned()}
+  {#if pinnedChats.length || pinnedDocs.length}
+    <div>
+      <div class="row folder">
+        <button class="path" onclick={foldPinned}>
+          <svg class="caret" class:shut={pinnedFolded} viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" /></svg>
+          <span class="name">pinned</span>
+        </button>
+      </div>
+      {#if !pinnedFolded}
+        {#each pinnedChats as p (p.session.id)}
+          {@render chatRow(p.session, folderName(p.project.path), true)}
+        {/each}
+        {#each pinnedDocs as doc (doc.path)}
+          <div class="row chat" class:active={docOnShow(doc.path)}>
+            <button
+              class="open"
+              title={doc.path}
+              onclick={() => void app.current.openFile(doc.path)}
+              oncontextmenu={(e) => docMenu(e, doc)}
+            >
+              <span class="dot doc"><PanelIcon view="docs" /></span>
+              <span class="title">{docLabel(doc)}</span>
+              <span class="proj">{folderName(doc.project)}</span>
+            </button>
+            <span class="end"></span>
+          </div>
+        {/each}
+      {/if}
+    </div>
+  {/if}
 {/snippet}
 
 <!-- The inbox, there only while a chat needs the user. -->
@@ -369,12 +463,13 @@
   <!-- On a Mac: the strip by the window buttons drags the window, like a title bar. -->
   <div class="drag" data-tauri-drag-region></div>
   <div class="list" onscroll={closePeek}>
+    {@render pinned()}
     {#each projects as project, at (project.id)}
       {#if at === inboxAt}{@render inbox()}{/if}
       {@const cap = app.chatsPerProject}
       {@const step = cap === "all" ? MORE_STEP : Math.max(cap, MORE_STEP)}
       {@const isFolded = folded.includes(project.path)}
-      {@const own = project.sessions.filter((s) => !needingIds.has(s.id))}
+      {@const own = project.sessions.filter((s) => !needingIds.has(s.id) && !pinnedIds.has(s.id))}
       {@const capped = own.filter((s, i) => (isFolded ? needsYou(s) : cap === "all" || i < cap || keep(s)))}
       {@const hidden = isFolded ? [] : own.filter((s) => !capped.includes(s))}
       {@const opened = hidden.slice(0, extra[project.id] ?? 0)}
@@ -434,6 +529,10 @@
   </div>
 </aside>
 
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
+
 {#if peek}
   <PeekCard
     {app}
@@ -451,6 +550,9 @@
   aside {
     width: var(--side);
     flex-shrink: 0;
+    /* Names to click, not text to copy: a right-click mustn't select a word. */
+    user-select: none;
+    -webkit-user-select: none;
     display: flex;
     flex-direction: column;
     padding: var(--pad-y) calc(var(--pad-x) * 0.6) var(--foot-y);
@@ -483,6 +585,10 @@
        list starts to scroll. */
     margin-right: calc(var(--pad-x) * -0.6);
     padding-right: calc(var(--pad-x) * 0.6 - 4px);
+    /* Room on the left for marks that reach past the titles' column (a
+       pinned doc's icon), which the sideways clip would cut off. */
+    margin-left: -0.5em;
+    padding-left: 0.5em;
     scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
@@ -589,6 +695,15 @@
     flex-shrink: 0;
     color: var(--faint);
   }
+  /* A pinned doc's icon is wider than a dot: a little smaller, and
+     reaching into the margin like the folder caret, so its title keeps the
+     same gap and lines up with the chats'. */
+  .dot.doc :global(.icon) {
+    width: 0.85em;
+    height: 0.85em;
+    margin-left: -0.15em;
+    vertical-align: -0.08em;
+  }
   /* Same meaning in every theme: grey working, yellow needs you, blue
      finished since you last looked. Each theme supplies its own blue and yellow. */
   .dot.working {
@@ -624,12 +739,6 @@
     width: max(1.5ch, 1em);
     justify-items: end;
   }
-  .end > * {
-    grid-area: 1 / 1;
-  }
-  .row:hover .branch {
-    visibility: hidden;
-  }
   .ask {
     flex: 1;
     padding-left: 2ch;
@@ -658,6 +767,8 @@
     color: var(--fg);
   }
   .problem {
+    user-select: text;
+    -webkit-user-select: text;
     color: var(--bad);
     overflow-wrap: anywhere;
   }

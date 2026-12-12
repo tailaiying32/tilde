@@ -78,6 +78,7 @@ const row = (
   prs: !pr ? [] : typeof pr === "string" ? [part(40 + minutesAgo, pr, branch ?? "")] : pr,
   trashed_at: null,
   agent: "claude-code",
+  pinned_at: null,
 });
 
 /** A task split into pull requests: one landed, two open, the last built on the second. */
@@ -262,7 +263,7 @@ let projects: ProjectRow[] = [
       row("saved", `${home}/code/tilde`, "Add a sidebar with saved chats", 2, "tilde/add-a-sidebar-9f2c1e", "open"),
       row("working", `${home}/code/tilde`, "Why is the idle timer late when hidden?", 9, "tilde/idle-timer-late-4be0a1"),
       row("waiting", `${home}/code/tilde`, "Bump dependencies and run the tests", 30),
-      row("site", `${home}/code/tilde`, "Docs sidebar like Stripe's", 40),
+      { ...row("site", `${home}/code/tilde`, "Docs sidebar like Stripe's", 40), pinned_at: now - 86_400_000 },
       row("command", `${home}/code/tilde`, "Clear the stale build cache", 45),
       row("unseen", `${home}/code/tilde`, "Tidy the footer so it stays on one line", 55, "tilde/tidy-the-footer-77d3aa", "merged"),
       row("looks", `${home}/code/tilde`, "Move the idle timer to the core", 70, "tilde/idle-timer-core-c01d5e", "draft"),
@@ -1054,6 +1055,9 @@ const commands: Record<string, (args: Args) => unknown> = {
   title_batch: (args) => {
     setTimeout(() => emit(args.sessionId, { kind: "batch_titled", tool_id: args.toolId, title: "Measuring idle memory" }), 600);
   },
+  pin_chat: (args) => {
+    for (const p of projects) for (const s of p.sessions) if (s.id === args.sessionId) s.pinned_at = args.pinned ? (s.pinned_at ?? Date.now()) : null;
+  },
   rename_session: (args) => {
     for (const p of projects) for (const s of p.sessions) if (s.id === args.sessionId) s.title = args.title.trim();
   },
@@ -1441,10 +1445,10 @@ const commands: Record<string, (args: Args) => unknown> = {
     return path;
   },
   unpin_doc: (args: Args) => void unpin(String(args.path)),
-  pinned_docs: (args: Args) => {
-    const project = String(args.project);
-    return (pinnedByProject.get(project) ?? []).filter((path) => docsByPath.has(path)).map((path) => docEntry(project, path));
-  },
+  all_pinned_docs: () =>
+    [...pinnedByProject].flatMap(([project, pinned]) =>
+      pinned.filter((path) => docsByPath.has(path)).map((path) => ({ ...docEntry(project, path), project })),
+    ),
   chat_folder: (args: Args) => chatFolder(projectOf(String(args.chatId)), String(args.chatId)),
   rename_doc: (args: Args) => {
     const from = String(args.path);

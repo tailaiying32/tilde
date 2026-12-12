@@ -224,6 +224,8 @@ export type SessionRow = {
   trashed_at: number | null;
   /** The agent the chat runs on. */
   agent: AgentId;
+  /** When it was pinned to the sidebar's pinned section (ms); null when it isn't. */
+  pinned_at: number | null;
 };
 
 /** A project folder and its chats, newest first. */
@@ -555,8 +557,8 @@ export const saveDocToProject = (chatId: string, path: string, project: string) 
 
 /**
  * A doc in the docs menu. `title` is its first heading, which the app shows
- * as its name; `modified` is milliseconds since 1970; `pinned`: it has a tab
- * in every chat of the project.
+ * as its name; `modified` is milliseconds since 1970; `pinned`: it is in
+ * the sidebar's pinned section.
  */
 export type DocEntry = { path: string; name: string; title: string | null; modified: number; pinned: boolean };
 /** Which of the docs menu's groups: this chat's docs or the project's. */
@@ -573,12 +575,16 @@ export const nameDoc = (chatId: string, project: string, path: string, title: st
 /** Removes an untitled doc nothing was written in; whether it was removed. */
 export const discardDoc = (chatId: string, project: string, path: string) =>
   invoke<boolean>("discard_doc", { chatId, project, path });
-/** Pins a doc to every chat of the project, saving a chat's doc to the project first; its path now. */
+/** Pins a doc to the sidebar, saving a chat's doc to the project first; its path now. */
 export const pinDoc = (chatId: string, project: string, path: string) =>
   invoke<string>("pin_doc", { chatId, project, path });
 export const unpinDoc = (project: string, path: string) => invoke<void>("unpin_doc", { project, path });
-/** The project's pinned docs, in the order pinned. */
-export const pinnedDocs = (project: string) => invoke<DocEntry[]>("pinned_docs", { project });
+/** A pinned doc and its project's main folder. */
+export type PinnedDoc = DocEntry & { project: string };
+/** Every project's pinned docs, in the order pinned. */
+export const allPinnedDocs = () => invoke<PinnedDoc[]>("all_pinned_docs");
+/** Pins a chat to the sidebar's pinned section, or unpins it. */
+export const pinChat = (sessionId: string, pinned: boolean) => invoke<void>("pin_chat", { sessionId, pinned });
 /** The chat's own folder as it is now (it moves under the project with the first message). */
 export const chatFolder = (chatId: string) => invoke<string>("chat_folder", { chatId });
 /** Renames a chat or project doc in its folder; the new path (the same if unchanged). */

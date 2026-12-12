@@ -57,6 +57,7 @@
   } from "./lib/models";
   import { AppState } from "./lib/state/app.svelte";
   import { terminals } from "./lib/state/terminals.svelte";
+  import { pins } from "./lib/state/pins.svelte";
   import { MAC, tabKeyFrom } from "./lib/state/tabKeys";
   import { closeFind, openFind, openFindIn } from "./lib/find";
   import { installHistoryKeys, runHistory } from "./lib/history";
@@ -447,7 +448,7 @@
       //   @agents        wait (up to 5 min) until no subagent is running
       //   @newdoc [<text>]  start a doc in the open chat, as its + does; with <text>, holding it (spaces and all)
       //   @closedoc      close the docs tab on show, as its × does
-      //   @pin           pin the open chat's doc on show (or unpin it, if it is pinned)
+      //   @pin           pin the open chat's doc on show to the sidebar (or unpin it, if it is pinned)
       //   @docedit <text>  save <text> as the open chat's first document, as typing in its tab does
       //   @planedit <text>  add a line to the next plan before it is auto-approved
       //   @plancomment <quote>|<text>  comment <text> on <quote> in the next plan, before
@@ -676,7 +677,7 @@
             shown: document.querySelector<HTMLElement>(".panel")?.innerText.slice(0, 1500) ?? null,
           },
           docs: current.docs.map((d) => ({ path: d.path, closed: !!d.closed, label: current.docLabel(d.path) })),
-          pinned: current.pinned.map((d) => d.path),
+          pinned: pins.list.map((d) => d.path),
           plans: current.items.filter((item) => item.type === "approval" && item.approval === "plan").map((item) => ({ ...item })),
           terminal: termReport,
           browser: {
