@@ -1,6 +1,6 @@
 [package]
 name = "tilde"
-version = "0.10.0"
+version = "0.11.0"
 description = "A light desktop app for Claude Code"
 edition = "2024"
 
