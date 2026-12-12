@@ -22,6 +22,7 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 - **Four CLIs, existing logins:** Connect **Claude Code**, **Codex**, **Antigravity**, and **Cursor** in Settings using the CLI subscriptions already signed in on your machine.
 - **Mid-chat agent switching:** Switch to any agent from the model menu mid-thread. Tilde carries the conversation history forward so the next agent picks up where the previous one left off.
 - **Model, effort, and native plan approval:** Per-chat model and effort controls plus native plan mode and plan approval cards (`Approve` / `Keep planning`) across all agents.
+- **Cursor usage and context meter:** Cursor's usage limits show in Settings (Mac), and Cursor chats show how full their context is. `/compact` in a Cursor chat sums it up and carries on in a fresh conversation that starts from the summary.
 - **Message queueing and automatic idle pause:** Send follow-ups while an agent is still working (`queued`), and step away without wasting RAM. Idle sessions shut down their background process automatically and resume transparently on your next message.
 
 ### Context, docs, & memory
@@ -33,7 +34,7 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 
 ### Inline comments
 - **Comment directly on plans, docs, replies, and diffs:** Highlight any passage in a plan, side-panel markdown doc, the latest agent reply, or uncommitted diff lines (or press `Cmd+Enter` on a selection) to attach a comment right on the text.
-- **Batched delivery with exact quotes:** Comments collect in a collapsible dock at the foot of the composer, plan bar, or Changes view and send together on your next turn with their exact quoted passages.
+- **Batched delivery with exact quotes:** Comments collect in a collapsible dock at the foot of the composer, plan bar, or Changes view, can be edited in place, and send together on your next turn with their exact quoted passages.
 
 ### Changes view (diff viewer & editor)
 - **Side panel or full screen:** Review changes beside the chat (stacked or one file at a time, chosen per size in Settings) or expand to full screen with a resizable file tree and unified/split toggle.
@@ -46,7 +47,7 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 - **Instant setup without disk bloat:** New and restored worktrees clone git-ignored build folders, packages, and local secrets from the main repo using copy-on-write, so builds stay fast without duplicating gigabytes on disk.
 - **In-app git actions:** Commit, sync (fetch, merge upstream, push), open a PR, merge, and pull main directly from Chat Info with a next-step button and action menu. Tilde runs git and `gh` itself while you write the commit messages and PR details.
 - **Live PR tracking:** Branch status glyphs in the sidebar and PR badges in the footer track open, draft, merged, and closed GitHub pull requests, even on tasks split across multiple PRs.
-- **Automatic cleanup and 30-day trash:** Idle worktrees stow uncommitted changes into a hidden git ref after 14 days and restore cleanly on the next message. Merged PRs remove the worktree and branch automatically, keeping your disk clean and Tilde's footprint small.
+- **Automatic cleanup and 30-day trash:** Idle worktrees stow uncommitted changes into a hidden git ref after 14 days and restore cleanly on the next message. Merged PRs remove the worktree and branch automatically once a wait you choose in Settings > Workspace passes (right away, 4 hours, 1 day, or 1 week), keeping your disk clean and Tilde's footprint small.
 
 ### Embedded terminal & side-panel browser
 - **Project-scoped terminal:** Real login shell tabs shared across the project, with options to open tabs in the main checkout or the active chat's worktree. Agents can open new tabs (e.g., for dev servers) and read terminal output directly.
@@ -60,9 +61,11 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 
 ### Workspace & UI
 - **Light native footprint:** Built with Tauri 2 instead of Electron so the app stays small on memory and responsive across long sessions.
-- **Quiet terminal interface:** A calm, terminal-inspired UI organizes settings by category (Appearance, Providers, Usage, Workspace, Trash) and folds low-frequency controls away so your workspace stays uncluttered.
-- **Fast in-page search:** `Cmd+F` searches across chat threads, docs, diffs, and the file editor.
-- **Images as text tokens:** Pasted, dropped, or tool-returned images stay clean as `[image N]` tokens in chat and open in a full-space viewer (fit-to-window or actual pixels) on click.
+- **Mac menu bar alerts:** Chats waiting on you (a plan, a question, or an approval) appear in the menu bar, and a quick-act dropdown lets you answer without opening the window. Your app stays in front after you answer, and the popup can show while Tilde is in front (a setting).
+- **Quiet terminal interface:** A calm, terminal-inspired UI organizes settings by category (Appearance, Providers, Workspace, Labs, Trash) and folds low-frequency controls away so your workspace stays uncluttered.
+- **Labs:** Experimental switches in Settings. Currently includes universal yolo mode, which works across all agents (per chat, off by default).
+- **Fast in-page search:** `Cmd+F` searches across chat threads, docs, diffs, the file editor, and tables.
+- **Images as text tokens:** Pasted, dropped, or tool-returned images stay clean as `[image N]` tokens in chat and open in a full-space viewer (fit-to-window or actual pixels) on click. Web images in chat open in the same viewer.
 - **Themes, persistent icon, and layout controls:** 20 built-in themes, 3 font sizes, a customizable app icon (kept in the macOS Dock even while closed), and a resizable side panel that drags smoothly into full-screen or collapses cleanly.
 
 ## Architecture
