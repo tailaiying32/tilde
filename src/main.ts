@@ -2,6 +2,7 @@ import { mount } from "svelte";
 import App from "./App.svelte";
 import MenubarApp from "./lib/menubar/MenubarApp.svelte";
 import { logUi } from "./lib/ipc";
+import { watchLoops } from "./lib/loopWatch";
 
 const isMenubar = new URLSearchParams(window.location.search).get("window") === "menubar";
 
@@ -21,8 +22,11 @@ if (!isMenubar) {
   }
 }
 
-// Errors in the window's own code go to the app's log file.
-addEventListener("error", (e) => logUi("error", `${e.message} (${e.filename}:${e.lineno})`));
-addEventListener("unhandledrejection", (e) => logUi("error", `unhandled: ${e.reason?.stack ?? String(e.reason)}`));
+// Errors in the window's own code go to the app's log file, the menu bar
+// popup's marked as its own.
+const from = isMenubar ? "menubar: " : "";
+addEventListener("error", (e) => logUi("error", `${from}${e.message} (${e.filename}:${e.lineno})`));
+addEventListener("unhandledrejection", (e) => logUi("error", `${from}unhandled: ${e.reason?.stack ?? String(e.reason)}`));
+watchLoops(isMenubar ? "menubar" : "main");
 
 mount(isMenubar ? MenubarApp : App, { target: document.getElementById("app")! });
