@@ -67,6 +67,9 @@ function titleLine(state: EditorState): number {
 const hide = Decoration.replace({});
 const mark = (cls: string) => Decoration.mark({ class: cls });
 const line = (cls: string) => Decoration.line({ class: cls });
+// Code and web addresses aren't words: no spelling marks on them.
+const noSpelling = { spellcheck: "false" };
+const unchecked = (cls: string) => Decoration.mark({ class: cls, attributes: noSpelling });
 
 /** A horizontal divider (`---`) drawn when the cursor isn't on its line. */
 class HrWidget extends WidgetType {
@@ -183,7 +186,11 @@ function decorate(view: EditorView): DecorationSet {
             out.push(mark("cm-md-strike").range(node.from, node.to));
             return;
           case "InlineCode":
-            out.push(mark("cm-md-code").range(node.from, node.to));
+            out.push(unchecked("cm-md-code").range(node.from, node.to));
+            return;
+          case "URL":
+            // A bare or <…> address; a link's own address is handled with the link.
+            out.push(unchecked("").range(node.from, node.to));
             return;
           case "EmphasisMark":
           case "StrikethroughMark":
@@ -210,7 +217,7 @@ function decorate(view: EditorView): DecorationSet {
             if (touched(view, node.from, node.to)) {
               out.push(mark("cm-md-mark").range(node.from, labelFrom));
               if (labelTo > labelFrom) out.push(mark("cm-md-linktext").range(labelFrom, labelTo));
-              out.push(mark("cm-md-mark").range(labelTo, node.to));
+              out.push(unchecked("cm-md-mark").range(labelTo, node.to));
             } else {
               // Shown as a link: the panel's click handler follows it.
               const href = url ? doc.sliceString(url.from, url.to) : "";
@@ -272,10 +279,12 @@ function decorate(view: EditorView): DecorationSet {
             }
             return;
           }
-          case "FencedCode": {
+          case "FencedCode":
+          case "CodeBlock": {
+            const look = node.name === "FencedCode" ? "cm-md-codeblock" : undefined;
             for (let pos = node.from; pos <= node.to; ) {
               const l = doc.lineAt(pos);
-              out.push(line("cm-md-codeblock").range(l.from));
+              out.push(Decoration.line({ class: look, attributes: noSpelling }).range(l.from));
               pos = l.to + 1;
             }
             return;
@@ -970,6 +979,9 @@ export function createLiveMarkdown(host: HTMLElement, options: LiveOptions): Edi
         ),
         markdownSupport,
         EditorView.lineWrapping,
+        // CodeMirror turns the system's spelling check off; docs are prose, so
+        // misspelt words get the usual red underline. Autocorrect stays off.
+        EditorView.contentAttributes.of({ spellcheck: "true" }),
         placeholderText(options.placeholder ?? ""),
         livePreview,
         blockPreview,
