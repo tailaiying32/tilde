@@ -1917,8 +1917,30 @@ const EDIT_KEYS: [(&str, &str); 3] = [
     ("edit-find", "find"),
 ];
 
+/// Turns on the Mac's spell check while typing for the app's web views (a
+/// plain web view leaves it off; Safari turns it on), so docs show misspelt
+/// words with the red underline. Automatic correction stays off: a doc holds
+/// exactly what was typed. These are defaults, so a choice made in the
+/// right-click Spelling menu still wins. Must run before any web view exists.
+#[cfg(target_os = "macos")]
+fn spell_check_while_typing() {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    use objc2_foundation::{NSDictionary, NSNumber, NSString};
+    let on = NSString::from_str("WebContinuousSpellCheckingEnabled");
+    let fix = NSString::from_str("WebAutomaticSpellingCorrectionEnabled");
+    let (yes, no) = (NSNumber::new_bool(true), NSNumber::new_bool(false));
+    let defaults = NSDictionary::from_slices(&[&*on, &*fix], &[&*yes, &*no]);
+    unsafe {
+        let user: *mut AnyObject = msg_send![objc2::class!(NSUserDefaults), standardUserDefaults];
+        let _: () = msg_send![user, registerDefaults: &*defaults];
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    spell_check_while_typing();
     // The window's saved settings stay in the folder made before the rename
     // (the identifier, and with it the web view's folder, changed). WebView2
     // reads this before the folder it is handed. One set by hand wins.
