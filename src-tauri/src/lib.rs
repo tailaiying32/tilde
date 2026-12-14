@@ -673,6 +673,24 @@ async fn side_end(state: State<'_, AppState>, side_id: String) -> Result<(), Str
     Ok(())
 }
 
+/// Moves a side chat to the sidebar: it becomes a chat of its own, whose ID
+/// comes back. `go_on`: its agent asked for this, so it carries on at once.
+#[tauri::command]
+async fn side_move(
+    state: State<'_, AppState>,
+    side_id: String,
+    project_path: String,
+    go_on: bool,
+) -> Result<String, String> {
+    state.sessions.adopt_side(&state.side, &side_id, Path::new(&project_path), go_on).await
+}
+
+/// The user's "not now" to a side chat's agent asking to become a chat.
+#[tauri::command]
+fn side_decline_move(state: State<'_, AppState>, side_id: String, request_id: String) -> Result<(), String> {
+    state.side.decline_move(&side_id, &request_id)
+}
+
 /// A fresh window: end the side chats an earlier one left running.
 #[tauri::command]
 async fn side_end_all(state: State<'_, AppState>) -> Result<(), String> {
@@ -2328,6 +2346,8 @@ pub fn run() {
             side_withdraw_message,
             side_interrupt,
             side_end,
+            side_move,
+            side_decline_move,
             side_end_all,
             close_session,
             read_doc,

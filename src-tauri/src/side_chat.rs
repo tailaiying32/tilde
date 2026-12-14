@@ -14,19 +14,26 @@
 //! one (a test build on the same data folder) never deletes the first's. If a
 //! side chat's copy is gone anyway, asking it again fails with [`GONE`] and
 //! the window moves the question to a new side chat.
+//! A side chat can be moved to the sidebar, where it becomes a chat of its
+//! own (`take`, then `SessionManager::adopt_side`): its copy is that chat's
+//! session from then on, and what it said, kept here in memory until then,
+//! is that chat's history. The user can do that at any time; the agent asks
+//! for it, with the app's `tilde_side` tool, when it is asked for work that
+//! needs changing files or running commands.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::agent::{AgentAdapter, Agents, AppTools, CLAUDE, EventSink, RunningAgent, SideCopy, SideOptions, SpawnOptions};
 #[cfg(test)]
 use crate::agent::ImagePayload;
-use crate::events::{AgentEvent, Envelope, SessionState};
+use crate::events::{AgentEvent, Block, Decision, Envelope, SessionState};
 use crate::home::Home;
 use crate::notes::Notes;
 use crate::sessions::{Out, configured_idle, chat_folder_for, project_docs_for};
@@ -47,6 +54,73 @@ pub const GONE: &str = "side chat gone";
 const COPIES: &str = "side_copies";
 /// Shown in a side chat that couldn't copy its chat and reads it instead.
 const READS_INSTEAD: &str = "Couldn't copy the chat into this side chat, so it reads the chat first.";
+/// How long a side chat's process gets to end before it becomes a chat. A
+/// stopped process is killed after 5 seconds.
+const STOP_WAIT: Duration = Duration::from_secs(10);
+
+/// The app's tool group for every side chat: asking to become a chat of its own.
+pub const SERVER: &str = "tilde_side";
+const TOOL: &str = "move";
+/// The name the window sees the call by, for every agent.
+pub const CALL_NAME: &str = "mcp__tilde_side__move";
+/// When to use it, in the instructions.
+const WHEN: &str = "This side chat can't change files or run commands, but a chat of its own can. When the \
+user asks for work that needs either (creating, editing or deleting a file, running something, committing), \
+don't refuse and don't attempt it: call the move tool of the tilde_side server, which asks the user to move \
+this side chat into a chat of its own, then end your turn with one line saying you asked. Never call it for \
+a question you can answer by reading.";
+/// The tool's own description, with the same rule (Cursor hears the
+/// instructions only when a conversation starts).
+const DESCRIPTION: &str = "Ask the user to move this read-only side chat into a chat of its own, where you \
+can change files and run commands. Use it when the user asks for work that needs either, never for a \
+question you can answer by reading. The user approves or declines.";
+/// What the call returns once the question is on screen. It returns at once,
+/// like the worktree tool: Cursor gives up on a tool call after 60 seconds.
+const WAITING: &str = "The user is being asked whether to move this side chat into a chat of its own. End \
+your turn now. If they agree you'll be told, and can do the work then.";
+const ASKED_ALREADY: &str = "The user is already being asked about moving this side chat. End your turn now.";
+/// Told with the user's next message after they chose to stay.
+const DECLINED: &str = "The user chose to keep this as a side chat, so nothing here can change files or run \
+commands. Answer in words.";
+/// Told with the message the user wrote instead of answering.
+const WROTE_INSTEAD: &str = "The user sent the message below instead of answering whether to move this \
+side chat. It is still a side chat: go by the message, and ask again only if it still needs changes.";
+
+/// What a side chat hands over when it becomes a chat of its own.
+#[derive(Debug)]
+pub struct Taken {
+    /// The agent it ran on.
+    pub agent: String,
+    /// Its own session with that agent: the new chat's from now on.
+    pub agent_session_id: String,
+    /// Its written title, if it got one.
+    pub title: Option<String>,
+    /// Its first question.
+    pub first: String,
+    /// The model and effort it was last asked with, if any were picked.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// What was said in it, as a chat's saved history holds it.
+    pub log: Vec<AgentEvent>,
+}
+
+fn tools() -> Value {
+    json!([{
+        "name": TOOL,
+        "description": DESCRIPTION,
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "reason": {
+                    "type": "string",
+                    "description": "What you would do there, in under ten words. Shown to the user.",
+                },
+            },
+        },
+        // As with the worktree tool: Claude Code otherwise defers it.
+        "_meta": { "anthropic/alwaysLoad": true },
+    }])
+}
 
 /// The earlier-chats tool for a side chat that reads its chat: given the
 /// chat's ID and project folder.
@@ -113,6 +187,27 @@ struct Side {
     titled: bool,
     /// A title request is running in the background.
     titling: bool,
+    /// The written title.
+    title: Option<String>,
+    /// Its first question, and the model and effort it was last asked with.
+    first: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    /// A turn is in progress.
+    busy: bool,
+    /// What was said in it, as a chat's saved history would hold it: kept so
+    /// it can become a chat of its own (`take`).
+    log: Vec<AgentEvent>,
+    /// The agent's request to become a chat of its own, while it waits for
+    /// the user: the ID naming the question on screen.
+    ask: Option<String>,
+    /// The move tool's latest call, until its question goes on screen, so
+    /// the side chat can fold the call under the question.
+    move_tool_id: Option<String>,
+    /// Something to tell the agent with the user's next message.
+    note: Option<&'static str>,
+    /// It is becoming a chat of its own: no more questions here.
+    moving: bool,
 }
 
 struct Inner {
@@ -137,6 +232,7 @@ struct Inner {
     /// Fixed idle time for tests. None = the chats' setting.
     idle: Option<Option<Duration>>,
     forget_after: Duration,
+    stop_wait: Duration,
 }
 
 #[derive(Clone)]
@@ -161,6 +257,7 @@ impl SideChats {
             copies_file: dir.join(format!("{COPIES}-{pid}.json")),
             idle: None,
             forget_after: FORGET_AFTER,
+            stop_wait: STOP_WAIT,
         }));
         chats.sweep(dir, pid);
         chats
@@ -198,8 +295,11 @@ impl SideChats {
             .or_else(|| agent.filter(|a| crate::agent::ALL.contains(a)).map(str::to_string))
             .unwrap_or_else(|| CLAUDE.to_string());
         let (adapter, binary) = self.0.agents.get(&agent_id)?;
-        let (live, run, own_id, start_title) = {
+        let (live, run, own_id, start_title, skipped, note) = {
             let mut sides = self.0.sides.lock().unwrap();
+            if sides.get(side_id).is_some_and(|s| s.moving) {
+                return Err("This side chat is moving to a chat of its own".to_string());
+            }
             let side = sides.entry(side_id.to_string()).or_default();
             side.agent_id.get_or_insert_with(|| agent_id.clone());
             side.round += 1;
@@ -210,13 +310,37 @@ impl SideChats {
             if start_title {
                 side.titling = true;
             }
-            (side.agent.clone(), side.run, side.agent_session_id.clone(), start_title)
+            side.first.get_or_insert_with(|| text.to_string());
+            if model.is_some() {
+                side.model = model.clone();
+            }
+            if effort.is_some() {
+                side.effort = effort.clone();
+            }
+            // A message instead of an answer closes the question to move.
+            let skipped = side.ask.take();
+            let note = if skipped.is_some() { Some(WROTE_INSTEAD) } else { side.note.take() };
+            (side.agent.clone(), side.run, side.agent_session_id.clone(), start_title, skipped, note)
         };
         if start_title {
             self.write_title(side_id, adapter.clone(), binary.clone(), text);
         }
+        if let Some(card) = skipped {
+            (self.0.out)(Envelope {
+                session_id: side_id.to_string(),
+                event: AgentEvent::ApprovalAnswered {
+                    request_id: card,
+                    decision: Decision::Deny,
+                    answers: None,
+                },
+            });
+        }
 
-        let mut text = text.to_string();
+        let asked = text;
+        let mut text = match note {
+            Some(note) => format!("(From the app, not the user: {note})\n\n{text}"),
+            None => text.to_string(),
+        };
         let agent = match live {
             Some(agent) => agent,
             None => {
@@ -249,7 +373,8 @@ impl SideChats {
                     Start::Copied(copy) => (Some(copy), SideOptions { fork_from: None, first: true }, false),
                     Start::Fresh { read } => (None, SideOptions { fork_from: None, first: true }, read),
                 };
-                let mut tools = Vec::new();
+                // Every side chat can ask to become a chat of its own.
+                let mut tools = vec![self.move_tools(side_id)];
                 if read {
                     if let Some(chat_tools) = self.0.chat_tools.lock().unwrap().clone() {
                         tools.push(chat_tools(chat_id, &project_path.to_string_lossy()));
@@ -278,6 +403,7 @@ impl SideChats {
                         memory: self.0.notes.project_memory(chat_id),
                         preferences: self.0.notes.preferences(),
                         env: Vec::new(),
+                        retell: false,
                     },
                     self.sink(side_id, run),
                 )?);
@@ -293,8 +419,153 @@ impl SideChats {
                 agent
             }
         };
+        // Kept as a chat's history would hold it, in case this becomes one.
+        if let Some(side) = self.0.sides.lock().unwrap().get_mut(side_id).filter(|s| s.run == run) {
+            side.busy = true;
+            side.log.push(AgentEvent::UserMessage {
+                text: asked.to_string(),
+                id: Some(message_id.to_string()),
+                images: Vec::new(),
+            });
+        }
         // Pictures are for the main chat; a side question is words only.
         agent.send_user_message(&text, &[], message_id)
+    }
+
+    /// The tool group every side chat gets: asking to become a chat of its own.
+    fn move_tools(&self, side_id: &str) -> AppTools {
+        let chats = self.clone();
+        let id = side_id.to_string();
+        AppTools {
+            server: SERVER,
+            instruction: WHEN.to_string(),
+            list: tools(),
+            call: Arc::new(move |tool, args| {
+                let chats = chats.clone();
+                let id = id.clone();
+                Box::pin(async move {
+                    if tool != TOOL {
+                        return Err(format!("Unknown tool: {tool}"));
+                    }
+                    let text = chats.ask_move(&id, &args);
+                    Ok(vec![json!({ "type": "text", "text": text })])
+                })
+            }),
+        }
+    }
+
+    /// The agent asks to become a chat of its own. The question goes on
+    /// screen and the call returns at once.
+    fn ask_move(&self, side_id: &str, args: &Value) -> String {
+        let reason = args["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned);
+        let (card, tool_id) = {
+            let mut sides = self.0.sides.lock().unwrap();
+            let Some(side) = sides.get_mut(side_id).filter(|s| !s.moving) else {
+                return "This side chat has ended.".to_string();
+            };
+            if side.ask.is_some() {
+                return ASKED_ALREADY.to_string();
+            }
+            let card = uuid::Uuid::new_v4().to_string();
+            side.ask = Some(card.clone());
+            (card, side.move_tool_id.take())
+        };
+        (self.0.out)(Envelope {
+            session_id: side_id.to_string(),
+            event: AgentEvent::SideMoveAsk {
+                request_id: card,
+                tool_id,
+                reason,
+            },
+        });
+        WAITING.to_string()
+    }
+
+    /// The user chose to keep it a side chat: the question closes, and the
+    /// agent hears of it with their next message.
+    pub fn decline_move(&self, side_id: &str, request_id: &str) -> Result<(), String> {
+        {
+            let mut sides = self.0.sides.lock().unwrap();
+            let side = sides
+                .get_mut(side_id)
+                .filter(|s| s.ask.as_deref() == Some(request_id))
+                .ok_or("This question is no longer waiting for an answer")?;
+            side.ask = None;
+            side.note = Some(DECLINED);
+        }
+        (self.0.out)(Envelope {
+            session_id: side_id.to_string(),
+            event: AgentEvent::ApprovalAnswered {
+                request_id: request_id.to_string(),
+                decision: Decision::Deny,
+                answers: None,
+            },
+        });
+        Ok(())
+    }
+
+    /// Takes a side chat out of here so it can become a chat of its own: its
+    /// process is stopped (a turn under way is cut short) and it is
+    /// forgotten, but its copy is kept, off the list of copies to delete.
+    /// One that has no session of its own yet has nothing to hand over.
+    pub async fn take(&self, side_id: &str) -> Result<Taken, String> {
+        let (agent, busy) = {
+            let mut sides = self.0.sides.lock().unwrap();
+            let side = sides.get_mut(side_id).ok_or("This side chat has ended")?;
+            if side.moving {
+                return Err("This side chat is already moving".to_string());
+            }
+            let Some(own) = &side.agent_session_id else {
+                return Err(if side.agent.is_some() {
+                    "This side chat is still starting. Try again in a moment.".to_string()
+                } else {
+                    "Ask this side chat something first: there is nothing to move yet.".to_string()
+                });
+            };
+            // Its copy was deleted while it sat idle: a chat made of it couldn't go on.
+            let agent_id = side.agent_id.as_deref().unwrap_or(CLAUDE);
+            if side.agent.is_none() && self.0.agents.adapter(agent_id).is_some_and(|a| !a.has_session(own)) {
+                return Err("This side chat's saved conversation is gone, so it can't be moved.".to_string());
+            }
+            side.moving = true;
+            (side.agent.clone(), side.busy)
+        };
+        if let Some(agent) = agent {
+            if busy {
+                let _ = agent.interrupt();
+            }
+            agent.stop();
+            // Its session is resumed by the new chat: wait until it is done writing it.
+            let until = Instant::now() + self.0.stop_wait;
+            loop {
+                let ended = self.0.sides.lock().unwrap().get(side_id).is_none_or(|s| s.agent.is_none());
+                if ended || Instant::now() >= until {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        let mut side = self.0.sides.lock().unwrap().remove(side_id).ok_or("This side chat has ended")?;
+        let agent = side.agent_id.take().unwrap_or_else(|| CLAUDE.to_string());
+        let agent_session_id = side.agent_session_id.take().ok_or("This side chat has ended")?;
+        self.disown(&agent, &agent_session_id);
+        if side.busy {
+            side.log.push(AgentEvent::Interrupted);
+        }
+        Ok(Taken {
+            agent,
+            agent_session_id,
+            title: side.title,
+            first: side.first.unwrap_or_default(),
+            model: side.model,
+            effort: side.effort,
+            log: side.log,
+        })
+    }
+
+    /// Deletes the copy of a side chat that was taken but couldn't be made a chat.
+    pub fn discard(&self, taken: &Taken) {
+        self.forget(&taken.agent, &taken.agent_session_id);
     }
 
     /// How a side chat's first process gets its copy of the chat `fork_from`
@@ -362,6 +633,7 @@ impl SideChats {
                         match title {
                             Ok(Ok(title)) => {
                                 side.titled = true;
+                                side.title = Some(title.clone());
                                 Some(title)
                             }
                             _ => None,
@@ -556,6 +828,14 @@ impl SideChats {
         self.save_copies(&copies);
     }
 
+    /// Takes a copy off the list of copies to delete, keeping it: it is a
+    /// chat's session now.
+    fn disown(&self, agent: &str, id: &str) {
+        let mut copies = self.0.copies.lock().unwrap();
+        copies.retain(|c| !(c.agent == agent && c.id == id));
+        self.save_copies(&copies);
+    }
+
     fn forget_later(&self, agent: String, id: String, wait: Duration) {
         let chats = self.clone();
         tokio::spawn(async move {
@@ -603,21 +883,39 @@ impl SideChats {
                         drop(sides);
                         chats.remember_copy(&agent, &copy);
                     }
-                    AgentEvent::TitleChanged { .. } => {
+                    AgentEvent::TitleChanged { title } => {
                         side.titled = true;
+                        side.title = Some(title.clone());
                     }
                     AgentEvent::Status {
                         state: SessionState::Exited,
                     } => side.agent = None,
                     AgentEvent::TurnEnded { .. } => {
+                        side.busy = false;
                         let round = side.round;
                         drop(sides);
                         chats.close_when_idle(&id, run, round);
                     }
+                    AgentEvent::AssistantBlock {
+                        block: Block::ToolCall { tool_id, name, .. },
+                        parent_tool_id: None,
+                        ..
+                    }
+                    | AgentEvent::ToolInput {
+                        tool_id,
+                        name,
+                        parent_tool_id: None,
+                        ..
+                    } if name == CALL_NAME => side.move_tool_id = Some(tool_id.clone()),
                     _ => {}
                 }
             }
             event.cap_tool_result(TOOL_RESULT_MAX_CHARS);
+            if event.is_saved() {
+                if let Some(side) = chats.0.sides.lock().unwrap().get_mut(&id).filter(|s| s.run == run) {
+                    side.log.push(event.clone());
+                }
+            }
             (chats.0.out)(Envelope {
                 session_id: id.clone(),
                 event,
@@ -709,6 +1007,8 @@ mod tests {
         spawns: Mutex<Vec<(Option<String>, Option<String>)>>,
         /// Each start: whether it was the side chat's first, and its app tool servers.
         starts: Mutex<Vec<(bool, Vec<String>)>>,
+        /// The latest start's app tools.
+        tools: Mutex<Vec<AppTools>>,
         sinks: Mutex<Vec<EventSink>>,
         told: Arc<Mutex<Vec<String>>>,
         forgotten: Mutex<Vec<String>>,
@@ -731,6 +1031,7 @@ mod tests {
                 copy_fails: false,
                 spawns: Mutex::default(),
                 starts: Mutex::default(),
+                tools: Mutex::default(),
                 sinks: Mutex::default(),
                 told: Arc::default(),
                 forgotten: Mutex::default(),
@@ -787,6 +1088,9 @@ mod tests {
         }
         fn stop(&self) {
             self.told.lock().unwrap().push("stop".into());
+            (self.sink)(AgentEvent::Status {
+                state: SessionState::Exited,
+            });
         }
     }
 
@@ -796,6 +1100,7 @@ mod tests {
             self.spawns.lock().unwrap().push((opts.resume_id, side.fork_from));
             let tools = opts.tools.iter().map(|t| t.server.to_string()).collect();
             self.starts.lock().unwrap().push((side.first, tools));
+            *self.tools.lock().unwrap() = opts.tools.clone();
             self.sinks.lock().unwrap().push(sink.clone());
             Ok(Box::new(FakeAgent {
                 sink,
@@ -869,6 +1174,7 @@ mod tests {
         let inner = Arc::get_mut(&mut chats.0).unwrap();
         inner.idle = Some(idle);
         inner.forget_after = Duration::from_millis(10);
+        inner.stop_wait = Duration::from_millis(200);
         Rig { fake, chats, seen, dir }
     }
 
@@ -1216,7 +1522,7 @@ mod tests {
         rig.ask("why?");
         // Its own session from the start: nothing for the agent to fork.
         assert_eq!(*rig.fake.spawns.lock().unwrap(), vec![(Some("copy-of-main-1".into()), None)]);
-        assert_eq!(rig.fake.starts.lock().unwrap()[0], (true, Vec::new()));
+        assert_eq!(rig.fake.starts.lock().unwrap()[0], (true, vec![SERVER.to_string()]));
         rig.answers("copy-of-main-1");
         assert_eq!(rig.told(), vec!["say why?"]);
         rig.chats.end("c1#side-a");
@@ -1249,7 +1555,10 @@ mod tests {
         rig.chats.set_chat_tools(tools);
         rig.ask("why?");
         assert_eq!(*rig.fake.spawns.lock().unwrap(), vec![(None, None)]);
-        assert_eq!(rig.fake.starts.lock().unwrap()[0], (true, vec![crate::chats::SERVER.to_string()]));
+        assert_eq!(
+            rig.fake.starts.lock().unwrap()[0],
+            (true, vec![SERVER.to_string(), crate::chats::SERVER.to_string()])
+        );
         let told = rig.told();
         assert!(told[0].starts_with("say (From the app, not the user: This is a side chat about chat c1"), "{told:?}");
         assert!(told[0].ends_with("\n\nwhy?"));
@@ -1303,5 +1612,150 @@ mod tests {
         assert_eq!(codex.spawns.lock().unwrap()[2], (Some("fork-1".into()), None));
         assert!(claude.spawns.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Calls the move tool as the latest process's agent would.
+    async fn asks_to_move(rig: &Rig, reason: &str) -> String {
+        let tools = rig.fake.tools.lock().unwrap().iter().find(|t| t.server == SERVER).cloned().expect("the move tool");
+        let said = (tools.call)(TOOL.to_string(), json!({ "reason": reason })).await.unwrap();
+        said[0]["text"].as_str().unwrap().to_string()
+    }
+
+    fn events(rig: &Rig) -> Vec<AgentEvent> {
+        rig.seen.lock().unwrap().iter().map(|e| e.event.clone()).collect()
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_taken_hands_over_its_copy_and_what_was_said() {
+        let rig = rig(None);
+        rig.ask("why?");
+        rig.answers("side-1");
+        // Its title is written in the background.
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        rig.ask("and then?");
+
+        // Taken mid-turn: the turn is cut short and the process stopped.
+        let taken = rig.chats.take("c1#side-a").await.unwrap();
+        assert_eq!(taken.agent, CLAUDE);
+        assert_eq!(taken.agent_session_id, "side-1");
+        assert_eq!(taken.first, "why?");
+        assert_eq!(taken.title.as_deref(), Some("About why?"));
+        let said: Vec<String> = taken
+            .log
+            .iter()
+            .map(|e| match e {
+                AgentEvent::UserMessage { text, .. } => format!("user {text}"),
+                AgentEvent::SessionStarted { .. } => "started".into(),
+                AgentEvent::TurnEnded { .. } => "ended".into(),
+                AgentEvent::Interrupted => "stopped".into(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(said, ["user why?", "started", "ended", "user and then?", "stopped"]);
+        assert_eq!(rig.told(), ["say why?", "say and then?", "interrupt", "stop"]);
+
+        // The copy is a chat's session now: never deleted, and off the list.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(forgotten(&rig).is_empty());
+        rig.chats.shutdown();
+        assert!(forgotten(&rig).is_empty());
+        let listed = std::fs::read_to_string(rig.dir.join(format!("{COPIES}-{}.json", std::process::id()))).unwrap();
+        assert_eq!(listed, "[]");
+
+        // The side chat is gone: its id starts over as a new one.
+        rig.ask("again?");
+        assert_eq!(rig.fake.spawns.lock().unwrap().last().unwrap(), &(Some("main-1".into()), Some("main-1".into())));
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_with_no_copy_yet_has_nothing_to_hand_over() {
+        let rig = rig(None);
+        assert_eq!(rig.chats.take("c1#side-a").await.unwrap_err(), "This side chat has ended");
+        // Asked, but its agent hasn't named its session yet.
+        rig.ask("why?");
+        let err = rig.chats.take("c1#side-a").await.unwrap_err();
+        assert!(err.contains("still starting"), "{err}");
+        // It stays usable, and can be taken once it has one.
+        rig.answers("side-1");
+        assert_eq!(rig.chats.take("c1#side-a").await.unwrap().agent_session_id, "side-1");
+        // No questions while it moves, or after.
+        assert!(rig.chats.take("c1#side-a").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_whose_copy_is_gone_cant_be_taken() {
+        let rig = rig(Some(Duration::from_millis(20)));
+        rig.ask("why?");
+        rig.answers("side-1");
+        // Closed for being idle, then its copy deleted behind Tilde's back.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        rig.fake.missing.lock().unwrap().push("side-1".into());
+        let err = rig.chats.take("c1#side-a").await.unwrap_err();
+        assert!(err.contains("gone"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_couldnt_become_a_chat_is_deleted() {
+        let rig = rig(None);
+        rig.ask("why?");
+        rig.answers("side-1");
+        let taken = rig.chats.take("c1#side-a").await.unwrap();
+        rig.chats.discard(&taken);
+        assert_eq!(forgotten(&rig), vec!["side-1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn the_agent_asks_to_become_a_chat_and_the_user_may_decline() {
+        let rig = rig(None);
+        rig.ask("fix the typo");
+        let sink = rig.fake.sinks.lock().unwrap().last().unwrap().clone();
+        sink(AgentEvent::AssistantBlock {
+            message_id: "a1".into(),
+            block: Block::ToolCall { tool_id: "t1".into(), name: CALL_NAME.into(), input: json!({}) },
+            parent_tool_id: None,
+        });
+        let said = asks_to_move(&rig, " fix the typo in README ").await;
+        assert_eq!(said, WAITING);
+        let ask = events(&rig)
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::SideMoveAsk { request_id, tool_id, reason } => Some((request_id, tool_id, reason)),
+                _ => None,
+            })
+            .expect("the question");
+        assert_eq!((ask.1.as_deref(), ask.2.as_deref()), (Some("t1"), Some("fix the typo in README")));
+        // Asked again while it waits: no second question.
+        assert_eq!(asks_to_move(&rig, "again").await, ASKED_ALREADY);
+        rig.answers("side-1");
+
+        // "Not now": the question closes, and the agent hears with the next message.
+        assert!(rig.chats.decline_move("c1#side-a", "other").is_err());
+        rig.chats.decline_move("c1#side-a", &ask.0).unwrap();
+        let closed = AgentEvent::ApprovalAnswered { request_id: ask.0.clone(), decision: Decision::Deny, answers: None };
+        assert!(events(&rig).contains(&closed));
+        assert!(rig.chats.decline_move("c1#side-a", &ask.0).is_err());
+        rig.ask("then just explain it");
+        assert_eq!(rig.told().last().unwrap(), &format!("say (From the app, not the user: {DECLINED})\n\nthen just explain it"));
+        rig.ask("thanks");
+        assert_eq!(rig.told().last().unwrap(), "say thanks");
+
+        // The question isn't part of what a chat made from it would hold.
+        let taken = rig.chats.take("c1#side-a").await.unwrap();
+        assert!(!taken.log.iter().any(|e| matches!(e, AgentEvent::SideMoveAsk { .. })));
+        assert!(taken.log.iter().any(|e| matches!(e, AgentEvent::UserMessage { text, .. } if text == "then just explain it")));
+    }
+
+    #[tokio::test]
+    async fn a_message_instead_of_an_answer_closes_the_question_to_move() {
+        let rig = rig(None);
+        rig.ask("fix the typo");
+        assert_eq!(asks_to_move(&rig, "").await, WAITING);
+        rig.answers("side-1");
+        rig.ask("no, where is it?");
+        assert_eq!(rig.told().last().unwrap(), &format!("say (From the app, not the user: {WROTE_INSTEAD})\n\nno, where is it?"));
+        let answered = events(&rig).iter().filter(|e| matches!(e, AgentEvent::ApprovalAnswered { decision: Decision::Deny, .. })).count();
+        assert_eq!(answered, 1);
+        // It may ask again later.
+        assert_eq!(asks_to_move(&rig, "").await, WAITING);
     }
 }

@@ -6,16 +6,24 @@
 // Tabs that move carry `data-tab` with their id; ones that stay put (the
 // plan) don't, so nothing lands before them.
 //
-// A tab that can be pinned (a doc) can also be dragged out to the sidebar's
-// pinned section; over it, the row goes back as it was, and letting go pins.
-
-import { pinDrop } from "../state/pinDrop.svelte";
+// Some tabs can also be dragged out of the row to the sidebar: a doc to its
+// pinned section, which pins it; a side chat anywhere on it, which makes it a
+// chat of its own. Over the place, the row goes back as it was, and letting
+// go there does it.
 
 /** How far the pointer goes before a press becomes a drag. */
 const START_PX = 4;
 
-/** A tab that can be dropped on the pinned section: its name under the pointer, and what dropping it does. */
-export type PinTo = { label: string; pin: () => void };
+/** Somewhere outside the row a tab can be dropped (see pinDrop and sideDrop). */
+export type DropPlace = {
+  /** Follows the pointer; whether it is over the place. */
+  track: (x: number, y: number, label: string) => boolean;
+  /** The drag ended; whether it was let go over the place. */
+  end: () => boolean;
+};
+
+/** A tab that can be dropped outside its row: its name under the pointer, where, and what dropping it does. */
+export type DropOut = { label: string; on: DropPlace; drop: () => void };
 
 export class TabDrag {
   /** The row's ids in the order shown while dragging; null otherwise. */
@@ -25,21 +33,21 @@ export class TabDrag {
 
   /**
    * On a tab's pointerdown. `ids` gives the row's ids as they are now;
-   * `done` is told where the tab ended up, if it moved. With `pinTo`, it can
-   * also be dropped on the pinned section.
+   * `done` is told where the tab ended up, if it moved. With `out`, it can
+   * also be dropped outside the row.
    */
-  start(e: PointerEvent, id: string, ids: () => string[], done: (id: string, to: number) => void, pinTo?: PinTo): void {
+  start(e: PointerEvent, id: string, ids: () => string[], done: (id: string, to: number) => void, out?: DropOut): void {
     const row = (e.currentTarget as HTMLElement).closest<HTMLElement>(".tabs");
-    if (e.button !== 0 || !row || (ids().length < 2 && !pinTo)) return;
+    if (e.button !== 0 || !row || (ids().length < 2 && !out)) return;
     const x0 = e.clientX;
     const y0 = e.clientY;
     let dragging = false;
-    /** The row as it was, put back while the tab is over the pinned section. */
+    /** The row as it was, put back while the tab is over the place outside it. */
     let initial: string[] = [];
 
     const move = (ev: PointerEvent) => {
       if (!dragging) {
-        const far = pinTo ? Math.hypot(ev.clientX - x0, ev.clientY - y0) : Math.abs(ev.clientX - x0);
+        const far = out ? Math.hypot(ev.clientX - x0, ev.clientY - y0) : Math.abs(ev.clientX - x0);
         if (far < START_PX) return;
         dragging = true;
         this.id = id;
@@ -47,7 +55,7 @@ export class TabDrag {
       }
       const order = this.order;
       if (!order) return;
-      if (pinTo && pinDrop.track(ev.clientX, ev.clientY, pinTo.label)) {
+      if (out?.on.track(ev.clientX, ev.clientY, out.label)) {
         if (order.join("\n") !== initial.join("\n")) this.order = initial;
         return;
       }
@@ -71,7 +79,7 @@ export class TabDrag {
       const order = this.order;
       this.order = null;
       this.id = null;
-      const pin = pinTo && pinDrop.end();
+      const dropped = out?.on.end();
       if (!dragging) return;
       // The click that ends a drag isn't a pick.
       const swallow = (ev: Event) => {
@@ -81,7 +89,7 @@ export class TabDrag {
       window.addEventListener("click", swallow, { capture: true, once: true });
       setTimeout(() => window.removeEventListener("click", swallow, { capture: true }));
       if (!keep || !order) return;
-      if (pin && pinTo) return pinTo.pin();
+      if (dropped && out) return out.drop();
       // A tab opened or closed meanwhile: the drag no longer fits the row.
       const now = ids();
       if (now.length !== order.length || now.some((t) => !order.includes(t))) return;

@@ -131,6 +131,11 @@ pub struct SpawnOptions {
     /// Extra environment for the agent's process, which its shell commands
     /// inherit: `TILDE_TAB_URL` for `tilde-tab` in a main chat.
     pub env: Vec<(String, String)>,
+    /// The conversation resumed (`resume_id`) was a side chat until now and
+    /// has only heard a side chat's instructions. An agent told its
+    /// instructions once, with a conversation's first message (Cursor), is
+    /// told a main chat's with this start's first message.
+    pub retell: bool,
 }
 
 /// The user's working preferences as an agent is told them: standing

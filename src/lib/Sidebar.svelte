@@ -15,6 +15,7 @@
   import { pins } from "./state/pins.svelte";
   import { isUntitled } from "./state/docTitle";
   import { pinDrop } from "./state/pinDrop.svelte";
+  import { sideDrop } from "./state/sideDrop.svelte";
 
   let { app, onsettings }: { app: AppState; onsettings: () => void } = $props();
 
@@ -547,7 +548,8 @@
   {/if}
 {/snippet}
 
-<aside>
+<!-- A side chat's tab can be dropped anywhere on it (see sideDrop). -->
+<aside data-side-drop>
   <!-- On a Mac: the strip by the window buttons drags the window, like a title bar. -->
   <div class="drag" data-tauri-drag-region></div>
   <div class="list" onscroll={closePeek}>
@@ -562,7 +564,11 @@
       {@const hidden = isFolded ? [] : own.filter((s) => !capped.includes(s))}
       {@const opened = hidden.slice(0, extra[project.id] ?? 0)}
       {@const shown = opened.length ? own.filter((s) => capped.includes(s) || opened.includes(s)) : capped}
-      <div bind:this={blocks[project.path]} class:dragging={dragging === project.path}>
+      <div
+        bind:this={blocks[project.path]}
+        class:dragging={dragging === project.path}
+        class:landing={sideDrop.over && sideDrop.project === project.path}
+      >
         <div class="row folder">
           <!-- Click folds a step; drag moves the folder among the others. The
                caret points down while open, right once folded to the name. -->
@@ -619,6 +625,13 @@
 
 {#if menu}
   <ContextMenu x={menu.x} y={menu.y} items={menu.items} onclose={() => (menu = null)} />
+{/if}
+
+<!-- A side chat's tab being dragged to the sidebar, under the pointer. -->
+{#if sideDrop.ghost}
+  <div class="ghost" style:left="{sideDrop.ghost.x + 12}px" style:top="{sideDrop.ghost.y + 8}px">
+    {sideDrop.ghost.label}{#if sideDrop.over}<span class="hint">move to sidebar</span>{/if}
+  </div>
 {/if}
 
 <!-- A chat or doc tab being dragged to the pinned section, under the pointer. -->
@@ -716,6 +729,12 @@
     padding: 0.5em;
   }
   .pin-drop.target {
+    background: var(--line);
+  }
+  /* The project a dragged side chat will join, marked the same way. */
+  .landing {
+    margin: -0.5em;
+    padding: 0.5em;
     background: var(--line);
   }
   .ghost {

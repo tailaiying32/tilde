@@ -433,6 +433,9 @@
       //   @exited        wait until the open chat's process has exited (idle shutdown)
       //   @endside       end the open chat's side chat on show
       //   @newside       start another side chat tab (the next /btw goes to it)
+      //   @moveside      move the side chat on show to the sidebar, as its tab's menu does, and
+      //                  wait until the chat it became is open. `@moveside go`: as the
+      //                  card's button does when the agent asked, then wait for its turn.
       //   A message starting with /btw goes to the side chat; the test waits for its answer.
       //   @image <word>  attach a picture of <word>, as a paste would, to the next message
       //   @file <path>   add the file at <path>, as a drop would, to the next message
@@ -468,7 +471,7 @@
       //                  locked, the page is frozen while nothing happens and this never
       //                  ends; wait for an event (like @exited) instead.
       const [, directive, value = ""] =
-        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments|pin|newdoc|closedoc|page)(?:\s+(\S+))?$/) ??
+        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|moveside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments|pin|newdoc|closedoc|page)(?:\s+(\S+))?$/) ??
         message.match(/^@(newdoc|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait|pagefind|pagecomment)\s+(.+)$/s) ??
         [];
       const current = app.current;
@@ -544,6 +547,21 @@
       if (directive === "wait") await pause(Number(value));
       if (directive === "endside") await current.endSide();
       if (directive === "newside") current.newSide();
+      if (directive === "moveside") {
+        const opened = new Promise<void>((resolve) => (current.onSideMoved = (id) => void app.sideMoved(id).then(resolve)));
+        if (await current.sideToSidebar(undefined, value === "go")) {
+          await opened;
+          const made = app.current;
+          made.autoAnswer = answer;
+          made.autoWorktree = worktreeAnswer;
+          made.autoNewChats = newChatsAnswer;
+          if (value === "go" && made.busy) {
+            await new Promise<void>((resolve) => (made.onTurnEnd = resolve));
+            made.onTurnEnd = null;
+          }
+        }
+        current.onSideMoved = (id) => void app.sideMoved(id);
+      }
       if (directive === "image") imageWords.push(await attach(current, await pictureOf(value)));
       if (directive === "file") imageWords.push(await current.addDraftFile(value));
       if (directive === "browser") {

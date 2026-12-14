@@ -228,6 +228,9 @@ const ADDED_SESSION_COLUMNS: &[(&str, &str)] = &[
     ("pending_note", "TEXT"),
     // When the chat was pinned to the top of the sidebar (ms); None = not pinned.
     ("pinned_at", "INTEGER"),
+    // 1 for a side chat that became a chat, until its agent first starts as
+    // one: it is then told a main chat's instructions (`SpawnOptions::retell`).
+    ("retell", "INTEGER"),
 ];
 
 fn migrate(conn: &Connection) -> Result<(), String> {
@@ -1085,6 +1088,31 @@ impl Store {
             .map_err(err)
     }
 
+    /// Marks a side chat that became a chat (true), or that its agent has
+    /// started as one since (false). See `retell`.
+    pub fn set_retell(&self, session_id: &str, retell: bool) -> Result<(), String> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE sessions SET retell = ?2 WHERE id = ?1", params![session_id, retell.then_some(1)])
+            .map(|_| ())
+            .map_err(err)
+    }
+
+    /// Whether the chat was a side chat whose agent hasn't started as a main
+    /// chat's yet, so it still has a main chat's instructions to hear.
+    pub fn retell(&self, session_id: &str) -> bool {
+        self.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT retell FROM sessions WHERE id = ?1", [session_id], |r| r.get::<_, Option<i64>>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .flatten()
+            .is_some_and(|v| v != 0)
+    }
+
     pub fn set_mode(&self, session_id: &str, mode: &str) -> Result<(), String> {
         self.update("mode", session_id, mode)
     }
@@ -1890,6 +1918,18 @@ mod tests {
         store.set_trashed("b", None).unwrap();
         assert_eq!(store.sidebar().unwrap().len(), 2);
         assert!(store.trash().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_side_chat_turned_chat_is_marked_until_its_agent_starts() {
+        let store = Store::in_memory();
+        store.touch_session("s1", "/work", "hi", "default", "default").unwrap();
+        assert!(!store.retell("s1"));
+        store.set_retell("s1", true).unwrap();
+        assert!(store.retell("s1"));
+        store.set_retell("s1", false).unwrap();
+        assert!(!store.retell("s1"));
+        assert!(!store.retell("nope"));
     }
 
     #[test]
