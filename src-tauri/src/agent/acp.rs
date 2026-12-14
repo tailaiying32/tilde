@@ -36,7 +36,8 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const AUTH_REQUIRED: i64 = -32000;
 /// Told to a side chat's agent that stopped at a refusal without a word.
 const REFUSED_NOTE: &str = "(From the app, not the user: That was refused. In this side chat you can read \
-and search files, but not change anything or run commands. Answer in words from what you can read.)";
+and search files, but not change anything or run commands. Answer in words from what you can read; if the \
+user wants that work done, call the move tool of the tilde_side server.)";
 /// How long the agent may go quiet before a follow-up it started on its own
 /// counts as finished.
 const FOLLOW_UP_QUIET: Duration = Duration::from_secs(8);
@@ -909,10 +910,11 @@ async fn drive(
 
     // What a new conversation is told once, with its first message.
     // A side chat's first start is told too: it loaded a copy of a chat that
-    // heard other instructions.
+    // heard other instructions. So is a side chat that became a chat
+    // (`SpawnOptions::retell`): it has only heard a side chat's.
     let new_side = opts.side.as_ref().is_some_and(|s| s.first);
     let told = told.filter(|_| dialect.intro == Intro::FirstPrompt);
-    let mut intro = told.clone().filter(|_| fresh || new_side);
+    let mut intro = told.clone().filter(|_| fresh || new_side || opts.retell);
 
     while let Some(first) = items.recv().await {
         let mut batch = vec![first];
@@ -2313,6 +2315,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         let told = instructions(&opts, "").unwrap();
         assert!(told.contains("The folder /data/notes/chat-1 is this chat's own"));
@@ -2341,6 +2344,7 @@ mod tests {
             memory,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         let told = instructions(&opts(Some(dir.clone())), "").unwrap();
         assert!(told.contains(&format!("This project has a shared memory in {}", dir.display())));
@@ -3091,6 +3095,7 @@ mod tests {
             memory: Some(dir.join("memory")),
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         let told = instructions(&opts, "").unwrap();
         assert!(told.contains(crate::agent::SIDE_INSTRUCTION));

@@ -187,6 +187,13 @@ export class AppState {
       const session = this.projects.flatMap((p) => p.sessions).find((s) => s.id.startsWith(id));
       if (session) void this.open(session.id);
     };
+    chat.onSideMoved = (id) => void this.sideMoved(id);
+  }
+
+  /** A side chat moved to the sidebar: the chat it became joins the list and comes into view. */
+  async sideMoved(id: string): Promise<void> {
+    await this.refresh();
+    await this.open(id);
   }
 
   /** Handles Mac Edit menu keys (undo, redo, find) routed from the core. */

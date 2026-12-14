@@ -46,6 +46,8 @@ import {
   sideWithdrawMessage,
   handOverPlan,
   SIDE_GONE,
+  sideDeclineMove,
+  sideMove,
   sideSend,
   signIn,
   fileKind,
@@ -95,7 +97,7 @@ export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "cha
 /** The browser tool that opens a page (see browser.rs). */
 const BROWSER_OPEN = "mcp__tilde_browser__open";
 /** Questions from the app itself, answered with a message: they outlive the turn. */
-const APP_QUESTIONS: ApprovalItem["approval"][] = ["worktree", "new_chats", "site"];
+const APP_QUESTIONS: ApprovalItem["approval"][] = ["worktree", "new_chats", "site", "side_move"];
 
 /** How a chat picked with @ is kept among a message's files: `chat:<id>`. */
 const CHAT_PATH = "chat:";
@@ -127,9 +129,10 @@ export type ApprovalItem = {
   type: "approval";
   requestId: string;
   /** "worktree": the agent asked for a worktree; "new_chats": to start chats;
-   *  "site": the browser asks whether the agent may use a site. The app shows
+   *  "site": the browser asks whether the agent may use a site; "side_move":
+   *  a side chat's agent asks to become a chat of its own. The app shows
    *  each as its own card. */
-  approval: ApprovalKind | "worktree" | "new_chats" | "site";
+  approval: ApprovalKind | "worktree" | "new_chats" | "site" | "side_move";
   toolName: string;
   title: string;
   input: unknown;
@@ -157,6 +160,8 @@ export type ApprovalItem = {
   /** For the site question: the site, and the page the agent was on or asked for. */
   site?: string;
   url?: string;
+  /** For a side chat's question to become a chat: what its agent wants to do there. */
+  reason?: string;
 };
 export type ErrorItem = { id: number; type: "error"; text: string };
 /** A faint one-line remark from the app, e.g. "stopped". */
@@ -1868,6 +1873,8 @@ export class Chat {
   onSent: (() => void) | null = null;
   /** Opens another chat, by its ID or the start of it. Set by the window; a side chat has none. */
   onOpenChat: ((id: string) => void) | null = null;
+  /** One of this chat's side chats became the chat with this ID. Set by the window, which opens it. */
+  onSideMoved: ((id: string) => void) | null = null;
   /** Answer every approval this way. Used by the self-test only. */
   autoAnswer: Decision | null = null;
   /** Self-test only: a line added to the next plan before it is auto-approved. */
@@ -2165,6 +2172,26 @@ export class Chat {
         });
         break;
       }
+
+      // A side chat's agent was asked for work that changes things.
+      case "side_move_ask":
+        this.push<ApprovalItem>({
+          type: "approval",
+          requestId: event.request_id,
+          approval: "side_move",
+          toolName: "",
+          title: "",
+          input: null,
+          toolId: event.tool_id,
+          alwaysLabel: null,
+          reason: event.reason ?? undefined,
+        });
+        break;
+
+      // The first line of a chat that was a side chat.
+      case "from_side":
+        this.push({ type: "note", text: event.title ? `moved here from a side chat of “${event.title}”` : "moved here from a side chat" });
+        break;
 
       // The core's record of the pick. Live, the card already shows it.
       case "site_chosen": {
@@ -2670,8 +2697,18 @@ export class Chat {
    * view, or closes.
    */
   async endSide(id: string | undefined = this.side?.sessionId): Promise<void> {
+    if (!id || !this.dropSide(id)) return;
+    try {
+      await sideEnd(id);
+    } catch {
+      // Nothing running to end.
+    }
+  }
+
+  /** Takes a side chat's tab out of the row; false if it isn't there. */
+  private dropSide(id: string): boolean {
     const at = this.sides.findIndex((s) => s.sessionId === id);
-    if (at < 0 || !id) return;
+    if (at < 0) return false;
     const wasShown = this.side?.sessionId === id;
     this.sides.splice(at, 1);
     if (wasShown) this.sideShown = this.sides[Math.min(at, this.sides.length - 1)]?.sessionId ?? null;
@@ -2679,10 +2716,48 @@ export class Chat {
       this.panelView = this.browserOn ? "browser" : this.terminalOn ? "terminal" : "docs";
       this.panelOpen = this.panelOpen && this.hasPanelWork;
     }
+    return true;
+  }
+
+  /** A side chat is on its way to the sidebar. */
+  movingOut = $state(false);
+
+  /**
+   * Moves a side chat (the one on show if none is named) to the sidebar: it
+   * becomes a chat of its own, which opens in its place, and its tab here
+   * goes. `goOn`: its agent asked for this and carries on at once. One that
+   * hasn't been asked anything has nothing to move. Returns whether it moved.
+   */
+  async sideToSidebar(id: string | undefined = this.side?.sessionId, goOn = false): Promise<boolean> {
+    const side = this.sides.find((s) => s.sessionId === id);
+    if (!side || !id || !side.started || side.movingOut) return false;
+    side.movingOut = true;
+    let moved: string;
     try {
-      await sideEnd(id);
-    } catch {
-      // Nothing running to end.
+      moved = await sideMove(id, this.projectPath.trim(), goOn);
+    } catch (e) {
+      side.movingOut = false;
+      side.showError(String(e));
+      return false;
+    }
+    // The core has forgotten it: only its tab is left to go.
+    this.dropSide(id);
+    this.onSideMoved?.(moved);
+    return true;
+  }
+
+  /** The answer to a side chat's question to become a chat; asked of the side chat itself. */
+  async chooseSideMove(item: ApprovalItem, choice: "move" | "stay"): Promise<void> {
+    if (!this.owner) return;
+    if (choice === "move") {
+      await this.owner.sideToSidebar(this.sessionId, true);
+      return;
+    }
+    try {
+      await sideDeclineMove(this.sessionId, item.requestId);
+      if (!item.answered) item.answered = "deny";
+    } catch (e) {
+      this.push({ type: "error", text: String(e) });
     }
   }
 

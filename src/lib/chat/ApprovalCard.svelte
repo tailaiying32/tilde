@@ -10,6 +10,8 @@
     chooseWorktree: Chat["chooseWorktree"];
     chooseSite: Chat["chooseSite"];
     chooseNewChats: Chat["chooseNewChats"];
+    /** Only a side chat is asked this. */
+    chooseSideMove?: Chat["chooseSideMove"];
     openDropped?: Chat["openDropped"];
   }
 </script>
@@ -102,6 +104,11 @@
     onanswer?.();
   }
 
+  function pickSideMove(choice: Parameters<Chat["chooseSideMove"]>[1]) {
+    void chat.chooseSideMove?.(item, choice);
+    onanswer?.();
+  }
+
   function pickNewChats(choice: Parameters<Chat["chooseNewChats"]>[1]) {
     void chat.chooseNewChats(item, choice);
     onanswer?.();
@@ -187,6 +194,26 @@
       <div class="actions">
         <button class="primary" onclick={() => pickWorktree("worktree")}>New worktree</button>
         <button onclick={() => pickWorktree("here")}>Work here</button>
+      </div>
+    </div>
+  {/if}
+{:else if item.approval === "side_move"}
+  {#if closed}
+    {#if item.cancelled}
+      <div class="done">cancelled · move to sidebar</div>
+    {:else}
+      <!-- "Not now", or the user wrote instead. Moved, the side chat is gone. -->
+      <div class="done">staying a side chat</div>
+    {/if}
+  {:else}
+    <!-- The side chat's agent was asked for work that changes files or runs commands. -->
+    <div class="approval" class:bare>
+      <div class="head">
+        <span class="accent">Needs a full chat</span>{#if item.reason}&nbsp;· <span class="bright">{item.reason}</span>{/if}
+      </div>
+      <div class="actions">
+        <button class="primary" onclick={() => pickSideMove("move")}>Move to sidebar</button>
+        <button onclick={() => pickSideMove("stay")}>Not now</button>
       </div>
     </div>
   {/if}
