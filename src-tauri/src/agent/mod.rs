@@ -177,7 +177,7 @@ pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bo
         return docs_rule(folder, project_docs);
     }
     let own = format!(
-        "This chat's docs (markdown files) are in {}. Read them when the user mentions them. Don't write to them.",
+        "This chat's docs (markdown and HTML files) are in {}. Read them when the user mentions them. Don't write to them.",
         folder.display()
     );
     match project_docs {
@@ -188,7 +188,8 @@ pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bo
 
 /// Where docs go: markdown files in the chat's folder, which the side panel
 /// shows as tabs (`trackDocument` in the window; read from disk for this
-/// folder, so any agent's edits show). Told to every agent that can write.
+/// folder, so any agent's edits show). An HTML file there is a doc too, shown
+/// as the live page it makes. Told to every agent that can write.
 /// A doc saved to the project goes to the project's docs folder in the app's
 /// home folder, never into the repo unless the user asks for exactly that.
 fn docs_rule(folder: &Path, project_docs: Option<&Path>) -> String {
@@ -210,7 +211,9 @@ for the user to read or keep (notes, a write-up, a summary, a draft, a report, a
 a new markdown file named for what it holds (say, project-notes.md) instead of in the chat. Start every \
 doc with a `# Title` line: the app shows that heading as the doc's name, and the file name is only a \
 fallback. It opens by itself as a tab \
-in the app's docs panel. Reply with one short line that links the file by its full path, written as \
+in the app's docs panel. For something best shown as a rendered page (a UI prototype, a mockup, an \
+interactive demo), write one self-contained .html file there instead, with a `<title>`: its tab shows \
+it as a live page, with its styles applied and its scripts running. Reply with one short line that links the file by its full path, written as \
 [name](<full path>) so spaces work; clicking it shows the tab. The user can also start docs there \
 themselves and edit any doc at any time, so read a doc again before you change it, and change only what \
 they asked for. When they say \"my notes\" or \"put this in my notes\", they mean the doc the side panel \

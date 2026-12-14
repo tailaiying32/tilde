@@ -6,8 +6,8 @@ import { mount } from "svelte";
 import { dropFiles, type AgentEvent, type AgentId, type PrInfo, type ProjectRow, type SessionRow } from "./lib/ipc";
 import App from "./App.svelte";
 import MenubarApp from "./lib/menubar/MenubarApp.svelte";
-import { docTitle, isBlankDoc, isUntitled, NEW_DOC } from "./lib/state/docTitle";
-import { folderOf } from "./lib/paths";
+import { docTitle, isBlankDoc, isUntitled, NEW_DOC, pageTitle } from "./lib/state/docTitle";
+import { folderOf, isPage } from "./lib/paths";
 
 type Callback = (message: unknown) => void;
 const callbacks = new Map<number, Callback>();
@@ -1357,6 +1357,10 @@ const commands: Record<string, (args: Args) => unknown> = {
     const pages = browserOf(String(args.chatId));
     return { tabs: pages.tabs.map((t) => ({ ...t })), shown: pages.shown };
   },
+  // The page as an address that holds it: no server here, so no helper in
+  // it (no find or comments), but it draws and runs.
+  open_page: (args: Args) =>
+    `data:text/html;charset=utf-8,${encodeURIComponent(docsByPath.get(String(args.path)) ?? "<p>Read from disk.</p>")}`,
   read_doc: (args: Args) => {
     const path = String(args.path);
     if (path.endsWith("gone.md") || goneDocs.has(path)) throw "That file doesn't exist.";
@@ -1454,7 +1458,8 @@ const commands: Record<string, (args: Args) => unknown> = {
     const from = String(args.path);
     let name = String(args.name).trim();
     if (!name) throw "Give it a name.";
-    if (!/\.(md|markdown)$/i.test(name)) name += ".md";
+    if (isPage(from)) name += isPage(name) ? "" : ".html";
+    else if (!/\.(md|markdown)$/i.test(name)) name += ".md";
     const to = `${from.slice(0, from.lastIndexOf("/"))}/${name}`;
     if (to === from) return from;
     if ([...docsByPath.keys()].some((p) => p.toLowerCase() === to.toLowerCase() && p !== from)) throw `There's already a doc named ${name}.`;
@@ -1484,7 +1489,7 @@ function docEntry(project: string, path: string) {
   return {
     path,
     name: path.split("/").pop()!,
-    title: docTitle(docsByPath.get(path) ?? ""),
+    title: isPage(path) ? pageTitle(docsByPath.get(path) ?? "") : docTitle(docsByPath.get(path) ?? ""),
     modified: docTimes.get(path) ?? 0,
     pinned: (pinnedByProject.get(project) ?? []).includes(path),
   };
@@ -1519,6 +1524,12 @@ function seedDocs(project: string, chatId: string) {
   };
   put(`${chatFolder(project, chatId)}/memory-notes.md`, "# Memory notes\n\nWhat each part holds.", 5);
   put(`${chatFolder(project, chatId)}/pr-badge-timing.md`, "# PR badge timing\n\nWhen the badge checks.", 50);
+  put(
+    `${chatFolder(project, chatId)}/sign-in-mockup.html`,
+    "<!doctype html><title>Sign-in mockup</title><style>body{font:16px system-ui;margin:2rem}</style>" +
+      "<h1>Sign in</h1><p>A page drawn as it is written.</p><button onclick=\"this.textContent='Pressed'\">Continue</button>",
+    20,
+  );
   if (chatId === "planning") put(`${chatFolder(project, chatId)}/notes.md`, OLD_NOTES, 90);
   put(`${projectHome(project)}/docs/TODO.md`, "- [ ] Docs menu\n- [ ] Pinned docs", 20);
   put(`${projectHome(project)}/docs/ADE chat search and memory.md`, "# ADE chat search and memory", 2000);

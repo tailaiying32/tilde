@@ -14,6 +14,7 @@ mod locate;
 mod log;
 mod menubar;
 mod notes;
+mod pages;
 mod panel;
 mod sessions;
 mod side_chat;
@@ -1079,7 +1080,15 @@ async fn clipboard_files() -> Vec<String> {
     .unwrap_or_default()
 }
 
-/// A markdown file's text, for a tab in the side panel.
+/// The address the side panel's frame loads an HTML doc from (`pages.rs`).
+#[tauri::command]
+async fn open_page(path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || pages::open(Path::new(&path)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// A doc's text, for a tab in the side panel.
 #[tauri::command]
 async fn read_doc(state: State<'_, AppState>, path: String) -> Result<String, String> {
     let docs = state.docs.clone();
@@ -2322,6 +2331,7 @@ pub fn run() {
             side_end_all,
             close_session,
             read_doc,
+            open_page,
             write_doc,
             save_doc_image,
             read_preferences,

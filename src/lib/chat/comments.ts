@@ -16,6 +16,28 @@ export type DocComment = {
   text: string;
   /** The message it went with (docs): shown faint, not editable, dropped when that turn ends. */
   sentWith?: string;
+  /**
+   * On an HTML doc, shown as a page: `from` and `to` are places in the
+   * page's drawn text, and this says where that text sits, for finding it in
+   * the page's source (see pageSource.ts).
+   */
+  page?: PageSpot;
+};
+
+/** Where commented text sits in a page, as the page itself tells it. */
+export type PageSpot = {
+  /** The element the text is in, as its source would name it: `button#buy.cta`. */
+  element: string;
+  /** The elements around that one, outermost first: `main > section#pricing`. */
+  inside: string;
+  /** The part of the text in its first run between tags. */
+  lead: string;
+  /** The page's text just before and after it. */
+  before: string;
+  after: string;
+  /** Which of the `of` places the same words are at on the page this is, from 0. */
+  nth: number;
+  of: number;
 };
 
 /** Said with every set of comments: the agent asks rather than guesses. */
@@ -28,7 +50,8 @@ export const BUILD_GUIDANCE =
 
 const MAX_QUOTE = 200;
 
-function quoted(text: string): string {
+/** Quoted text on one line, cut short when long. */
+export function quoted(text: string): string {
   const one = text.replace(/\s+/g, " ").trim();
   return one.length > MAX_QUOTE ? `${one.slice(0, MAX_QUOTE - 1)}…` : one;
 }

@@ -85,9 +85,10 @@ import { ChatInfo } from "./chatInfo.svelte";
 import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
 import { pins } from "./pins.svelte";
-import { docTitle, fileStemFor, isBlankDoc, isUntitled, NEW_DOC, withTitle } from "./docTitle";
+import { docTitle, fileStemFor, isBlankDoc, isUntitled, NEW_DOC, pageTitle, withTitle } from "./docTitle";
 import { saveStagedImages } from "../chat/docImages";
-import { SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
+import { DOC_FILE, isPage, SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
+import { formatPageComments, pageCommentList } from "../chat/pageSource";
 
 /** What the side panel shows. */
 export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
@@ -182,7 +183,21 @@ export type SignInItem = {
   error?: string;
 };
 
-/** A markdown file the chat wrote, as a tab in the side panel. */
+/** Self-test only: what the test can do with the HTML doc on show (see HtmlDoc.svelte). */
+export type PageProbe = {
+  /** Whether the page loaded with its helper in it (waits up to 10 s). */
+  ready: () => Promise<boolean>;
+  /** How many matches find has for `query` in the page. */
+  find: (query: string) => Promise<number>;
+  /**
+   * Selects the first `quote` in the page and comments `text` on it: the
+   * element the page said it is in, and whether the "+ comment" button sat
+   * by it. Null when the page has no such text.
+   */
+  comment: (quote: string, text: string) => Promise<{ element: string; inside: string; button: boolean } | null>;
+};
+
+/** A doc (a markdown or HTML file) the chat wrote or a link opened, as a tab in the side panel. */
 export type DocTab = { path: string; text: string; /** Its tab was closed; the text still follows edits. */ closed?: boolean };
 
 /** The plan's tab in the side panel. Documents use their file path. */
@@ -708,10 +723,10 @@ export class Chat {
     return pins.has(path);
   }
 
-  /** A doc's name as the app shows it: its first heading, else its file name. */
+  /** A doc's name as the app shows it: its first heading (a page's `<title>`), else its file name. */
   docLabel(path: string): string {
     const doc = this.docs.find((d) => d.path === path);
-    const title = doc?.text ? docTitle(doc.text) : null;
+    const title = doc?.text ? (isPage(path) ? pageTitle(doc.text) : docTitle(doc.text)) : null;
     if (title) return title;
     const name = baseName(path);
     return isUntitled(path) ? "untitled" : name;
@@ -834,7 +849,7 @@ export class Chat {
    * said, and it can be saved to the project.
    */
   isChatDoc(path: string): boolean {
-    return this.inOwnFolder(path) && /\.(md|markdown)$/i.test(path);
+    return this.inOwnFolder(path) && DOC_FILE.test(path);
   }
 
   /** Said to the agent with the next message the user sends, then dropped. */
@@ -1588,6 +1603,9 @@ export class Chat {
     }
   }
 
+  /** Self-test only: the HTML doc on show, as a page that can be driven. */
+  pageProbe: PageProbe | null = null;
+
   /** Self-test only: puts a comment on the first match of `quote` in a tab's text. */
   addTestComment(tab: string, text: string, quote: string, comment: string): void {
     const from = text.indexOf(quote);
@@ -1627,8 +1645,10 @@ export class Chat {
     const name = path.split(/[\\/]/).pop() || path;
     const where = `[${name}](<${path}>)`;
     if (!pending.length) return `About ${where}:\n\n${note}`;
-    if (!note) return formatComments(pending, text, where);
-    return `Comments on ${where}:\n\n${note}\n\n${commentList(pending, text)}`;
+    // A page's comments are on what it shows; they say where that is in its source.
+    const page = isPage(path);
+    if (!note) return page ? formatPageComments(pending, text, where) : formatComments(pending, text, where);
+    return `Comments on ${where}:\n\n${note}\n\n${page ? pageCommentList(pending, text) : commentList(pending, text)}`;
   }
 
   /** Sent comments stay, faint, until the turn that takes their message ends. */
@@ -1700,13 +1720,13 @@ export class Chat {
   }
 
   /**
-   * Opens a dropped file: a markdown file as a tab in the side panel, like a
+   * Opens a dropped file: a markdown or HTML file as a tab in the side panel, like a
    * link to one; anything else in its own app. Says so in the chat when it can't.
    */
   openDropped(path: string): void {
     // A chat picked with @ is kept like a file, with `chat:<id>` as its path.
     if (path.startsWith(CHAT_PATH)) this.onOpenChat?.(path.slice(CHAT_PATH.length));
-    else if (/\.(md|markdown)$/i.test(path)) void this.openFile(path);
+    else if (DOC_FILE.test(path)) void this.openFile(path);
     else if (SHOWN_IMAGE.test(path) || SHOWN_VIDEO.test(path)) this.openImage({ path });
     else openFile(path).catch((e) => this.showError(String(e)));
   }
@@ -1756,14 +1776,18 @@ export class Chat {
     this.openPanel(path);
   }
 
-  /** A call that wrote or edited a markdown file adds its tab, or updates it. */
+  /** A call that wrote or edited a doc adds its tab, or updates it. */
   private trackDocument(tool: ToolItem): void {
     const written = docPath(tool);
     if (!written || written === this.planPath) return;
     // A doc written before the chat's folder moved has its tab at the new place.
     const path = this.currentPath(written);
     const doc = this.docs.find((d) => d.path === path);
-    const text = textAfter(tool, doc?.text);
+    // An HTML file outside the chat's folder is most often the work itself (a
+    // site's index.html), not a doc written for the user: it gets a tab only
+    // as one of the project's docs, or by its link.
+    const loosePage = isPage(path) && !doc && !this.isChatDoc(path);
+    const text = loosePage ? null : textAfter(tool, doc?.text);
     if (text === null) {
       // The edit doesn't say what the file holds now (Cursor's tools never
       // do), but a doc in the chat's folder is read from disk, and so is one
