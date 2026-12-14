@@ -715,6 +715,22 @@ impl Store {
         rows
     }
 
+    /// The folder names of every chat's worktree, put away or trashed ones
+    /// too: what the sweep must not take for a folder no chat uses.
+    pub fn worktree_names(&self) -> Result<std::collections::HashSet<std::ffi::OsString>, String> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT wt FROM sessions WHERE wt IS NOT NULL").map_err(err)?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(err)?;
+        let mut names = std::collections::HashSet::new();
+        for json in rows {
+            let wt: Worktree = serde_json::from_str(&json.map_err(err)?).map_err(|e| e.to_string())?;
+            if let Some(name) = wt.path.file_name() {
+                names.insert(name.to_owned());
+            }
+        }
+        Ok(names)
+    }
+
     /// Whether a folder is a project already.
     pub fn has_project(&self, path: &str) -> Result<bool, String> {
         self.conn

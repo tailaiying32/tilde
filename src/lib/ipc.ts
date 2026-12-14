@@ -670,8 +670,8 @@ export type TerminalTab = {
   worktree: string | null;
 };
 
-/** Keep awake: "away" ends two hours after starting at most, "overnight" at a clock time. */
-export type KeepAwakeMode = "away" | "overnight";
+/** Keep awake: "until_done" ends once no chat is working, "two_hours" two hours after starting, "overnight" at a clock time. */
+export type KeepAwakeMode = "until_done" | "two_hours" | "overnight";
 export type KeepAwakeState = { mode: KeepAwakeMode; ends_at: number };
 /** Starts keep awake, or changes the one running. Overnight takes its end (ms since 1970). */
 export const keepAwakeStart = (mode: KeepAwakeMode, endsAt: number | null = null) =>

@@ -693,18 +693,20 @@ impl SessionManager {
     /// for the idle limit has its folder put away; one put away past the keep
     /// limit loses its branch. Trashed chats past the keep limit are deleted.
     ///
-    /// Folders an earlier removal couldn't delete are tried again, first.
+    /// Folders an earlier removal couldn't delete are tried again, first,
+    /// then folders no chat points to are cleared (see `clear_strays`).
     pub async fn sweep(&self) {
         let Ok(_one_at_a_time) = self.0.sweep_lock.try_lock() else {
             return;
         };
         let dir = self.worktrees_dir();
         blocking(move || worktree::clear_removed(&dir)).await;
+        let idle_limit = self.idle_limit_ms();
+        self.clear_strays(idle_limit).await;
         let Ok(rows) = self.0.store.sweep_list() else {
             return;
         };
         let now = now_ms();
-        let idle_limit = self.idle_limit_ms();
         let keep = self.keep_ms();
         let merged_wait = i64::from(self.merged_hours()) * 3600 * 1000;
         for mut row in rows {
@@ -868,6 +870,37 @@ impl SessionManager {
                 let _ = blocking(drop_all).await;
                 let _ = self.0.store.clear_worktree(&id);
                 changed("gone");
+            }
+        }
+    }
+
+    /// Folders in the worktrees folder that no chat points to (an agent's own
+    /// `git worktree add` there): one untouched for the idle limit, on a
+    /// branch with nothing uncommitted and no terminal tab in it, is removed;
+    /// its branch stays. One kept for another reason is logged once a run.
+    async fn clear_strays(&self, idle_limit: i64) {
+        static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
+        let Ok(known) = self.0.store.worktree_names() else {
+            return;
+        };
+        let idle = Duration::from_millis(idle_limit.max(0) as u64);
+        let dir = self.worktrees_dir();
+        for path in blocking(move || worktree::strays(&dir, &known)).await {
+            if self.terminal_in(&path) {
+                continue;
+            }
+            let at = path.clone();
+            match blocking(move || worktree::clear_stray(&at, idle)).await {
+                worktree::Stray::Recent => {}
+                worktree::Stray::Removed => {
+                    crate::log_info!("worktree", "removed {}, which no chat used; its branch stays", path.display())
+                }
+                worktree::Stray::Kept(why) => {
+                    let mut logged = LOGGED.lock().unwrap();
+                    if logged.get_or_insert_default().insert(path.clone()) {
+                        crate::log_info!("worktree", "left {} alone, which no chat uses: {why}", path.display());
+                    }
+                }
             }
         }
     }

@@ -2,13 +2,14 @@
   // The docs button at the end of the docs view's row, and its menu: this
   // chat's plan and docs, and the project's docs (shared by all its chats),
   // read fresh each time it opens. A row opens its doc, named by its first
-  // heading; the row under the pointer shows pin, rename
-  // and delete. Each group's + starts a doc there. A pinned doc sits in the
+  // heading; right-clicking it offers pin, rename and delete. Each
+  // group's + starts a doc there. A pinned doc sits in the
   // sidebar's pinned section, and comes first here. A doc can be
   // dragged to the other group (saved to the project, or moved back into the
   // chat), onto the tab row (opened), into the message box (added like a
   // dropped file), or onto the sidebar's pinned section (pinned).
   import BarIcon from "../BarIcon.svelte";
+  import ContextMenu, { type MenuItem } from "../ContextMenu.svelte";
   import RenameField from "../RenameField.svelte";
   import { dropFiles, type DocEntry } from "../ipc";
   import { PLAN_TAB, type Chat } from "../state/chat.svelte";
@@ -63,6 +64,27 @@
     open = false;
     renaming = null;
     deleting = null;
+    rowMenu = null;
+  }
+
+  /** A row's right-click menu. It sits inside the docs menu, so a pick there doesn't close it. */
+  let rowMenu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
+
+  function openRowMenu(e: MouseEvent, doc: DocEntry, from: Group) {
+    e.preventDefault();
+    rowMenu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: doc.pinned ? "unpin" : "pin",
+          run: () => void pin(doc),
+          disabled: !doc.pinned && chat.busy && from === "chat",
+        },
+        { label: "rename", run: () => (renaming = doc.path) },
+        { label: "delete", run: () => (deleting = doc.path), danger: true },
+      ],
+    };
   }
 
   // A click outside the menu, or Escape, closes it.
@@ -217,7 +239,7 @@
   {:else if deleting === doc.path}
     <div class="row editing" role="alertdialog">
       <span class="name question">delete {label(doc)}?</span>
-      <span class="actions shown">
+      <span class="actions">
         <button class="danger" onclick={() => remove(doc.path)}>yes</button>
         <button onclick={() => (deleting = null)}>no</button>
       </span>
@@ -229,14 +251,10 @@
         role="menuitem"
         title={doc.path}
         onclick={() => show(doc.path)}
+        oncontextmenu={(e) => openRowMenu(e, doc, from)}
         onpointerdown={(e) => press(e, doc, from)}
         >{#if doc.pinned}<span class="pinned"><BarIcon name="pin" /></span>{/if}{label(doc)}</button
       >
-      <span class="actions">
-        <button disabled={chat.busy && from === "chat"} onclick={() => pin(doc)}>{doc.pinned ? "unpin" : "pin"}</button>
-        <button onclick={() => (renaming = doc.path)}>rename</button>
-        <button class="danger" onclick={() => (deleting = doc.path)}>delete</button>
-      </span>
     </div>
   {/if}
 {/snippet}
@@ -271,6 +289,9 @@
         {/each}
       </div>
     </div>
+    {#if rowMenu}
+      <ContextMenu x={rowMenu.x} y={rowMenu.y} items={rowMenu.items} onclose={() => (rowMenu = null)} />
+    {/if}
   {/if}
 </span>
 
@@ -369,19 +390,11 @@
   .question {
     color: var(--fg);
   }
-  /* Pin, rename, delete: on the row under the pointer only. */
+  /* Delete's yes and no. */
   .actions {
     flex-shrink: 0;
     display: flex;
     gap: 2ch;
-    visibility: hidden;
-  }
-  .row:hover .actions,
-  .actions.shown {
-    visibility: visible;
-  }
-  .dragging .actions {
-    visibility: hidden;
   }
   .actions button {
     color: var(--dim);

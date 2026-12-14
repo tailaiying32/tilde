@@ -639,6 +639,85 @@ pub fn clear_removed(worktrees_dir: &Path) {
     }
 }
 
+/// The folders in the worktrees folder whose names aren't in `known`: no
+/// chat points to them. An agent's own `git worktree add` there makes these.
+pub fn strays(worktrees_dir: &Path, known: &std::collections::HashSet<std::ffi::OsString>) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(worktrees_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.') && !known.contains(&e.file_name()))
+        .map(|e| e.path())
+        .collect()
+}
+
+/// What `clear_stray` did with a folder no chat points to.
+#[derive(Debug, PartialEq)]
+pub enum Stray {
+    /// Used within the idle limit: not looked at further.
+    Recent,
+    Removed,
+    /// Left alone, and why.
+    Kept(&'static str),
+}
+
+/// Removes a folder no chat points to (see `strays`) once nothing has
+/// happened in it for `idle`, if it is a worktree on a branch with nothing
+/// uncommitted. Its branch stays, so no work is lost. Anything else is left
+/// alone.
+///
+/// "Happened" is the folder changing, or git working in it (a commit, a
+/// checkout or a status updates its record's files). An edit alone touches
+/// neither, but an edit means uncommitted work, which keeps it anyway.
+pub fn clear_stray(path: &Path, idle: std::time::Duration) -> Stray {
+    let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let record = std::fs::read_to_string(path.join(".git"))
+        .ok()
+        .and_then(|text| text.trim().strip_prefix("gitdir:").map(|r| path.join(r.trim())));
+    let Some(record) = record.filter(|r| r.is_dir()) else {
+        return match modified(path).and_then(|t| t.elapsed().ok()) {
+            Some(age) if age < idle => Stray::Recent,
+            _ => Stray::Kept("it isn't a worktree git knows"),
+        };
+    };
+    let last = [path.to_path_buf(), record.join("HEAD"), record.join("index"), record.join("logs").join("HEAD")]
+        .iter()
+        .filter_map(|p| modified(p))
+        .max();
+    if last.and_then(|t| t.elapsed().ok()).is_none_or(|age| age < idle) {
+        return Stray::Recent;
+    }
+    let Ok(branch) = git(path, ["symbolic-ref", "-q", "--short", "HEAD"]) else {
+        return Stray::Kept("it isn't on a branch");
+    };
+    match git(path, ["--no-optional-locks", "status", "--porcelain"]) {
+        Ok(status) if status.trim().is_empty() => {}
+        Ok(_) => return Stray::Kept("it has uncommitted edits"),
+        Err(_) => return Stray::Kept("git couldn't read it"),
+    }
+    let Some(repo_root) = git(path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .ok()
+        .and_then(|common| PathBuf::from(common).parent().map(Path::to_path_buf))
+    else {
+        return Stray::Kept("its main repo wasn't found");
+    };
+    let wt = Worktree {
+        repo_root,
+        subpath: String::new(),
+        path: path.to_path_buf(),
+        branch,
+        base_commit: String::new(),
+        base_branch: None,
+        seen: Vec::new(),
+    };
+    match remove_folder(&wt) {
+        Ok(()) => Stray::Removed,
+        Err(_) => Stray::Kept("it couldn't be removed"),
+    }
+}
+
 /// Whether the worktree's folder is what a removal that failed partway left:
 /// there, but no longer a worktree git knows. Its `.git` file is gone, or
 /// names a record git has dropped (`git worktree remove` drops it even when
@@ -1304,5 +1383,42 @@ mod tests {
         let (root, sub) = repo_of(&repo.root.join("web")).unwrap();
         let wt = create(&root, &sub, "t", Some("main"), None, &repo.worktrees()).unwrap();
         assert!(wt.work_path().join("a.ts").exists());
+    }
+
+    #[test]
+    fn folders_no_chat_points_to_are_removed_once_idle_and_clean() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+        let repo = Repo::new();
+        let dir = repo.worktrees();
+        std::fs::create_dir_all(&dir).unwrap();
+        let add = |name: &str, branch: &str| {
+            let path = dir.join(name);
+            repo.git(&["worktree", "add", "-q", "-b", branch, path.to_str().unwrap()]);
+            path
+        };
+        let chat = add("chat-1", "chat");
+        let clean = add("clean", "clean");
+        let edited = add("edited", "edited");
+        std::fs::write(edited.join("app.py"), "changed\n").unwrap();
+        let detached = dir.join("detached");
+        repo.git(&["worktree", "add", "-q", "--detach", detached.to_str().unwrap()]);
+        std::fs::create_dir_all(dir.join(".removing")).unwrap();
+
+        let known: HashSet<_> = [std::ffi::OsString::from("chat-1")].into();
+        let mut found = strays(&dir, &known);
+        found.sort();
+        assert_eq!(found, vec![clean.clone(), detached.clone(), edited.clone()]);
+
+        // Just used: left alone.
+        assert_eq!(clear_stray(&clean, Duration::from_secs(3600)), Stray::Recent);
+        assert!(clean.exists());
+
+        assert_eq!(clear_stray(&clean, Duration::ZERO), Stray::Removed);
+        assert!(!clean.exists());
+        assert!(repo.git(&["branch", "--list", "clean"]).contains("clean"), "its branch stays");
+        assert_eq!(clear_stray(&edited, Duration::ZERO), Stray::Kept("it has uncommitted edits"));
+        assert_eq!(clear_stray(&detached, Duration::ZERO), Stray::Kept("it isn't on a branch"));
+        assert!(edited.exists() && detached.exists() && chat.exists());
     }
 }
