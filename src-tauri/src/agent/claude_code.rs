@@ -1768,6 +1768,7 @@ mod tests {
                 memory: None,
                 preferences: None,
                 env: Vec::new(),
+                retell: false,
             })
         };
         let args = with(Some("max"));
@@ -1793,6 +1794,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         });
         assert!(args.contains(&"--replay-user-messages".to_string()));
         let at = args.iter().position(|a| a == "--append-system-prompt").unwrap();
@@ -1841,6 +1843,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         });
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1871,6 +1874,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         });
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1906,6 +1910,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         });
         let at = args.iter().position(|a| a == "--settings").unwrap();
         let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1930,6 +1935,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         for args in [launch_args(&opts(None)), launch_args(&opts(Some(SideOptions::default())))] {
             assert!(args.windows(2).any(|w| w == ["--add-dir", "/data/notes/chat-1"]));
@@ -1955,6 +1961,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         let arg_after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
 
@@ -1994,6 +2001,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         let arg_after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
 
@@ -2032,6 +2040,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         }
     }
 
@@ -2316,6 +2325,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         });
         assert!(args.contains(&"--forward-subagent-text".to_string()));
     }
@@ -2794,6 +2804,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                 memory: None,
                 preferences: None,
                 env: Vec::new(),
+                retell: false,
             })
         };
         let first = side(Some("main-1"));

@@ -206,6 +206,7 @@ pub fn trail(event: &AgentEvent) -> Option<(Level, String)> {
         }),
         AgentEvent::Interrupted => info("interrupted".to_string()),
         AgentEvent::AgentSwitched { from, to, .. } => info(format!("agent {from} → {to}")),
+        AgentEvent::SideMoveAsk { .. } => info("asked to become a chat".to_string()),
         AgentEvent::Error { message } => Some((Level::Error, message.clone())),
         _ => None,
     }

@@ -110,6 +110,10 @@ export type AgentEvent =
   | { kind: "site_ask"; request_id: string; site: string; url: string }
   | { kind: "site_chosen"; request_id: string; decision: Decision }
   | { kind: "new_chats_started"; request_id: string; chats: StartedChat[] }
+  /** A side chat's agent asks to become a chat of its own (side chats only). */
+  | { kind: "side_move_ask"; request_id: string; tool_id: string | null; reason?: string | null }
+  /** The chat began as a side chat of the chat with this title. */
+  | { kind: "from_side"; title: string }
   | { kind: "worktree_changed"; status: WorktreeStatus; branch: string | null }
   | { kind: "prs_changed"; prs: PrInfo[] }
   | { kind: "plan_edited"; request_id: string; plan: string }
@@ -390,6 +394,16 @@ export const sideWithdrawMessage = (sideId: string, messageId: string) =>
   invoke<void>("side_withdraw_message", { sideId, messageId });
 /** End a side chat and forget it. */
 export const sideEnd = (sideId: string) => invoke<void>("side_end", { sideId });
+/**
+ * Moves a side chat to the sidebar: it becomes a chat of its own, whose ID
+ * comes back, and the core forgets the side chat. `goOn`: its agent asked for
+ * this, so it carries on with the work at once.
+ */
+export const sideMove = (sideId: string, projectPath: string, goOn: boolean) =>
+  invoke<string>("side_move", { sideId, projectPath, goOn });
+/** "Not now" to a side chat's agent asking to become a chat. */
+export const sideDeclineMove = (sideId: string, requestId: string) =>
+  invoke<void>("side_decline_move", { sideId, requestId });
 /** A fresh window: end the side chats an earlier one left running. */
 export const sideEndAll = () => invoke<void>("side_end_all");
 

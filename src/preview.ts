@@ -880,6 +880,15 @@ const projectOf = (chatId: string) =>
 
 /** Side chats that have answered once, so "@gone" can play a deleted copy (see side_send). */
 const sidesAnswered = new Set<string>();
+/** What was said in each side chat, so one moved to the sidebar keeps it (see side_move). */
+const sideLogs = new Map<string, AgentEvent[]>();
+/** The saved history of chats that were side chats. */
+const movedChats = new Map<string, AgentEvent[]>();
+/** A side chat's event, kept as its history too. */
+function emitSide(id: string, event: AgentEvent) {
+  if (event.kind !== "title_changed" && event.kind !== "side_move_ask") sideLogs.get(id)?.push(event);
+  emit(id, event);
+}
 
 /** Notes from before docs took their place: the "planning" chat has some, shown as a doc. */
 const OLD_NOTES =
@@ -1048,7 +1057,7 @@ const commands: Record<string, (args: Args) => unknown> = {
   },
   load_session: (args) => ({
     session: [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === args.sessionId),
-    events: args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "site" ? siteChat : args.sessionId === "command" ? commandChat : args.sessionId === "unseen" ? unseenChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
+    events: movedChats.has(args.sessionId) ? [...movedChats.get(args.sessionId)!] : args.sessionId === "agents" ? (setTimeout(playAgents, 300), agentsChat) : args.sessionId === "images" ? imagesChat : args.sessionId === "planning" ? planningChat : args.sessionId === "saved" ? savedChat : args.sessionId === "long" ? longChat : args.sessionId === "looks" ? looksChat : args.sessionId === "waiting" ? askingChat : args.sessionId === "site" ? siteChat : args.sessionId === "command" ? commandChat : args.sessionId === "unseen" ? unseenChat : args.sessionId === "working" ? movedChat : [{ kind: "user_message", text: "(sample chat)" }, text("m", "Nothing saved for this one in the preview."), ended],
     live: args.sessionId === "planning" || args.sessionId === "waiting" || args.sessionId === "command" || args.sessionId === "agents",
     chat_folder: chatFolder(projectOf(args.sessionId), args.sessionId),
   }),
@@ -1082,21 +1091,54 @@ const commands: Record<string, (args: Args) => unknown> = {
   // Side chats answer at once and are named from their first question.
   side_send: (args) => {
     const id = String(args.sideId);
-    const text = String(args.text);
+    const asked = String(args.text);
     // "@gone" to a side chat that has answered: its saved copy was deleted while it sat idle.
-    if (text.includes("@gone") && sidesAnswered.has(id)) throw "side chat gone";
+    if (asked.includes("@gone") && sidesAnswered.has(id)) throw "side chat gone";
     sidesAnswered.add(id);
+    if (!sideLogs.has(id)) sideLogs.set(id, []);
+    sideLogs.get(id)!.push({ kind: "user_message", text: asked, id: String(args.messageId) });
     setTimeout(() => {
-      emit(id, { kind: "title_changed", title: text.split(/\s+/).slice(0, 3).join(" ") });
-      emit(id, {
-        kind: "assistant_block",
-        message_id: `side-${args.messageId}`,
-        block: { type: "text", text: `A side answer to: ${text}` },
-        parent_tool_id: null,
-      });
-      emit(id, { kind: "turn_ended", ok: true, duration_ms: 300 });
+      emitSide(id, { kind: "title_changed", title: asked.split(/\s+/).slice(0, 3).join(" ") });
+      // "@write": asked for work that changes files, the agent asks to become a chat.
+      if (asked.includes("@write")) {
+        const toolId = `move-${args.messageId}`;
+        emitSide(id, text(`side-${args.messageId}`, "That needs a change to the code, which a side chat can't make."));
+        emitSide(id, tool(toolId, "mcp__tilde_side__move", { reason: "fix the idle timer" }));
+        emitSide(id, { kind: "tool_result", tool_id: toolId, content: "The user is being asked.", is_error: false, parent_tool_id: null });
+        emitSide(id, { kind: "side_move_ask", request_id: `ask-${args.messageId}`, tool_id: toolId, reason: "fix the idle timer" });
+      } else {
+        emitSide(id, text(`side-${args.messageId}`, `A side answer to: ${asked}`));
+      }
+      emitSide(id, { kind: "turn_ended", ok: true, duration_ms: 300 });
     }, 300);
   },
+  // The side chat becomes a chat in its chat's project, with what was said in it.
+  side_move: (args) => {
+    const side = String(args.sideId);
+    const from = [...projects.flatMap((p) => p.sessions), ...trash].find((s) => s.id === side.split("#side-")[0]);
+    const log = sideLogs.get(side) ?? [];
+    sideLogs.delete(side);
+    sidesAnswered.delete(side);
+    const id = `moved-${side.split("#side-")[1]}`;
+    const path = from?.project_path ?? String(args.projectPath);
+    const first = log.find((e) => e.kind === "user_message");
+    const title = first?.kind === "user_message" ? first.text.split(/\s+/).slice(0, 3).join(" ") : "side chat";
+    const project = projects.find((p) => p.path === path) ?? { id: path, path, sessions: [] };
+    project.sessions = [row(id, path, title, 0), ...project.sessions];
+    projects = [project, ...projects.filter((p) => p !== project)];
+    movedChats.set(id, [{ kind: "from_side", title: from?.title ?? "" }, ...log]);
+    if (args.goOn) {
+      setTimeout(() => {
+        for (const event of [text(`${id}-go`, "Moved. Fixing the idle timer now."), ended]) {
+          movedChats.get(id)?.push(event);
+          emit(id, event);
+        }
+      }, 600);
+    }
+    return id;
+  },
+  side_decline_move: (args) =>
+    emit(String(args.sideId), { kind: "approval_answered", request_id: String(args.requestId), decision: "deny", answers: null }),
   side_interrupt: () => undefined,
   side_withdraw_message: (args) => emit(args.sideId, { kind: "message_withdrawn", id: args.messageId, ok: false }),
   // A message still waiting for the scripted answer can be taken back.

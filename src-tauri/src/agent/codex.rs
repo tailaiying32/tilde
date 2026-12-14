@@ -2965,6 +2965,7 @@ mod tests {
             memory: None,
             preferences: None,
             env: Vec::new(),
+            retell: false,
         };
         // Said right after the terminal's own lines.
         let told = instructions(&opts(None, &["tilde_browser", crate::terminal::SERVER])).unwrap();

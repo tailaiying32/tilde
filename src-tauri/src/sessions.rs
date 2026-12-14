@@ -7,6 +7,7 @@
 
 mod git;
 mod new_chats;
+mod side_move;
 mod sites;
 mod worktrees;
 
@@ -656,6 +657,8 @@ impl SessionManager {
         if !running {
             let saved = inner.store.session(session_id)?;
             let resume_id = saved.as_ref().and_then(|s| s.agent_session_id.clone());
+            // A side chat that became a chat starts as one for the first time.
+            let retell = resume_id.is_some() && inner.store.retell(session_id);
             // A saved chat runs where its row says: its worktree if it has one,
             // brought back first if it was put away.
             let folder = self.work_folder(session_id, &project_path).await;
@@ -691,6 +694,7 @@ impl SessionManager {
                     memory: inner.notes.project_memory(session_id),
                     preferences: inner.home.preferences(),
                     env,
+                    retell,
                 },
                 self.sink(session_id, run, &agent_id),
             );
@@ -704,6 +708,9 @@ impl SessionManager {
                     return Err(e);
                 }
             };
+            if retell {
+                let _ = inner.store.set_retell(session_id, false);
+            }
             let mut sessions = inner.sessions.lock().unwrap();
             if let Some(session) = sessions.get_mut(session_id) {
                 // If it already died, its exit was reported; don't keep a dead handle.
@@ -1669,6 +1676,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         spawns: Mutex<Vec<(Option<String>, Option<String>)>>, // (resume id, mode)
+        /// Each start: whether it was told to tell a main chat's instructions again.
+        retold: Mutex<Vec<bool>>,
         /// Each start's folder.
         folders: Mutex<Vec<PathBuf>>,
         sinks: Mutex<Vec<EventSink>>,
@@ -1770,6 +1779,7 @@ mod tests {
     impl AgentAdapter for Fake {
         fn spawn(&self, opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, String> {
             self.spawns.lock().unwrap().push((opts.resume_id, opts.mode));
+            self.retold.lock().unwrap().push(opts.retell);
             self.folders.lock().unwrap().push(opts.project_path);
             // What the test plays as the agent passes the adapter first, which
             // keeps the requests that wait for an answer.
@@ -3796,5 +3806,82 @@ are there now, so use the new paths.)\n\ncarry on",
             )),
             1
         );
+    }
+
+    /// A chat that has answered once, with a side chat that has too (its own
+    /// session is "side-1"). Returns the side chats.
+    async fn with_side_chat(rig: &Rig) -> crate::side_chat::SideChats {
+        rig.send("Hello there").await;
+        rig.agent_says(AgentEvent::SessionStarted { agent_session_id: "main-1".into(), model: None, mode: None });
+        rig.turn_ends();
+        let dir = std::env::temp_dir().join(format!("tilde-test-side-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out: Out = Arc::new(|_| {});
+        let sides = crate::side_chat::SideChats::new(fake_agents(&rig.fake), rig.store.clone(), out, Home::new(dir.join("home")), &dir);
+        sides.send("s1#side-a", Path::new("/work"), None, Some("opus".into()), None, "where is the typo?", "q1").unwrap();
+        rig.agent_says(AgentEvent::SessionStarted { agent_session_id: "side-1".into(), model: None, mode: None });
+        rig.agent_says(AgentEvent::AssistantBlock {
+            message_id: "a1".into(),
+            block: Block::Text { text: "In the README.".into() },
+            parent_tool_id: None,
+        });
+        rig.agent_says(AgentEvent::TurnEnded { ok: true, duration_ms: None });
+        sides
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_moved_to_the_sidebar_becomes_a_chat_of_its_own() {
+        let rig = rig(LONG);
+        let sides = with_side_chat(&rig).await;
+        let id = rig.manager.adopt_side(&sides, "s1#side-a", Path::new("/elsewhere"), false).await.unwrap();
+
+        // An ordinary chat in the same project, on the side chat's own session.
+        let chat = rig.store.session(&id).unwrap().unwrap();
+        assert_eq!(chat.project_path, "/work");
+        assert_eq!(chat.agent, crate::agent::CLAUDE);
+        assert_eq!(chat.agent_session_id.as_deref(), Some("side-1"));
+        assert_eq!(chat.model, "opus");
+        // Its chat was planning; it doesn't have to.
+        assert_eq!(chat.mode, "default");
+        // Its history: where it came from, then what was said in the side chat.
+        let events = rig.store.events(&id).unwrap();
+        assert!(matches!(&events[0], AgentEvent::FromSide { title } if title.ends_with("Hello there")));
+        assert!(matches!(&events[1], AgentEvent::UserMessage { text, .. } if text == "where is the typo?"));
+        assert!(events.iter().any(|e| matches!(e, AgentEvent::AssistantBlock { block: Block::Text { text }, .. } if text == "In the README.")));
+        assert!(matches!(events.last(), Some(AgentEvent::TurnEnded { .. })));
+        // The chat it came from is untouched, and nothing was started.
+        assert_eq!(rig.store.session("s1").unwrap().unwrap().agent_session_id.as_deref(), Some("main-1"));
+        assert_eq!(rig.fake.spawns.lock().unwrap().len(), 2);
+        // The side chat is gone.
+        assert!(rig.manager.adopt_side(&sides, "s1#side-a", Path::new("/work"), false).await.is_err());
+
+        // Its next message resumes that session as a main chat, told what changed.
+        rig.manager
+            .send_message(&id, crate::agent::CLAUDE, "/work".into(), Some("default".into()), None, None, "fix it", &[], "m2", &[])
+            .await
+            .unwrap();
+        assert_eq!(rig.fake.spawns.lock().unwrap().last().unwrap(), &(Some("side-1".to_string()), Some("default".to_string())));
+        assert_eq!(*rig.fake.retold.lock().unwrap(), [false, false, true]);
+        let told = rig.told().last().unwrap().clone();
+        assert!(told.starts_with("say (From the app, not the user: The user moved this side chat into a chat of its own"), "{told}");
+        assert!(told.contains("You work in /work now.)"), "{told}");
+        assert!(told.ends_with("\n\nfix it"), "{told}");
+        // Told once: a later start is an ordinary resume.
+        assert!(!rig.store.retell(&id));
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_moved_because_its_agent_asked_carries_on_at_once() {
+        let rig = rig(LONG);
+        let sides = with_side_chat(&rig).await;
+        let id = rig.manager.adopt_side(&sides, "s1#side-a", Path::new("/work"), true).await.unwrap();
+        assert_eq!(rig.fake.spawns.lock().unwrap().last().unwrap().0.as_deref(), Some("side-1"));
+        assert_eq!(rig.fake.retold.lock().unwrap().last(), Some(&true));
+        let told = rig.told().last().unwrap().clone();
+        assert!(told.starts_with("say The user moved this side chat into a chat of its own"), "{told}");
+        assert!(told.ends_with("Now do what the user asked for."), "{told}");
+        // The note isn't shown, and isn't told again.
+        assert!(!rig.store.events(&id).unwrap().iter().any(|e| matches!(e, AgentEvent::UserMessage { text, .. } if text.contains("moved"))));
+        assert_eq!(rig.store.take_pending_note(&id).unwrap(), None);
     }
 }
