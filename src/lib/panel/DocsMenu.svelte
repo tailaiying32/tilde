@@ -2,8 +2,9 @@
   // The docs button at the end of the docs view's row, and its menu: this
   // chat's plan and docs, and the project's docs (shared by all its chats),
   // read fresh each time it opens. A row opens its doc, named by its first
-  // heading; right-clicking it offers pin, rename and delete. Each
-  // group's + starts a doc there. A pinned doc sits in the
+  // heading (an HTML doc by its title); right-clicking it offers pin,
+  // rename and delete. Markdown and HTML docs are listed together: a doc's
+  // name is left to say what it is. Each group's + starts a doc there. A pinned doc sits in the
   // sidebar's pinned section, and comes first here. A doc can be
   // dragged to the other group (saved to the project, or moved back into the
   // chat), onto the tab row (opened), into the message box (added like a
@@ -14,6 +15,7 @@
   import { dropFiles, type DocEntry } from "../ipc";
   import { PLAN_TAB, type Chat } from "../state/chat.svelte";
   import { isUntitled } from "../state/docTitle";
+  import { DOC_FILE } from "../paths";
   import { pins } from "../state/pins.svelte";
   import { pinDrop } from "../state/pinDrop.svelte";
 
@@ -117,7 +119,7 @@
   }
 
   /** A name without its ending, for renaming. */
-  const stem = (name: string) => name.replace(/\.(md|markdown)$/i, "");
+  const stem = (name: string) => name.replace(DOC_FILE, "");
 
   async function finishRename(path: string, name: string, save: boolean, text: string) {
     renaming = null;

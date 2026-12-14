@@ -17,6 +17,24 @@ export function docTitle(text: string): string | null {
   return title || null;
 }
 
+/**
+ * A page's title: what its `<title>` holds, if it has one with text. The
+ * core has the same rule (`page_title` in docs.rs); keep the two in step.
+ */
+export function pageTitle(text: string): string | null {
+  const found = text.match(/<title(?=[>\s])[^>]*>([\s\S]*?)<\/title/i);
+  if (!found) return null;
+  const title = found[1]
+    .trim()
+    .replace(/\s+/g, " ")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&amp;/g, "&");
+  return title || null;
+}
+
 /** A doc the user started whose file hasn't taken a name yet: `untitled.md`, `untitled-2.md`... */
 export function isUntitled(path: string): boolean {
   const name = path.split(/[\\/]/).pop() ?? "";

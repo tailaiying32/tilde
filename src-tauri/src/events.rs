@@ -357,6 +357,25 @@ pub enum AgentEvent {
         to: String,
         model: Option<String>,
     },
+    /// A side chat's agent needs to change files or run commands, which a side
+    /// chat can't: the user is asked whether to move it into a chat of its
+    /// own. Not saved: side chats aren't, and the chat it becomes has no use
+    /// for the question.
+    SideMoveAsk {
+        request_id: String,
+        /// The request's tool call, so the chat can fold it away.
+        tool_id: Option<String>,
+        /// What the agent wants to do, in a few words.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// The chat began as a side chat of the chat titled `title` and was moved
+    /// to a chat of its own. Its agent remembers that chat up to when the
+    /// side chat started; the history holds only the side chat's part. Saved,
+    /// so the chat keeps the line that says so.
+    FromSide {
+        title: String,
+    },
     /// The user edited a plan before approving it; the agent works from this
     /// text. Saved, so the plan shows as approved after a restart.
     PlanEdited {
@@ -402,7 +421,7 @@ pub enum AgentEvent {
         added: u32,
         removed: u32,
     },
-    /// The agent asked the side panel to show something: a markdown file as
+    /// The agent asked the side panel to show something: a markdown or HTML file as
     /// a tab (`path`), or a view (`view`: plan, browser, terminal or
     /// info), as asked with `tilde_panel` or by opening a terminal tab with
     /// `tilde-tab`. One of `path` and `view` is set. Not saved: a reopened chat doesn't
@@ -444,6 +463,7 @@ impl AgentEvent {
                 | AgentEvent::BackgroundWork { .. }
                 | AgentEvent::TaskProgress { .. }
                 | AgentEvent::TitleChanged { .. }
+                | AgentEvent::SideMoveAsk { .. }
                 | AgentEvent::PrsChanged { .. }
                 | AgentEvent::BrowserTabs { .. }
                 | AgentEvent::TerminalTabs { .. }

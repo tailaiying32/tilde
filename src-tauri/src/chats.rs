@@ -470,6 +470,14 @@ pub fn render(chat: &SessionRow, events: &[AgentEvent], upto_turn: Option<usize>
             switched = Some(format!("(the chat moved from {} to {}{model} here)", agent_name(from), agent_name(to)));
             continue;
         }
+        // The first line of a chat that was a side chat: it goes with its first message.
+        if let AgentEvent::FromSide { title } = event {
+            switched = Some(format!(
+                "(this chat began as a side chat of the chat \"{title}\" and was moved to a chat of its own; \
+                 its agent also remembers that chat up to then)"
+            ));
+            continue;
+        }
         let Some(turn) = turns.last_mut() else { continue };
         match event {
             // A subagent's own steps stay out; the call that started it shows.

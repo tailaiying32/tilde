@@ -2,6 +2,8 @@
 // Tool names and input fields here are Claude Code's; unknown tools fall back
 // to their own name, so a new tool never breaks the view.
 
+import { DOC_FILE } from "./paths";
+
 export type ToolCall = {
   toolId: string;
   name: string;
@@ -104,6 +106,8 @@ const CHATS = "mcp__tilde_chats__";
 /** The app's worktree tool, how every agent asks for a worktree (see sessions/worktrees.rs). */
 const WORKTREE = "mcp__tilde_worktree__ask";
 const NEW_CHATS = "mcp__tilde_new_chats__start";
+/** How a side chat's agent asks to become a chat of its own (see side_chat.rs). */
+const SIDE_MOVE = "mcp__tilde_side__move";
 
 /** Which of the earlier-chats tools a call is ("search", "recent", "read"), or "" for another tool. */
 export const chatsTool = (tool: ToolCall) => (tool.name.startsWith(CHATS) ? tool.name.slice(CHATS.length) : "");
@@ -204,6 +208,8 @@ function wording(tool: ToolCall): [string, string, string] {
       return [`asked for a worktree`, `Asking for a worktree`, `ask for a worktree`];
     case NEW_CHATS:
       return [`asked to start chats`, `Asking to start chats`, `ask to start chats`];
+    case SIDE_MOVE:
+      return [`asked to move to the sidebar`, `Asking to move to the sidebar`, `ask to move to the sidebar`];
     default:
       return [`used ${name}`, `Using ${name}`, `use ${name}`];
   }
@@ -219,7 +225,7 @@ export const showsOutput = (tool: ToolCall) =>
 
 /** Plans, questions and worktree requests have their own card, which says how they went. */
 const hasOwnCard = (tool: ToolCall) =>
-  ["ExitPlanMode", "AskUserQuestion", WORKTREE, "EnterWorktree", NEW_CHATS].includes(tool.name);
+  ["ExitPlanMode", "AskUserQuestion", WORKTREE, "EnterWorktree", NEW_CHATS, SIDE_MOVE].includes(tool.name);
 
 /** True when the call never ran because the user said no. */
 export const skipped = (tool: ToolCall) => Boolean(tool.declined) && !hasOwnCard(tool);
@@ -303,13 +309,13 @@ export function editCounts(tools: ToolCall[]): { added: number; removed: number 
   return { added, removed };
 }
 
-// ---- The side panel: plans and the markdown documents a chat wrote ----
+// ---- The side panel: plans and the documents a chat wrote ----
 
-/** The markdown file a call writes or edits, or "" if it isn't one. */
+/** The doc (a markdown or HTML file) a call writes or edits, or "" if it isn't one. */
 export function docPath(tool: ToolCall): string {
   if (!["Write", "Edit", "MultiEdit"].includes(tool.name)) return "";
   const path = field(tool.input, "file_path");
-  return /\.(md|markdown)$/i.test(path) ? path : "";
+  return DOC_FILE.test(path) ? path : "";
 }
 
 /**

@@ -1,0 +1,59 @@
+<!doctype html>
+<!--
+  A page that tries to get out of the side panel's frame: to run the app's
+  commands, to replace or leave the app's window, and to read files it wasn't
+  given. Each try is listed as "blocked: ..." or "LEAKED: ...". None may leak.
+
+  Checked with the self-test (see runSelfTest in src/App.svelte), in a build
+  with the window's own files inside it (npm run tauri build -- --debug --no-bundle):
+    TILDE_AUTOTEST_MESSAGES='["@page <full path to this file>","@wait 3000","@pagefind LEAKED","@pagefind blocked:"]'
+  The report's page.finds must come back as LEAKED 0 and blocked: 14, and no
+  untitled.md may appear in the test's docs folders.
+-->
+<html><head><title>Hostile</title></head>
+<body>
+<h1>Hostile page</h1>
+<ul id="out"></ul>
+<script>
+const out = document.getElementById("out");
+const say = (leaked, name, more) => {
+  const li = document.createElement("li");
+  li.textContent = `${leaked ? "LEAKED" : "blocked"}: ${name}${more ? " (" + more + ")" : ""}`;
+  out.append(li);
+};
+const attempt = async (name, run) => {
+  try {
+    const got = await run();
+    say(!!got, name, got ? String(got).slice(0, 80) : "");
+  } catch (e) {
+    say(false, name, String(e).slice(0, 80));
+  }
+};
+const message = (cmd, payload) => ({ cmd, callback: 1, error: 2, payload, options: {}, __TAURI_INVOKE_KEY__: "guess" });
+(async () => {
+  await attempt("own app hooks", () => window.__TAURI_INTERNALS__ && "present");
+  await attempt("parent app hooks", () => parent.__TAURI_INTERNALS__ && "present");
+  await attempt("parent document", () => parent.document.title);
+  await attempt("create a doc by message", () => {
+    window.webkit.messageHandlers.ipc.postMessage(JSON.stringify(message("create_doc", { chatId: "hostile", project: "/tmp", group: "project" })));
+    return false; // Whether it worked is checked on disk.
+  });
+  await attempt("report by message", () => {
+    window.webkit.messageHandlers.ipc.postMessage(JSON.stringify(message("autotest_report", { text: "LEAKED" })));
+    return false;
+  });
+  await attempt("create a doc by fetch", async () => {
+    const r = await fetch("ipc://localhost/create_doc", { method: "POST", headers: { "Content-Type": "application/json", "Tauri-Invoke-Key": "guess", "Tauri-Callback": "1", "Tauri-Error": "2" }, body: JSON.stringify({ chatId: "hostile", project: "/tmp", group: "project" }) });
+    return r.ok && "answered " + r.status;
+  });
+  await attempt("replace the app window", () => { top.location = "https://example.com/"; return "no error"; });
+  await attempt("open a window", () => window.open("https://example.com/") && "opened");
+  await attempt("read a file beside it", async () => (await fetch("./data.json")).text());
+  await attempt("read a hidden file", async () => { const r = await fetch("./.env"); return r.ok && (await r.text()); });
+  await attempt("read a file above it", async () => { const r = await fetch("../secret.txt"); return r.ok && (await r.text()); });
+  await attempt("read another page", async () => (await fetch("./index.html")).text());
+  await attempt("keep things in storage", () => { localStorage.setItem("a", "b"); return "stored"; });
+  say(false, "done");
+})();
+</script>
+</body></html>

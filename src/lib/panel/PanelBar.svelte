@@ -12,10 +12,12 @@
   import { PLAN_TAB, type Chat } from "../state/chat.svelte";
   import { terminals } from "../state/terminals.svelte";
   import { baseName } from "../tools";
-  import { TabDrag, type PinTo } from "./tabDrag.svelte";
+  import { TabDrag, type DropOut } from "./tabDrag.svelte";
   import ContextMenu, { type MenuItem } from "../ContextMenu.svelte";
   import { listDocs } from "../ipc";
   import { pins } from "../state/pins.svelte";
+  import { pinDrop } from "../state/pinDrop.svelte";
+  import { sideDrop } from "../state/sideDrop.svelte";
 
   let { chat }: { chat: Chat } = $props();
 
@@ -102,6 +104,35 @@
     }
     return chat.sides.map((side) => ({ id: side.sessionId, name: names.get(side.sessionId)! }));
   });
+
+  /** Whether a side chat can become a chat of its own: one that was asked something, and isn't on its way already. */
+  function canMove(id: string): boolean {
+    const side = chat.sides.find((s) => s.sessionId === id);
+    return !!side && side.started && !side.movingOut;
+  }
+
+  /** A side chat's tab dropped on the sidebar becomes a chat there. */
+  function toSidebar(id: string, name: string): DropOut | undefined {
+    if (!canMove(id)) return undefined;
+    const project = chat.projectPath.trim();
+    return {
+      label: name,
+      on: { track: (x, y, label) => sideDrop.track(x, y, label, project), end: () => sideDrop.end() },
+      drop: () => void chat.sideToSidebar(id),
+    };
+  }
+
+  function sideTabMenu(e: MouseEvent, id: string) {
+    e.preventDefault();
+    tabMenu = {
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        { label: "move to sidebar", run: () => void chat.sideToSidebar(id), disabled: !canMove(id) },
+        { label: "end", run: () => void chat.endSide(id) },
+      ],
+    };
+  }
 
   // ---- Chat info: the subagent picked last, and a menu of them all ----
   let agentMenu = $state(false);
@@ -239,9 +270,9 @@
   }
 
   /** A doc tab's drop on the pinned section, for one not pinned yet. */
-  function pinTo(path: string): PinTo | undefined {
+  function pinTo(path: string): DropOut | undefined {
     if (pins.has(path) || canPin(path) !== "yes") return undefined;
-    return { label: label(path), pin: () => void chat.pin(path) };
+    return { label: label(path), on: pinDrop, drop: () => void chat.pin(path) };
   }
 
   let tabMenu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
@@ -507,14 +538,17 @@
           class:held={id === drag.id}
           data-tab={id}
         >
+          <!-- Right-click, or a drag to the sidebar, makes it a chat of its own. -->
           <button
             onclick={() => chat.pickSide(id)}
+            oncontextmenu={(e) => sideTabMenu(e, id)}
             onpointerdown={(e) =>
               drag.start(
                 e,
                 id,
                 () => chat.sides.map((s) => s.sessionId),
                 (id, to) => chat.moveSide(id, to),
+                toSidebar(id, name),
               )}>{name}</button
           >
           <button class="shut" title="End" onclick={() => chat.endSide(id)}>×</button>

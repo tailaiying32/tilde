@@ -53,12 +53,71 @@ function switchedOn(): string {
   return [...new Set(titles)].slice(0, 12).join(", ");
 }
 
+/** Code as one line, cut short: enough to find it in the source. */
+function code(fn: unknown, max: number): string {
+  if (typeof fn !== "function") return "(none)";
+  const text = Function.prototype.toString.call(fn).replace(/\s+/g, " ");
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+/** A value's kind and size, never what it says. */
+function shape(v: unknown): string {
+  if (v === null || v === undefined || typeof v === "boolean" || typeof v === "number") return String(v);
+  if (typeof v === "string") return `string(${v.length})`;
+  if (typeof v === "function") return "function";
+  if (Array.isArray(v)) return `array(${v.length})`;
+  if (v instanceof Map || v instanceof Set) return `${v.constructor.name}(${v.size})`;
+  try {
+    const keys = Object.keys(v as object);
+    return `{${keys.slice(0, 8).join(",")}${keys.length > 8 ? ",…" : ""}}`;
+  } catch {
+    return "object";
+  }
+}
+
+type Reaction = { fn?: unknown; parent?: Reaction | null };
+type Written = { reactions?: Reaction[] | null };
+
+/**
+ * What Svelte was running when it gave up, from its loop guard (see
+ * nameLoops in vite.config.ts): the last effect it queued, under what, and
+ * each piece of state the loop's last round wrote, with the code that
+ * reads it. The looping effect is one of those readers.
+ */
+function culprit(effect: Reaction | null, batch: { current?: Map<Written, [unknown, boolean]> } | null): string[] {
+  const lines: string[] = [];
+  const under: string[] = [];
+  for (let e = effect?.parent; e && under.length < 3; e = e.parent) if (e.fn) under.push(code(e.fn, 140));
+  lines.push(`last queued: ${code(effect?.fn, 700)}${under.length ? ` | under: ${under.join(" < ")}` : ""}`);
+  let n = 0;
+  for (const [source, [value]] of batch?.current ?? []) {
+    if (++n > 6) break;
+    const readers = (source.reactions ?? []).slice(0, 5).map((r) => code(r.fn, 320));
+    lines.push(`wrote ${shape(value)}, read by ${source.reactions?.length ?? 0}: ${readers.join(" || ")}`);
+  }
+  return lines;
+}
+
 /** Starts watching this window for effect loops. `label` is the window's name in the log. */
 export function watchLoops(label: string): void {
   let seen = 0;
   let reports = 0;
   let quiet = 0;
   let observer: MutationObserver | null = null;
+
+  // Svelte calls this just before each loop error. The first few are
+  // logged, and only when they differ from the one before.
+  let named = 0;
+  let lastNamed = "";
+  (globalThis as { __tildeLoop?: unknown }).__tildeLoop = (effect: Reaction | null, batch: Parameters<typeof culprit>[1]) => {
+    if (named >= 4) return;
+    const lines = culprit(effect, batch);
+    const all = lines.join("\n");
+    if (all === lastNamed) return;
+    lastNamed = all;
+    named++;
+    for (const line of lines) logUi("error", `loop watch (${label}): ${line}`);
+  };
 
   /** What changed on the page since the last pause: the loop's own redraws, mostly. */
   function changes(): string {

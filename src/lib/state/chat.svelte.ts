@@ -46,6 +46,8 @@ import {
   sideWithdrawMessage,
   handOverPlan,
   SIDE_GONE,
+  sideDeclineMove,
+  sideMove,
   sideSend,
   signIn,
   fileKind,
@@ -85,9 +87,10 @@ import { ChatInfo } from "./chatInfo.svelte";
 import { loadGapState, saveGapState } from "../diff/gapState";
 import { terminals } from "./terminals.svelte";
 import { pins } from "./pins.svelte";
-import { docTitle, fileStemFor, isBlankDoc, isUntitled, NEW_DOC, withTitle } from "./docTitle";
+import { docTitle, fileStemFor, isBlankDoc, isUntitled, NEW_DOC, pageTitle, withTitle } from "./docTitle";
 import { saveStagedImages } from "../chat/docImages";
-import { SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
+import { DOC_FILE, isPage, SHOWN_IMAGE, SHOWN_VIDEO } from "../paths";
+import { formatPageComments, pageCommentList } from "../chat/pageSource";
 
 /** What the side panel shows. */
 export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "changes";
@@ -95,7 +98,7 @@ export type PanelView = "docs" | "side" | "browser" | "terminal" | "info" | "cha
 /** The browser tool that opens a page (see browser.rs). */
 const BROWSER_OPEN = "mcp__tilde_browser__open";
 /** Questions from the app itself, answered with a message: they outlive the turn. */
-const APP_QUESTIONS: ApprovalItem["approval"][] = ["worktree", "new_chats", "site"];
+const APP_QUESTIONS: ApprovalItem["approval"][] = ["worktree", "new_chats", "site", "side_move"];
 
 /** How a chat picked with @ is kept among a message's files: `chat:<id>`. */
 const CHAT_PATH = "chat:";
@@ -127,9 +130,10 @@ export type ApprovalItem = {
   type: "approval";
   requestId: string;
   /** "worktree": the agent asked for a worktree; "new_chats": to start chats;
-   *  "site": the browser asks whether the agent may use a site. The app shows
+   *  "site": the browser asks whether the agent may use a site; "side_move":
+   *  a side chat's agent asks to become a chat of its own. The app shows
    *  each as its own card. */
-  approval: ApprovalKind | "worktree" | "new_chats" | "site";
+  approval: ApprovalKind | "worktree" | "new_chats" | "site" | "side_move";
   toolName: string;
   title: string;
   input: unknown;
@@ -157,6 +161,8 @@ export type ApprovalItem = {
   /** For the site question: the site, and the page the agent was on or asked for. */
   site?: string;
   url?: string;
+  /** For a side chat's question to become a chat: what its agent wants to do there. */
+  reason?: string;
 };
 export type ErrorItem = { id: number; type: "error"; text: string };
 /** A faint one-line remark from the app, e.g. "stopped". */
@@ -182,7 +188,21 @@ export type SignInItem = {
   error?: string;
 };
 
-/** A markdown file the chat wrote, as a tab in the side panel. */
+/** Self-test only: what the test can do with the HTML doc on show (see HtmlDoc.svelte). */
+export type PageProbe = {
+  /** Whether the page loaded with its helper in it (waits up to 10 s). */
+  ready: () => Promise<boolean>;
+  /** How many matches find has for `query` in the page. */
+  find: (query: string) => Promise<number>;
+  /**
+   * Selects the first `quote` in the page and comments `text` on it: the
+   * element the page said it is in, and whether the "+ comment" button sat
+   * by it. Null when the page has no such text.
+   */
+  comment: (quote: string, text: string) => Promise<{ element: string; inside: string; button: boolean } | null>;
+};
+
+/** A doc (a markdown or HTML file) the chat wrote or a link opened, as a tab in the side panel. */
 export type DocTab = { path: string; text: string; /** Its tab was closed; the text still follows edits. */ closed?: boolean };
 
 /** The plan's tab in the side panel. Documents use their file path. */
@@ -708,10 +728,10 @@ export class Chat {
     return pins.has(path);
   }
 
-  /** A doc's name as the app shows it: its first heading, else its file name. */
+  /** A doc's name as the app shows it: its first heading (a page's `<title>`), else its file name. */
   docLabel(path: string): string {
     const doc = this.docs.find((d) => d.path === path);
-    const title = doc?.text ? docTitle(doc.text) : null;
+    const title = doc?.text ? (isPage(path) ? pageTitle(doc.text) : docTitle(doc.text)) : null;
     if (title) return title;
     const name = baseName(path);
     return isUntitled(path) ? "untitled" : name;
@@ -834,7 +854,7 @@ export class Chat {
    * said, and it can be saved to the project.
    */
   isChatDoc(path: string): boolean {
-    return this.inOwnFolder(path) && /\.(md|markdown)$/i.test(path);
+    return this.inOwnFolder(path) && DOC_FILE.test(path);
   }
 
   /** Said to the agent with the next message the user sends, then dropped. */
@@ -1588,6 +1608,9 @@ export class Chat {
     }
   }
 
+  /** Self-test only: the HTML doc on show, as a page that can be driven. */
+  pageProbe: PageProbe | null = null;
+
   /** Self-test only: puts a comment on the first match of `quote` in a tab's text. */
   addTestComment(tab: string, text: string, quote: string, comment: string): void {
     const from = text.indexOf(quote);
@@ -1627,8 +1650,10 @@ export class Chat {
     const name = path.split(/[\\/]/).pop() || path;
     const where = `[${name}](<${path}>)`;
     if (!pending.length) return `About ${where}:\n\n${note}`;
-    if (!note) return formatComments(pending, text, where);
-    return `Comments on ${where}:\n\n${note}\n\n${commentList(pending, text)}`;
+    // A page's comments are on what it shows; they say where that is in its source.
+    const page = isPage(path);
+    if (!note) return page ? formatPageComments(pending, text, where) : formatComments(pending, text, where);
+    return `Comments on ${where}:\n\n${note}\n\n${page ? pageCommentList(pending, text) : commentList(pending, text)}`;
   }
 
   /** Sent comments stay, faint, until the turn that takes their message ends. */
@@ -1700,13 +1725,13 @@ export class Chat {
   }
 
   /**
-   * Opens a dropped file: a markdown file as a tab in the side panel, like a
+   * Opens a dropped file: a markdown or HTML file as a tab in the side panel, like a
    * link to one; anything else in its own app. Says so in the chat when it can't.
    */
   openDropped(path: string): void {
     // A chat picked with @ is kept like a file, with `chat:<id>` as its path.
     if (path.startsWith(CHAT_PATH)) this.onOpenChat?.(path.slice(CHAT_PATH.length));
-    else if (/\.(md|markdown)$/i.test(path)) void this.openFile(path);
+    else if (DOC_FILE.test(path)) void this.openFile(path);
     else if (SHOWN_IMAGE.test(path) || SHOWN_VIDEO.test(path)) this.openImage({ path });
     else openFile(path).catch((e) => this.showError(String(e)));
   }
@@ -1756,14 +1781,18 @@ export class Chat {
     this.openPanel(path);
   }
 
-  /** A call that wrote or edited a markdown file adds its tab, or updates it. */
+  /** A call that wrote or edited a doc adds its tab, or updates it. */
   private trackDocument(tool: ToolItem): void {
     const written = docPath(tool);
     if (!written || written === this.planPath) return;
     // A doc written before the chat's folder moved has its tab at the new place.
     const path = this.currentPath(written);
     const doc = this.docs.find((d) => d.path === path);
-    const text = textAfter(tool, doc?.text);
+    // An HTML file outside the chat's folder is most often the work itself (a
+    // site's index.html), not a doc written for the user: it gets a tab only
+    // as one of the project's docs, or by its link.
+    const loosePage = isPage(path) && !doc && !this.isChatDoc(path);
+    const text = loosePage ? null : textAfter(tool, doc?.text);
     if (text === null) {
       // The edit doesn't say what the file holds now (Cursor's tools never
       // do), but a doc in the chat's folder is read from disk, and so is one
@@ -1868,6 +1897,8 @@ export class Chat {
   onSent: (() => void) | null = null;
   /** Opens another chat, by its ID or the start of it. Set by the window; a side chat has none. */
   onOpenChat: ((id: string) => void) | null = null;
+  /** One of this chat's side chats became the chat with this ID. Set by the window, which opens it. */
+  onSideMoved: ((id: string) => void) | null = null;
   /** Answer every approval this way. Used by the self-test only. */
   autoAnswer: Decision | null = null;
   /** Self-test only: a line added to the next plan before it is auto-approved. */
@@ -2165,6 +2196,26 @@ export class Chat {
         });
         break;
       }
+
+      // A side chat's agent was asked for work that changes things.
+      case "side_move_ask":
+        this.push<ApprovalItem>({
+          type: "approval",
+          requestId: event.request_id,
+          approval: "side_move",
+          toolName: "",
+          title: "",
+          input: null,
+          toolId: event.tool_id,
+          alwaysLabel: null,
+          reason: event.reason ?? undefined,
+        });
+        break;
+
+      // The first line of a chat that was a side chat.
+      case "from_side":
+        this.push({ type: "note", text: event.title ? `moved here from a side chat of “${event.title}”` : "moved here from a side chat" });
+        break;
 
       // The core's record of the pick. Live, the card already shows it.
       case "site_chosen": {
@@ -2670,8 +2721,18 @@ export class Chat {
    * view, or closes.
    */
   async endSide(id: string | undefined = this.side?.sessionId): Promise<void> {
+    if (!id || !this.dropSide(id)) return;
+    try {
+      await sideEnd(id);
+    } catch {
+      // Nothing running to end.
+    }
+  }
+
+  /** Takes a side chat's tab out of the row; false if it isn't there. */
+  private dropSide(id: string): boolean {
     const at = this.sides.findIndex((s) => s.sessionId === id);
-    if (at < 0 || !id) return;
+    if (at < 0) return false;
     const wasShown = this.side?.sessionId === id;
     this.sides.splice(at, 1);
     if (wasShown) this.sideShown = this.sides[Math.min(at, this.sides.length - 1)]?.sessionId ?? null;
@@ -2679,10 +2740,48 @@ export class Chat {
       this.panelView = this.browserOn ? "browser" : this.terminalOn ? "terminal" : "docs";
       this.panelOpen = this.panelOpen && this.hasPanelWork;
     }
+    return true;
+  }
+
+  /** A side chat is on its way to the sidebar. */
+  movingOut = $state(false);
+
+  /**
+   * Moves a side chat (the one on show if none is named) to the sidebar: it
+   * becomes a chat of its own, which opens in its place, and its tab here
+   * goes. `goOn`: its agent asked for this and carries on at once. One that
+   * hasn't been asked anything has nothing to move. Returns whether it moved.
+   */
+  async sideToSidebar(id: string | undefined = this.side?.sessionId, goOn = false): Promise<boolean> {
+    const side = this.sides.find((s) => s.sessionId === id);
+    if (!side || !id || !side.started || side.movingOut) return false;
+    side.movingOut = true;
+    let moved: string;
     try {
-      await sideEnd(id);
-    } catch {
-      // Nothing running to end.
+      moved = await sideMove(id, this.projectPath.trim(), goOn);
+    } catch (e) {
+      side.movingOut = false;
+      side.showError(String(e));
+      return false;
+    }
+    // The core has forgotten it: only its tab is left to go.
+    this.dropSide(id);
+    this.onSideMoved?.(moved);
+    return true;
+  }
+
+  /** The answer to a side chat's question to become a chat; asked of the side chat itself. */
+  async chooseSideMove(item: ApprovalItem, choice: "move" | "stay"): Promise<void> {
+    if (!this.owner) return;
+    if (choice === "move") {
+      await this.owner.sideToSidebar(this.sessionId, true);
+      return;
+    }
+    try {
+      await sideDeclineMove(this.sessionId, item.requestId);
+      if (!item.answered) item.answered = "deny";
+    } catch (e) {
+      this.push({ type: "error", text: String(e) });
     }
   }
 

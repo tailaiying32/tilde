@@ -114,6 +114,13 @@ export function shortBranch(branch: string): string {
   return branch.slice(prefix.length).replace(/-[0-9a-f]{6}$/, "");
 }
 
+/** Files the side panel shows as doc tabs: markdown, edited in place, and
+    HTML, shown as a live page. Keep in step with `is_doc` in src-tauri/src/docs.rs. */
+export const DOC_FILE = /\.(md|markdown|html?)$/i;
+
+/** An HTML doc: shown as a live page, looked at and never edited in the panel. */
+export const isPage = (path: string): boolean => /\.html?$/i.test(path);
+
 /** Image files the app shows: in the image view from a link, and drawn in the
     doc editor. Keep in step with `SHOWN_IMAGE_EXTENSIONS` in src-tauri/src/lib.rs. */
 export const SHOWN_IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;

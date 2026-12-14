@@ -1,4 +1,4 @@
-//! The side panel, opened by the agent: a markdown file as a tab, or one of
+//! The side panel, opened by the agent: a markdown or HTML file as a tab, or one of
 //! the panel's views. For when the user asks to see something, so it comes up
 //! without a click on a link.
 
@@ -14,7 +14,7 @@ pub const SERVER: &str = "tilde_panel";
 
 /// The line added to the agent's instructions.
 pub const INSTRUCTION: &str = "When the user asks to see, show, open or pull up something the side \
-panel can show (a markdown file or doc, the plan, the browser, the terminal, chat info, changes), \
+panel can show (a markdown or HTML file or doc, the plan, the browser, the terminal, chat info, changes), \
 open it with the tilde_panel show tool instead of pasting it into the chat or only linking it.";
 
 /// The views the tool can open besides a file.
@@ -42,7 +42,7 @@ pub fn call(out: &Out, chat_id: &str, tool: &str, args: &Value) -> Result<Vec<Va
             }
             (None, Some(view.to_string()), format!("Opened the {view} view in the side panel."))
         }
-        (None, None) => return Err("Give `path` (a markdown file) or `view`.".into()),
+        (None, None) => return Err("Give `path` (a markdown or HTML file) or `view`.".into()),
     };
     out(Envelope { session_id: chat_id.to_string(), event: AgentEvent::ShowPanel { path, view, tab: None } });
     Ok(vec![json!({ "type": "text", "text": said })])
@@ -54,13 +54,13 @@ pub fn tools() -> Value {
             "name": "show",
             "description": "Open something in the side panel beside the chat, opening the panel if it is \
 hidden. Use it when the user asks to see, show, open or pull up something: give `path` for a markdown file \
-(it opens as a tab), or `view` for one of the panel's views: plan \
+or an HTML file (it opens as a tab; an HTML file shows as a live page), or `view` for one of the panel's views: plan \
 (the latest plan), browser, terminal, info (chat info: context, tasks, subagents), or changes (git diff viewer). Other files don't show \
 in the panel; link them instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "The full path of a markdown file (.md or .markdown)." },
+                    "path": { "type": "string", "description": "The full path of a markdown file (.md or .markdown) or an HTML file (.html or .htm)." },
                     "view": { "type": "string", "enum": VIEWS },
                 },
             },
@@ -95,6 +95,18 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen[0].session_id, "c1");
         assert_eq!(seen[0].event, AgentEvent::ShowPanel { path: Some(path.into()), view: None, tab: None });
+    }
+
+    #[test]
+    fn opens_an_html_file() {
+        let dir = std::env::temp_dir().join(format!("tilde-panel-page-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mockup.html");
+        std::fs::write(&file, "<p>hi</p>").unwrap();
+        let (out, seen) = rig();
+        let path = file.to_str().unwrap();
+        call(&out, "c1", "show", &json!({ "path": path })).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].event, AgentEvent::ShowPanel { path: Some(path.into()), view: None, tab: None });
     }
 
     #[test]
