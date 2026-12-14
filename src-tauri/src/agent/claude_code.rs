@@ -2018,7 +2018,7 @@ mod tests {
         let side = launch_args(&opts(Some(SideOptions::default())));
         assert!(arg_after(&side, "--settings").is_none());
         let prompt = arg_after(&side, "--append-system-prompt").unwrap();
-        assert!(prompt.contains("This chat's docs (markdown files) are in /data/notes/chat-1."));
+        assert!(prompt.contains("This chat's docs (markdown and HTML files) are in /data/notes/chat-1."));
         assert!(prompt.contains("Don't write to them."));
         assert!(!prompt.contains("is this chat's own"), "a side chat can't write docs");
         assert!(!prompt.contains(CLAUDE_DOCS_INSTRUCTION));

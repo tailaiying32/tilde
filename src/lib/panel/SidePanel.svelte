@@ -5,7 +5,8 @@
   // the project's shells (see TerminalView). Browser: a web
   // page the agent can drive too (see BrowserView). Docs: one tab for the plan and one for each markdown file
   // the chat wrote or a link opened, edited in place and saved as the user
-  // types; the plan's answer buttons live at the foot
+  // types (an HTML file is a doc too, shown as the live page it is: see
+  // HtmlDoc); the plan's answer buttons live at the foot
   // of its tab while Claude waits (mouse only, like every approval: no key
   // approves a plan). Side chat: one tab for the side conversation, its own
   // message box at the foot. Chat info: the chat's context, tasks and
@@ -14,6 +15,7 @@
   import { contentClick } from "../clicks";
   import ChatView from "../chat/ChatView.svelte";
   import LiveMarkdown from "../chat/LiveMarkdown.svelte";
+  import HtmlDoc from "./HtmlDoc.svelte";
   import BrowserView from "./BrowserView.svelte";
   import TerminalView from "./TerminalView.svelte";
   import InfoView from "./InfoView.svelte";
@@ -23,7 +25,7 @@
   import { focusEnd } from "../chat/editing";
   import { onDestroy, tick, untrack } from "svelte";
   import { PLAN_TAB, planOutcome, type Chat, type DocTab } from "../state/chat.svelte";
-  import { folderOf } from "../paths";
+  import { folderOf, isPage } from "../paths";
   import { applyPanelWidth, DEFAULT_PANEL_WIDTH, loadPrefs, savePrefs } from "../themes";
   import { planOf } from "../tools";
   import { inOrder } from "../chat/comments";
@@ -137,6 +139,8 @@
 
   /** The editor on show, for jumping to a comment from the list. */
   let editor = $state<LiveMarkdown>();
+  /** The page on show (an HTML doc), for the same and for finding in it. */
+  let page = $state<HtmlDoc>();
   /** The tab's text, for finding in a plan that is only shown. */
   let docBody = $state<HTMLElement>();
   /** The tab's comments not sent yet. */
@@ -148,6 +152,7 @@
 
   function jump(id: string) {
     editor?.focusComment(id);
+    page?.focusComment(id);
   }
 
   function editComment(id: string, text: string) {
@@ -373,9 +378,9 @@
   <div class="docs" data-tabs="docs">
   {#key activeDoc ?? active}
     <!-- Find (Cmd+F) in the tab; a new tab starts with it closed. -->
-    <FindBar root={panel} searcher={() => (editor ? editor.searcher() : docBody ? domSearcher(docBody) : null)} />
+    <FindBar root={panel} searcher={() => (editor ? editor.searcher() : page ? page.searcher() : docBody ? domSearcher(docBody) : null)} />
     <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div class="body" bind:this={docBody} onmousedown={bodyPress} onclick={onClick} tabindex="-1">
+    <div class="body" class:paged={!!activeDoc && isPage(activeDoc.path)} bind:this={docBody} onmousedown={bodyPress} onclick={onClick} tabindex="-1">
       {#if !active}
         <!-- Every tab closed: nothing here; the docs menu opens one. -->
       {:else if active === PLAN_TAB && plan && chat.planPending}
@@ -390,6 +395,18 @@
         />
       {:else if active === PLAN_TAB}
         <Markdown {text} />
+      {:else if activeDoc && isPage(activeDoc.path)}
+        <!-- An HTML doc: the page it makes, looked at and commented on. -->
+        {@const doc = activeDoc}
+        <HtmlDoc
+          bind:this={page}
+          path={doc.path}
+          text={doc.text}
+          comments={chat.commentsFor(doc.path)}
+          oncomments={(list) => chat.setComments(doc.path, list)}
+          onerror={(message) => chat.showError(message)}
+          onprobe={(probe) => (chat.pageProbe = probe)}
+        />
       {:else if activeDoc}
         <!-- A document: the file itself, saved as the user types. -->
         {@const doc = activeDoc}
@@ -528,6 +545,12 @@
     overflow-y: auto;
     padding: var(--pad-y) var(--pad-x);
     outline: none;
+  }
+  /* A page fills the tab edge to edge and scrolls itself. */
+  .body.paged {
+    padding: 0;
+    overflow: hidden;
+    display: flex;
   }
   .foot {
     margin: 0 var(--pad-x) var(--foot-y);

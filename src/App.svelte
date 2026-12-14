@@ -42,6 +42,8 @@
     openFile,
   } from "./lib/ipc";
   import { attach } from "./lib/chat/images";
+  import { pageCommentList } from "./lib/chat/pageSource";
+  import { isPage } from "./lib/paths";
   import {
     followList,
     keepEfforts,
@@ -395,6 +397,8 @@
     let imageWords: string[] = [];
     /** What @bugreport got back. */
     let bugReportText: string | null = null;
+    /** What @page, @pagefind and @pagecomment came back with, in order. */
+    const pageReport = { ready: [] as boolean[], finds: [] as [string, number | null][], comments: [] as unknown[] };
     // Timed by the core: a hidden window's own timers run late.
     const pause = (ms: number) => autotestWait(ms);
     /** Resolves when the chat's process has exited. Driven by the event, not a timer. */
@@ -458,14 +462,17 @@
       //                  it is auto-answered (Approve or Keep planning, per @answer)
       //   @doccomment <quote>|<text>  comment <text> on <quote> in the open chat's first doc
       //   @sendcomments  send the first doc's comments, as its Send button does
+      //   @page <path>   open the HTML file at <path> as a doc and wait for its page
+      //   @pagefind <text>  find <text> in the page on show (the report's `page.finds`)
+      //   @pagecomment <quote>|<text>  select <quote> in the page on show and comment <text> on it
       //   @chatcomment <quote>|<text>  comment <text> on <quote> in the latest answer
       //   @sendchat <text>  send <text> with the chat comments, as the message box does
       //   @wait <ms>     do nothing for a while. With the window hidden or the screen
       //                  locked, the page is frozen while nothing happens and this never
       //                  ends; wait for an event (like @exited) instead.
       const [, directive, value = ""] =
-        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|moveside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments|pin|newdoc|closedoc)(?:\s+(\S+))?$/) ??
-        message.match(/^@(newdoc|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait)\s+(.+)$/s) ??
+        message.match(/^@(bugreport|model|mode|answer|worktree|newchats|turn|moved|stop|background|new|open|delete|close|exited|wait|endside|newside|moveside|image|file|browser|settings|termtab|termclose|docs|info|agent|agents|sendcomments|pin|newdoc|closedoc|page)(?:\s+(\S+))?$/) ??
+        message.match(/^@(newdoc|docedit|planedit|plancomment|doccomment|chatcomment|sendchat|terminal|termwait|pagefind|pagecomment)\s+(.+)$/s) ??
         [];
       const current = app.current;
       if (directive === "newdoc") {
@@ -494,6 +501,18 @@
         else if (current.docs[0]) current.addTestComment(current.docs[0].path, current.docs[0].text, quote, text);
       }
       if (directive === "sendcomments" && current.docs[0]) await current.sendComments(current.docs[0].path);
+      if (directive === "page") {
+        await current.openFile(value);
+        await tick();
+        // The tab's page is drawn a moment after its tab is.
+        for (let i = 0; i < 50 && !current.pageProbe; i++) await pause(100);
+        pageReport.ready.push((await current.pageProbe?.ready()) ?? false);
+      }
+      if (directive === "pagefind") pageReport.finds.push([value, (await current.pageProbe?.find(value)) ?? null]);
+      if (directive === "pagecomment") {
+        const [quote, text = ""] = value.split("|");
+        pageReport.comments.push((await current.pageProbe?.comment(quote, text)) ?? null);
+      }
       if (directive === "chatcomment") {
         const [quote, text = ""] = value.split("|");
         current.addTestChatComment(quote, text);
@@ -644,6 +663,13 @@
         {
           seconds: Math.round((performance.now() - started) / 100) / 10,
           bugReport: bugReportText,
+          page: {
+            ...pageReport,
+            // What the agent would be sent for the comments on the page on show.
+            message: isPage(current.activeTab)
+              ? pageCommentList(current.pendingComments(current.activeTab), current.docs.find((d) => d.path === current.activeTab)?.text ?? "")
+              : null,
+          },
           model: current.model,
           modelsUsed,
           modesAfter,

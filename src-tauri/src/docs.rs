@@ -1,6 +1,7 @@
 //! Markdown files shown as side panel tabs: ones the chat wrote and ones a
 //! link opened. The user edits them in the tab, saved as they type, and can
-//! start one (`create`). A doc in the chat's own folder can be saved to the
+//! start one (`create`). HTML files open as tabs too, shown as live pages
+//! (`pages.rs`): looked at, never edited here, named by their `<title>`. A doc in the chat's own folder can be saved to the
 //! project, which moves the file into the project's docs folder in the app's
 //! home folder (`home.rs`): outside the repo, shared by all the project's
 //! chats. The panel's docs menu lists both folders, and renames or deletes
@@ -28,13 +29,16 @@ pub struct Docs {
 }
 
 impl Docs {
-    /// The text of a markdown file, which may then be saved from the panel
-    /// (unless it isn't valid UTF-8: saving the shown text would change it).
+    /// The text of a doc. A markdown file may then be saved from the panel
+    /// (unless it isn't valid UTF-8: saving the shown text would change it);
+    /// a page never is.
     pub fn read(&self, path: &Path) -> Result<String, String> {
         let bytes = read_bytes(path)?;
         match String::from_utf8(bytes) {
             Ok(text) => {
-                self.readable.lock().unwrap().insert(path.to_path_buf());
+                if is_markdown(path) {
+                    self.readable.lock().unwrap().insert(path.to_path_buf());
+                }
                 Ok(text)
             }
             Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
@@ -186,8 +190,10 @@ pub fn lists(places: &Places) -> DocLists {
 
 /// How much of a file is read to find its title.
 const HEAD: u64 = 4096;
+/// The same for a page, whose `<title>` can sit under a long `<head>`.
+const PAGE_HEAD: u64 = 64 * 1024;
 
-/// The markdown files right in `folder`, newest first, leaving out hidden
+/// The docs right in `folder`, newest first, leaving out hidden
 /// files (like a save's side file), links, and leftovers with nothing in
 /// them (an untitled doc never written in, old empty notes). A missing
 /// folder has none.
@@ -200,7 +206,7 @@ fn list(folder: &Path) -> Vec<DocEntry> {
         .filter_map(|entry| {
             let path = entry.path();
             let head = head_of(&path)?;
-            let leftover = is_untitled(&path) || entry.file_name().eq_ignore_ascii_case("notes.md");
+            let leftover = is_markdown(&path) && (is_untitled(&path) || entry.file_name().eq_ignore_ascii_case("notes.md"));
             if leftover && is_blank(&head) {
                 return None;
             }
@@ -212,7 +218,7 @@ fn list(folder: &Path) -> Vec<DocEntry> {
 }
 
 /// One doc as the menu shows it, or `None` if it isn't a doc there (hidden,
-/// not markdown, a link, or gone).
+/// not markdown or HTML, a link, or gone).
 pub fn entry(path: &Path) -> Option<DocEntry> {
     entry_with(path, &head_of(path)?)
 }
@@ -220,11 +226,12 @@ pub fn entry(path: &Path) -> Option<DocEntry> {
 /// The start of a doc's text. `None` for what the menu never shows.
 fn head_of(path: &Path) -> Option<String> {
     let name = path.file_name()?.to_string_lossy().into_owned();
-    if name.starts_with('.') || !is_markdown(path) || !fs::symlink_metadata(path).ok()?.is_file() {
+    if name.starts_with('.') || !is_doc(path) || !fs::symlink_metadata(path).ok()?.is_file() {
         return None;
     }
     let mut bytes = Vec::new();
-    fs::File::open(path).ok()?.take(HEAD).read_to_end(&mut bytes).ok()?;
+    let most = if is_page(path) { PAGE_HEAD } else { HEAD };
+    fs::File::open(path).ok()?.take(most).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -238,7 +245,7 @@ fn entry_with(path: &Path, head: &str) -> Option<DocEntry> {
     Some(DocEntry {
         path: path.display().to_string(),
         name: path.file_name()?.to_string_lossy().into_owned(),
-        title: title_of(head),
+        title: if is_page(path) { page_title(head) } else { title_of(head) },
         modified,
         pinned: false,
     })
@@ -258,6 +265,33 @@ pub fn title_of(text: &str) -> Option<String> {
     let open = title.trim_end_matches('#');
     let title = if open.len() < title.len() && (open.is_empty() || open.ends_with([' ', '\t'])) { open.trim_end() } else { title };
     (!title.is_empty()).then(|| title.to_string())
+}
+
+/// A page's name in the app: what its `<title>` holds, if it has one with
+/// text. The window has the same rule (`docTitle.ts`).
+pub fn page_title(text: &str) -> Option<String> {
+    // ASCII only, so places in `lower` are places in `text`.
+    let lower = text.to_ascii_lowercase();
+    let mut from = 0;
+    let open = loop {
+        let at = from + lower[from..].find("<title")?;
+        let after = at + "<title".len();
+        // `<titles>` is some other tag.
+        match lower.as_bytes().get(after) {
+            Some(b'>') | Some(b' ') | Some(b'\t') | Some(b'\n') | Some(b'\r') => break after,
+            _ => from = after,
+        }
+    };
+    let start = open + lower[open..].find('>')? + 1;
+    let end = start + lower[start..].find("</title")?;
+    let title = text[start..end].split_whitespace().collect::<Vec<_>>().join(" ");
+    let title = title
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&");
+    (!title.is_empty()).then_some(title)
 }
 
 /// Nothing written yet: no text besides heading marks.
@@ -305,7 +339,7 @@ pub fn create(folder: &Path) -> Result<PathBuf, String> {
 pub fn name_once(path: &Path, title: &str, places: &Places) -> Result<Option<PathBuf>, String> {
     let source = managed(path, places)?;
     let stem = file_stem_for(title);
-    if !is_untitled(&source) || stem.is_empty() || is_untitled(Path::new(&stem)) {
+    if !is_markdown(&source) || !is_untitled(&source) || stem.is_empty() || is_untitled(Path::new(&stem)) {
         return Ok(None);
     }
     let folder = source.parent().ok_or("That isn't a file.")?;
@@ -326,7 +360,7 @@ pub fn name_once(path: &Path, title: &str, places: &Places) -> Result<Option<Pat
 /// its tab does. Any other doc is left alone. Whether it was removed.
 pub fn discard_empty(path: &Path, places: &Places) -> Result<bool, String> {
     let source = managed(path, places)?;
-    if !is_untitled(&source) || !is_blank(&String::from_utf8_lossy(&read_bytes(&source)?)) {
+    if !is_markdown(&source) || !is_untitled(&source) || !is_blank(&String::from_utf8_lossy(&read_bytes(&source)?)) {
         return Ok(false);
     }
     fs::remove_file(&source).map_err(|e| e.to_string())?;
@@ -334,7 +368,8 @@ pub fn discard_empty(path: &Path, places: &Places) -> Result<bool, String> {
 }
 
 /// Renames a doc in the chat's folder or the project's, keeping it in its
-/// folder. A name without `.md` keeps the doc's own ending. A name another
+/// folder. A name without the doc's kind of ending (`.md` for markdown,
+/// `.html` for a page) keeps the doc's own ending. A name another
 /// doc there has (in any case, as Mac disks ignore case) is refused, so
 /// nothing is overwritten. Returns the new path, or `None` if the name is
 /// the same.
@@ -347,7 +382,9 @@ pub fn rename(path: &Path, name: &str, places: &Places) -> Result<Option<PathBuf
     if name.contains(['/', '\\', ':']) || name.starts_with('.') || name.chars().any(char::is_control) {
         return Err("A name can't have slashes or colons, or start with a dot.".into());
     }
-    let file = if is_markdown(Path::new(name)) {
+    let named = Path::new(name);
+    let same_kind = if is_page(&source) { is_page(named) } else { is_markdown(named) };
+    let file = if same_kind {
         name.to_string()
     } else {
         let ext = source.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_else(|| "md".into());
@@ -401,12 +438,12 @@ pub fn in_project(path: &Path, places: &Places) -> Result<bool, String> {
     Ok(fs::canonicalize(&places.project).is_ok_and(|folder| file.parent() == Some(folder.as_path())))
 }
 
-/// A doc the menu may rename or delete: a markdown file (not a link) right
+/// A doc the menu may rename or delete: a markdown or HTML file (not a link) right
 /// inside the chat's folder or the project's docs folder. Returns it with
 /// its folder resolved.
 fn managed(path: &Path, places: &Places) -> Result<PathBuf, String> {
-    if !path.is_absolute() || !is_markdown(path) {
-        return Err("Only markdown docs can be changed here.".into());
+    if !path.is_absolute() || !is_doc(path) {
+        return Err("Only markdown and HTML docs can be changed here.".into());
     }
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return Err("That isn't a file.".into());
@@ -433,10 +470,22 @@ fn is_markdown(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
 }
 
+/// An HTML file: a doc shown as a live page, not edited in the panel.
+pub(crate) fn is_page(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+/// What the panel shows as a doc tab.
+pub(crate) fn is_doc(path: &Path) -> bool {
+    is_markdown(path) || is_page(path)
+}
+
 /// Moves a doc from the chat's folder into the project's docs folder (`docs`),
 /// keeping its name, or adding `-2`, `-3`... when that is taken: nothing is
 /// overwritten. Copied then removed, since a rename can't cross disks. Only a
-/// markdown file inside the chat's folder. Returns the new path.
+/// doc inside the chat's folder. Returns the new path.
 pub fn save_to_project(chat_folder: &Path, from: &Path, docs: &Path) -> Result<PathBuf, String> {
     let bytes = read_bytes(from)?;
     let folder = fs::canonicalize(chat_folder).map_err(|e| e.to_string())?;
@@ -509,11 +558,11 @@ fn move_into(bytes: &[u8], source: &Path, folder: &Path, stem: &str, ext: &str) 
     Err("Too many docs with that name there.".into())
 }
 
-/// A markdown file's bytes. Only absolute paths ending in `.md` or
-/// `.markdown`: the panel shows plans and docs, not whatever a link names.
+/// A doc's bytes. Only absolute paths ending in `.md`, `.markdown`, `.html`
+/// or `.htm`: the panel shows plans and docs, not whatever a link names.
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
-    if !is_markdown(path) || !path.is_absolute() {
-        return Err("Only markdown files open in the panel.".into());
+    if !is_doc(path) || !path.is_absolute() {
+        return Err("Only markdown and HTML files open in the panel.".into());
     }
     let file = fs::File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => "That file doesn't exist.".to_string(),
@@ -541,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_markdown_only() {
+    fn reads_docs_only() {
         let docs = Docs::default();
         let dir = folder("read");
         let doc = dir.join("Plan.MD");
@@ -618,7 +667,7 @@ mod tests {
 
         let txt = chat.join("a.txt");
         fs::write(&txt, "x").unwrap();
-        assert!(save_to_project(&chat, &txt, &project.join("docs")).is_err(), "markdown only");
+        assert!(save_to_project(&chat, &txt, &project.join("docs")).is_err(), "docs only");
         let outside = project.join("docs/ideas.md");
         assert!(save_to_project(&chat, &outside, &project.join("docs")).is_err(), "only from the chat folder");
 
@@ -703,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn the_menu_lists_markdown_newest_first() {
+    fn the_menu_lists_docs_newest_first() {
         let (root, places) = places("list");
         let old = places.chat.join("old.md");
         fs::write(&old, "a").unwrap();
@@ -922,5 +971,57 @@ mod tests {
         assert!(discard_empty(&outside, &places).is_err());
         assert!(outside.exists());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_page_is_a_doc_that_is_only_looked_at() {
+        let (root, places) = places("page");
+        let docs = Docs::default();
+        let page = places.chat.join("Mock.HTML");
+        fs::write(&page, "<!doctype html>\n<html><head>\n<title>\n  Sign &amp; in\n</title></head><body>hi</body></html>").unwrap();
+        let plain = places.project.join("bare.htm");
+        fs::write(&plain, "<p>no title</p>").unwrap();
+
+        assert!(docs.read(&page).unwrap().contains("<body>hi</body>"));
+        assert!(docs.write(&page, "changed").is_err(), "a page is never saved from the panel");
+        assert!(docs.save_image(&page, &format!("assets/paste-{}.png", uuid::Uuid::new_v4()), b"png").is_err());
+
+        let lists = lists(&places);
+        assert_eq!(names(&lists.chat), ["Mock.HTML"]);
+        assert_eq!(lists.chat[0].title.as_deref(), Some("Sign & in"));
+        assert_eq!(lists.project[0].title, None);
+        assert!(entry(&plain).is_some(), "a pinned page stays a doc");
+
+        // A page keeps its ending; a markdown ending is only part of its name.
+        let renamed = rename(&page, "sign in", &places).unwrap().unwrap();
+        assert_eq!(renamed.file_name().unwrap(), "sign in.HTML");
+        let again = rename(&renamed, "login.html", &places).unwrap().unwrap();
+        assert_eq!(again.file_name().unwrap(), "login.html");
+        let odd = rename(&again, "login.md", &places).unwrap().unwrap();
+        assert_eq!(odd.file_name().unwrap(), "login.md.html");
+
+        // An untitled page is no leftover of the user's: never renamed or dropped by the tab.
+        let untitled = places.chat.join("untitled.html");
+        fs::write(&untitled, "").unwrap();
+        assert_eq!(name_once(&untitled, "Anything", &places).unwrap(), None);
+        assert!(!discard_empty(&untitled, &places).unwrap());
+        assert!(untitled.exists());
+
+        let moved = save_to_project(&places.chat, &odd, &places.project).unwrap();
+        assert_eq!(moved.file_name().unwrap(), "login.md.html");
+        delete_with(&moved, &places, |file| fs::remove_file(file).map_err(|e| e.to_string())).unwrap();
+        assert!(!moved.exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_pages_title_is_its_title_tag() {
+        // Keep in step with `pageTitle` in docTitle.ts.
+        assert_eq!(page_title("<html><head><title>Plan</title>").as_deref(), Some("Plan"));
+        assert_eq!(page_title("<TITLE lang=\"en\">A  &lt;b&gt;\n title</TITLE>").as_deref(), Some("A <b> title"));
+        assert_eq!(page_title("<titles>no</titles><title>yes</title>").as_deref(), Some("yes"));
+        assert_eq!(page_title("<title>  </title>"), None);
+        assert_eq!(page_title("<title>never closed"), None);
+        assert_eq!(page_title("<h1>Heading</h1>"), None);
     }
 }

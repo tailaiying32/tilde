@@ -553,7 +553,9 @@ export const showLogs = () => invoke<void>("show_logs");
 /** Paths of the files on the system clipboard (copied in Finder or Explorer); none when it holds something else. */
 export const clipboardFiles = () => invoke<string[]>("clipboard_files");
 
-/** A markdown file's text, for a tab in the side panel. */
+/** The address the side panel's frame loads an HTML doc from: a small server of the app's own. */
+export const openPage = (path: string) => invoke<string>("open_page", { path });
+/** A doc's text, for a tab in the side panel. */
 export const readDoc = (path: string) => invoke<string>("read_doc", { path });
 /** Saves the user's edit to a markdown file the panel has read. */
 export const writeDoc = (path: string, text: string) => invoke<void>("write_doc", { path, text });

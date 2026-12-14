@@ -2,6 +2,8 @@
 // Tool names and input fields here are Claude Code's; unknown tools fall back
 // to their own name, so a new tool never breaks the view.
 
+import { DOC_FILE } from "./paths";
+
 export type ToolCall = {
   toolId: string;
   name: string;
@@ -307,13 +309,13 @@ export function editCounts(tools: ToolCall[]): { added: number; removed: number 
   return { added, removed };
 }
 
-// ---- The side panel: plans and the markdown documents a chat wrote ----
+// ---- The side panel: plans and the documents a chat wrote ----
 
-/** The markdown file a call writes or edits, or "" if it isn't one. */
+/** The doc (a markdown or HTML file) a call writes or edits, or "" if it isn't one. */
 export function docPath(tool: ToolCall): string {
   if (!["Write", "Edit", "MultiEdit"].includes(tool.name)) return "";
   const path = field(tool.input, "file_path");
-  return /\.(md|markdown)$/i.test(path) ? path : "";
+  return DOC_FILE.test(path) ? path : "";
 }
 
 /**
