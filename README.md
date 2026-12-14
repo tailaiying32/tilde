@@ -26,14 +26,15 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 - **Message queueing and automatic idle pause:** Send follow-ups while an agent is still working (`queued`), and step away without wasting RAM. Idle sessions shut down their background process automatically and resume transparently on your next message.
 
 ### Context, docs, & memory
-- **Live markdown side panel:** Plans and markdown docs open beside the chat in an editor that stays synced with your agent. Embedded images render inline in docs, plans, and notes, and clicking markdown file links opens them directly as panel tabs.
-- **Chat-scoped and project-scoped docs:** Each chat keeps its own notes and draft docs, and any doc can be promoted to shared project scope so every chat and worktree in the project sees it.
+- **Live markdown side panel:** Plans and markdown docs open beside the chat in an editor that stays synced with your agent. Embedded images render inline in docs and plans, clicking markdown file links opens them directly as panel tabs, and docs get spellcheck underlines (skipping code and links).
+- **HTML docs as live pages:** An `.html` file opens as a doc tab and runs as the page it is, scripts and all, in a sandboxed frame. Handy for prototypes, mockups, and interactive demos an agent writes for you, with `Cmd+F` and select-to-comment working the same as in markdown docs.
+- **Chat-scoped and project-scoped docs:** Each chat keeps its own docs, and any doc can be promoted to shared project scope so every chat and worktree in the project sees it. Start a blank doc yourself with `Cmd+T`; its first heading becomes its title.
 - **Cross-agent session recall:** Type `@` in the composer to attach any earlier chat in the project, or just ask. Every agent can search and read any prior sessions in the project.
 - **Shared memory, preferences, and skills:** Project memory, global standing preferences, and imported skills follow your project automatically even if you move or rename its folder.
 - **Agent-native composer menus:** Commands and skill triggers adapt to the active chat's agent, showing built-in commands alongside Tilde's own commands and imported skills.
 
 ### Inline comments
-- **Comment directly on plans, docs, replies, and diffs:** Highlight any passage in a plan, side-panel markdown doc, the latest agent reply, or uncommitted diff lines (or press `Cmd+Enter` on a selection) to attach a comment right on the text.
+- **Comment directly on plans, docs, replies, and diffs:** Highlight any passage in a plan, side-panel markdown or HTML doc, the latest agent reply, or uncommitted diff lines (or press `Cmd+Enter` on a selection) to attach a comment right on the text.
 - **Batched delivery with exact quotes:** Comments collect in a collapsible dock at the foot of the composer, plan bar, or Changes view, can be edited in place, and send together on your next turn with their exact quoted passages.
 
 ### Changes view (diff viewer & editor)
@@ -55,16 +56,17 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 
 ### Long runs & multitasking
 - **Chat info view:** Dedicated side-panel view tracking context window usage, active task lists, background commands, and subagents.
-- **Read-only side chat:** Open a quick tangent thread in the side panel to ask questions without interrupting or crowding an active run.
-- **Keep-awake (caffeinate):** Toggle in the top bar (also available as an agent tool) to prevent sleep during long runs, automatically releasing when you return, when work finishes, or after two hours. 
+- **Read-only side chat:** Open a quick tangent thread in the side panel to ask questions without interrupting or crowding an active run. If the tangent turns into real work, move it to the sidebar (right-click or drag its tab, or accept the agent's card) and it becomes a chat of its own with the agent's context intact.
+- **Keep-awake (caffeinate):** A menu in the top bar (also available as an agent tool) prevents sleep during long runs, with three modes: smart (until no chat is working), 2 hours, or overnight until 8:00.
 - **Split plans into parallel chats:** Explicitly ask an agent to spin up separate chats for complex tasks. Each child chat gets its own isolated brief, inspects the codebase, and waits for your go-ahead before editing.
 
 ### Workspace & UI
 - **Light native footprint:** Built with Tauri 2 instead of Electron so the app stays small on memory and responsive across long sessions.
 - **Mac menu bar alerts:** Chats waiting on you (a plan, a question, or an approval) appear in the menu bar, and a quick-act dropdown lets you answer without opening the window. Your app stays in front after you answer, and the popup can show while Tilde is in front (a setting).
+- **Pinned chats and docs:** A pinned section at the top of the sidebar holds the chats and docs you reach for most, from any project. Pin by right-click or by dragging a chat, doc tab, or docs-menu row onto it.
 - **Quiet terminal interface:** A calm, terminal-inspired UI organizes settings by category (Appearance, Providers, Workspace, Labs, Trash) and folds low-frequency controls away so your workspace stays uncluttered.
 - **Labs:** Experimental switches in Settings. Currently includes universal yolo mode, which works across all agents (per chat, off by default).
-- **Fast in-page search:** `Cmd+F` searches across chat threads, docs, diffs, the file editor, and tables.
+- **Fast in-page search:** `Cmd+F` searches across chat threads, docs, HTML pages, diffs, the file editor, and tables.
 - **Images as text tokens:** Pasted, dropped, or tool-returned images stay clean as `[image N]` tokens in chat and open in a full-space viewer (fit-to-window or actual pixels) on click. Web images in chat open in the same viewer.
 - **Themes, persistent icon, and layout controls:** 20 built-in themes, 3 font sizes, a customizable app icon (kept in the macOS Dock even while closed), and a resizable side panel that drags smoothly into full-screen or collapses cleanly.
 
@@ -85,7 +87,7 @@ Tilde spawns the real CLI binaries already authenticated on your machine—no pr
 Idle agent subprocesses are shut down automatically after inactivity so background chats hold zero agent process memory; the next user message resumes the session transparently by session ID.
 
 ### Built-in MCP bridge (`mcp_http.rs`)
-Workspace capabilities—earlier chat search/read, side-panel browser control, terminal tab reads, side panel navigation, worktree prompts, multi-chat splitting, and keep-awake—are exposed over local MCP servers. Every supported agent receives the same tool surface natively without modifying the underlying agent.
+Workspace capabilities—earlier chat search/read, side-panel browser control, terminal tab reads, side panel navigation, worktree prompts, multi-chat splitting, side-chat moves, and keep-awake—are exposed over local MCP servers. Every supported agent receives the same tool surface natively without modifying the underlying agent.
 
 ### Local storage (`~/.tilde/`)
 Everything Tilde keeps for you lives on disk as plain files (tracked per project, resilient to moving or renaming project directories):
@@ -96,7 +98,7 @@ Everything Tilde keeps for you lives on disk as plain files (tracked per project
 ├── skills/                 # imported skills shared across agents
 └── projects/
     └── <project>/
-        ├── chats/          # per-chat notes and chat-scoped docs
+        ├── chats/          # chat-scoped docs (markdown and HTML)
         ├── docs/           # shared project docs across all chats & worktrees
         └── memory/         # shared project memory index and notes
 ```
