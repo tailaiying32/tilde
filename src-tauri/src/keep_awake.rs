@@ -1,19 +1,17 @@
 //! Keep awake: holds the computer (not the display) awake while the user is
 //! away, so chats keep working. The one exception is a Windows laptop with
 //! Modern Standby on battery, where only a lit screen holds sleep off (see
-//! `platform::modern_standby`). One for the whole app; the sidebar button and
-//! an agent tool both start it. It ends on its own at the first of:
+//! `platform::modern_standby`). One for the whole app; the top strip's cup and
+//! an agent tool both start it, in one of three modes:
 //!
-//! - the user is back: once there has been no keyboard or mouse input for
-//!   `AWAY` (the user left; the screen is dark or locked by then), the next
-//!   input ends it. Input before that, like the click that started it, doesn't.
-//! - the work is done: no chat has worked for `QUIET`, once one has worked
-//!   since it started. A chat waiting for the user doesn't count as working
-//!   (staying awake can't move it on). Background work does: commands like a
-//!   test run, and subagents. A command that never ends (a dev server) holds
-//!   it until its end time, which is the safety net.
-//! - its end time: `LIMIT` after starting, or a clock time for overnight,
-//!   which also needs the charger and ends when it is unplugged.
+//! - until the work is done: ends once no chat has worked for `QUIET`, after
+//!   one has worked since it started. A chat waiting for the user doesn't
+//!   count as working (staying awake can't move it on). Background work does:
+//!   commands like a test run, and subagents. A command that never ends (a dev
+//!   server) holds it until `DONE_LIMIT`, the safety net.
+//! - two hours: `LIMIT` after starting, whatever chats do.
+//! - overnight: until a clock time, whatever chats do. It needs the charger
+//!   and ends when it is unplugged.
 //!
 //! The hold is released when it ends, when the app quits, and on Mac even if
 //! the app crashes (`caffeinate -w`), so none is ever left behind.
@@ -37,10 +35,10 @@ pub const SERVER: &str = "tilde_keep_awake";
 pub const INSTRUCTION: &str = "When the user asks to keep the computer awake, caffeinate, or keep the \
 session alive while they're away, use the tilde_keep_awake tools instead of running caffeinate.";
 
-/// How long a plain keep-awake lasts at most.
+/// How long the timed keep-awake lasts.
 const LIMIT: Duration = Duration::from_secs(2 * 60 * 60);
-/// No input for this long means the user has left.
-const AWAY: Duration = Duration::from_secs(2 * 60);
+/// The longest "until the work is done" lasts, for work that never ends.
+const DONE_LIMIT: Duration = Duration::from_secs(12 * 60 * 60);
 /// No chat working for this long means the work is done.
 const QUIET: Duration = Duration::from_secs(60);
 /// How often the rules are checked.
@@ -51,8 +49,10 @@ const MAX_OVERNIGHT: Duration = Duration::from_secs(16 * 60 * 60);
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Stepping away: ends at `LIMIT` at most.
-    Away,
+    /// Ends once no chat is working (or at `DONE_LIMIT`).
+    UntilDone,
+    /// Ends `LIMIT` after starting.
+    TwoHours,
     /// Ends at a clock time, plugged in only.
     Overnight,
 }
@@ -68,7 +68,7 @@ pub struct KeepAwakeState {
 #[derive(Clone, Copy)]
 struct Config {
     limit: Duration,
-    away: Duration,
+    done_limit: Duration,
     quiet: Duration,
     tick: Duration,
 }
@@ -84,7 +84,7 @@ impl Config {
         };
         Self {
             limit: secs("LIMIT", LIMIT),
-            away: secs("AWAY", AWAY),
+            done_limit: secs("DONE_LIMIT", DONE_LIMIT),
             quiet: secs("QUIET", QUIET),
             tick: secs("TICK", TICK),
         }
@@ -94,8 +94,6 @@ impl Config {
 struct Active {
     mode: Mode,
     ends_at: u64,
-    /// The user has been away since it started.
-    armed: bool,
     /// Some chat has worked since it started.
     seen_work: bool,
     /// When the last chat stopped working, after one had.
@@ -108,7 +106,6 @@ struct Active {
 struct Reading {
     now_ms: u64,
     now: Instant,
-    idle: Duration,
     on_battery: bool,
     any_working: bool,
 }
@@ -121,19 +118,14 @@ fn decide(a: &mut Active, r: &Reading, cfg: &Config) -> bool {
     if a.mode == Mode::Overnight && r.on_battery {
         return true;
     }
-    if !a.armed {
-        if r.idle >= cfg.away {
-            a.armed = true;
-        }
-    } else if r.idle < cfg.away {
-        return true;
-    }
+    // Work is followed in every mode, so switching to "until done" knows
+    // whether some chat has worked already.
     if r.any_working {
         a.seen_work = true;
         a.quiet_since = None;
     } else if a.seen_work {
         let since = *a.quiet_since.get_or_insert(r.now);
-        if r.now.duration_since(since) >= cfg.quiet {
+        if a.mode == Mode::UntilDone && r.now.duration_since(since) >= cfg.quiet {
             return true;
         }
     }
@@ -231,11 +223,12 @@ impl KeepAwake {
     }
 
     /// Starts it, or changes the mode and end time of the one running.
-    /// Overnight takes its end time; away ends `LIMIT` from now.
+    /// Overnight takes its end time; the others count from now.
     pub fn start(&self, mode: Mode, ends_at: Option<u64>) -> Result<KeepAwakeState, String> {
         let now = now_ms().max(0) as u64;
         let ends_at = match mode {
-            Mode::Away => now + self.0.cfg.limit.as_millis() as u64,
+            Mode::UntilDone => now + self.0.cfg.done_limit.as_millis() as u64,
+            Mode::TwoHours => now + self.0.cfg.limit.as_millis() as u64,
             Mode::Overnight => {
                 let ends_at = ends_at.ok_or("Give an end time for overnight.")?;
                 if ends_at <= now {
@@ -261,7 +254,6 @@ impl KeepAwake {
                     *active = Some(Active {
                         mode,
                         ends_at,
-                        armed: false,
                         seen_work: self.0.chats.lock().unwrap().any_working(),
                         quiet_since: None,
                         _hold: Hold::take()?,
@@ -297,7 +289,6 @@ impl KeepAwake {
             let reading = Reading {
                 now_ms: now_ms().max(0) as u64,
                 now: Instant::now(),
-                idle: idle(),
                 on_battery,
                 any_working: self.0.chats.lock().unwrap().any_working(),
             };
@@ -336,18 +327,16 @@ impl KeepAwake {
                             .await
                             .map_err(|e| e.to_string())??
                     }
-                    None => self.start(Mode::Away, None)?,
+                    None if args["two_hours"].as_bool() == Some(true) => self.start(Mode::TwoHours, None)?,
+                    None => self.start(Mode::UntilDone, None)?,
                 };
                 let at = clock(state.ends_at);
                 match state.mode {
-                    Mode::Away => format!(
-                        "Keeping the computer awake until {at} at most. It ends sooner when the user is back \
-or when no chat is working."
-                    ),
-                    Mode::Overnight => format!(
-                        "Keeping the computer awake until {at} (overnight, while plugged in). It ends sooner when \
-the user is back or when no chat is working."
-                    ),
+                    Mode::UntilDone => "Keeping the computer awake until no chat is working.".into(),
+                    Mode::TwoHours => format!("Keeping the computer awake for two hours, until {at}."),
+                    Mode::Overnight => {
+                        format!("Keeping the computer awake until {at} (overnight, while plugged in).")
+                    }
                 }
             }
             "stop_keep_awake" => {
@@ -367,13 +356,14 @@ pub fn tools() -> Value {
             "name": "keep_awake",
             "description": "Keep the computer awake (the screen still turns off, except on a Windows laptop on battery) so chats keep working while \
 the user is away. Use it instead of running caffeinate when the user asks to keep the computer awake, \
-caffeinate, or keep the session alive. It ends on its own when the user is back, when no chat is working, \
-or after 2 hours. Give `until` only when the user asks for a later time, such as overnight; that needs the \
-computer plugged in.",
+caffeinate, or keep the session alive. By default it ends on its own once no chat is working. Set \
+`two_hours` when the user asks for a fixed stretch of time; give `until` when they ask for a clock time, \
+such as overnight, which needs the computer plugged in. Both of those hold until their end whatever chats do.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "until": { "type": "string", "description": "A local clock time, HH:MM (24-hour), like 07:30. Only when the user asks for a later end, such as overnight." },
+                    "two_hours": { "type": "boolean", "description": "Keep it awake for two hours, whatever chats do." },
+                    "until": { "type": "string", "description": "A local clock time, HH:MM (24-hour), like 07:30. Only when the user asks for an end time, such as overnight." },
                 },
             },
         },
@@ -421,12 +411,11 @@ fn clock(ms: u64) -> String {
 }
 
 pub use platform::on_battery;
-use platform::{Hold, NoNap, idle};
+use platform::{Hold, NoNap};
 
 #[cfg(target_os = "macos")]
 mod platform {
     use std::process::{Child, Command, Stdio};
-    use std::time::Duration;
 
     /// A `caffeinate` that holds idle sleep off (not display sleep) and exits
     /// with the app, even if the app crashes.
@@ -476,20 +465,6 @@ mod platform {
         }
     }
 
-    #[link(name = "CoreGraphics", kind = "framework")]
-    unsafe extern "C" {
-        fn CGEventSourceSecondsSinceLastEventType(source: i32, event: u32) -> f64;
-    }
-
-    /// Time since the last keyboard or mouse input.
-    pub fn idle() -> Duration {
-        const HID_SYSTEM_STATE: i32 = 1;
-        const ANY_INPUT: u32 = !0;
-        // SAFETY: a plain C call with two integers; no pointers involved.
-        let secs = unsafe { CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, ANY_INPUT) };
-        Duration::from_secs_f64(secs.max(0.0))
-    }
-
     /// Whether the Mac runs on battery. Unknown counts as plugged in.
     pub fn on_battery() -> bool {
         Command::new("/usr/bin/pmset")
@@ -510,8 +485,6 @@ mod platform {
         ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, GetPwrCapabilities, GetSystemPowerStatus,
         SYSTEM_POWER_CAPABILITIES, SYSTEM_POWER_STATUS, SetThreadExecutionState,
     };
-    use windows_sys::Win32::System::SystemInformation::GetTickCount;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 
     /// Windows has no App Nap to hold off.
     pub struct NoNap;
@@ -567,17 +540,6 @@ mod platform {
         }
     }
 
-    /// Time since the last keyboard or mouse input.
-    pub fn idle() -> Duration {
-        let mut info = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
-        // SAFETY: `info` is a valid struct with its size set.
-        if unsafe { GetLastInputInfo(&mut info) } == 0 {
-            return Duration::ZERO;
-        }
-        let now = unsafe { GetTickCount() };
-        Duration::from_millis(now.wrapping_sub(info.dwTime) as u64)
-    }
-
     /// Whether the computer runs on battery. Unknown counts as plugged in.
     pub fn on_battery() -> bool {
         // SAFETY: an all-zero SYSTEM_POWER_STATUS is valid; the call fills it.
@@ -588,8 +550,6 @@ mod platform {
 
 #[cfg(not(any(target_os = "macos", windows)))]
 mod platform {
-    use std::time::Duration;
-
     pub struct Hold;
 
     pub struct NoNap;
@@ -606,10 +566,6 @@ mod platform {
         }
     }
 
-    pub fn idle() -> Duration {
-        Duration::ZERO
-    }
-
     pub fn on_battery() -> bool {
         false
     }
@@ -623,7 +579,7 @@ mod tests {
 
     const CFG: Config = Config {
         limit: Duration::from_secs(7200),
-        away: Duration::from_secs(120),
+        done_limit: Duration::from_secs(43200),
         quiet: Duration::from_secs(60),
         tick: Duration::from_secs(15),
     };
@@ -632,7 +588,6 @@ mod tests {
         Active {
             mode,
             ends_at: 10_000_000,
-            armed: false,
             seen_work: false,
             quiet_since: None,
             _hold: test_hold(),
@@ -653,11 +608,10 @@ mod tests {
         Hold
     }
 
-    fn reading(now: Instant, idle_secs: u64, working: bool) -> Reading {
+    fn reading(now: Instant, working: bool) -> Reading {
         Reading {
             now_ms: 1_000,
             now,
-            idle: Duration::from_secs(idle_secs),
             on_battery: false,
             any_working: working,
         }
@@ -665,58 +619,66 @@ mod tests {
 
     #[test]
     fn ends_at_its_end_time() {
-        let mut a = active(Mode::Away);
-        let mut r = reading(Instant::now(), 0, true);
-        r.now_ms = a.ends_at;
-        assert!(decide(&mut a, &r, &CFG));
+        for mode in [Mode::UntilDone, Mode::TwoHours, Mode::Overnight] {
+            let mut a = active(mode);
+            let mut r = reading(Instant::now(), true);
+            r.now_ms = a.ends_at;
+            assert!(decide(&mut a, &r, &CFG));
+        }
     }
 
     #[test]
-    fn overnight_ends_on_battery_and_away_does_not() {
-        let now = Instant::now();
-        let mut r = reading(now, 0, true);
+    fn overnight_ends_on_battery_and_the_others_do_not() {
+        let mut r = reading(Instant::now(), true);
         r.on_battery = true;
         assert!(decide(&mut active(Mode::Overnight), &r, &CFG));
-        assert!(!decide(&mut active(Mode::Away), &r, &CFG));
+        assert!(!decide(&mut active(Mode::UntilDone), &r, &CFG));
+        assert!(!decide(&mut active(Mode::TwoHours), &r, &CFG));
     }
 
     #[test]
-    fn input_ends_it_only_after_the_user_left() {
-        let now = Instant::now();
-        let mut a = active(Mode::Away);
-        // Using the computer right after starting it doesn't end it.
-        for idle in [0, 5, 119, 0] {
-            assert!(!decide(&mut a, &reading(now, idle, true), &CFG));
-        }
-        assert!(!a.armed);
-        // Two minutes without input: the user left.
-        assert!(!decide(&mut a, &reading(now, 120, true), &CFG));
-        assert!(a.armed);
-        assert!(!decide(&mut a, &reading(now, 900, true), &CFG));
-        // Input again: back.
-        assert!(decide(&mut a, &reading(now, 3, true), &CFG));
-    }
-
-    #[test]
-    fn ends_once_work_has_stopped_for_a_while() {
+    fn until_done_ends_once_work_has_stopped_for_a_while() {
         let start = Instant::now();
-        let mut a = active(Mode::Away);
-        assert!(!decide(&mut a, &reading(start, 0, true), &CFG));
-        assert!(!decide(&mut a, &reading(start, 0, false), &CFG));
-        assert!(!decide(&mut a, &reading(start + Duration::from_secs(59), 0, false), &CFG));
+        let at = |secs| start + Duration::from_secs(secs);
+        let mut a = active(Mode::UntilDone);
+        assert!(!decide(&mut a, &reading(start, true), &CFG));
+        assert!(!decide(&mut a, &reading(start, false), &CFG));
+        assert!(!decide(&mut a, &reading(at(59), false), &CFG));
         // Work again resets the wait.
-        assert!(!decide(&mut a, &reading(start + Duration::from_secs(70), 0, true), &CFG));
-        assert!(!decide(&mut a, &reading(start + Duration::from_secs(80), 0, false), &CFG));
-        assert!(!decide(&mut a, &reading(start + Duration::from_secs(139), 0, false), &CFG));
-        assert!(decide(&mut a, &reading(start + Duration::from_secs(140), 0, false), &CFG));
+        assert!(!decide(&mut a, &reading(at(70), true), &CFG));
+        assert!(!decide(&mut a, &reading(at(80), false), &CFG));
+        assert!(!decide(&mut a, &reading(at(139), false), &CFG));
+        assert!(decide(&mut a, &reading(at(140), false), &CFG));
+    }
+
+    #[test]
+    fn timed_modes_hold_after_the_work_is_done() {
+        let start = Instant::now();
+        for mode in [Mode::TwoHours, Mode::Overnight] {
+            let mut a = active(mode);
+            assert!(!decide(&mut a, &reading(start, true), &CFG));
+            for secs in [0, 60, 600, 3600] {
+                assert!(!decide(&mut a, &reading(start + Duration::from_secs(secs), false), &CFG));
+            }
+        }
+    }
+
+    #[test]
+    fn switching_to_until_done_counts_work_seen_before() {
+        let start = Instant::now();
+        let mut a = active(Mode::TwoHours);
+        assert!(!decide(&mut a, &reading(start, true), &CFG));
+        assert!(!decide(&mut a, &reading(start + Duration::from_secs(10), false), &CFG));
+        a.mode = Mode::UntilDone;
+        assert!(decide(&mut a, &reading(start + Duration::from_secs(70), false), &CFG));
     }
 
     #[test]
     fn no_work_yet_never_counts_as_done() {
         let start = Instant::now();
-        let mut a = active(Mode::Away);
+        let mut a = active(Mode::UntilDone);
         for secs in [0, 60, 600, 3600] {
-            assert!(!decide(&mut a, &reading(start + Duration::from_secs(secs), 0, false), &CFG));
+            assert!(!decide(&mut a, &reading(start + Duration::from_secs(secs), false), &CFG));
         }
     }
 

@@ -114,7 +114,7 @@ fn menubar_action(app: tauri::AppHandle, action: serde_json::Value) {
 }
 
 /// Starts keep awake, or changes the one running. Overnight takes its end
-/// time; away ends two hours from now.
+/// time; the others count from now.
 #[tauri::command]
 async fn keep_awake_start(
     state: State<'_, AppState>,
@@ -1815,8 +1815,8 @@ fn close_session(state: State<'_, AppState>, session_id: String) {
 ///   TILDE_{CLAUDE,CURSOR,CODEX,ANTIGRAVITY}_PATH  an agent's program, in place of the one found
 ///   TILDE_BROWSER_IDLE_SECONDS  time a browser sits off screen and unused before its page is put away
 ///   TILDE_TERMINAL_IDLE_SECONDS  time a terminal tab sits unused before its shell is closed
-///   TILDE_KEEP_AWAKE_{LIMIT,AWAY,QUIET,TICK}_SECONDS  keep awake's longest run, no-input time
-///                              that means the user left, no-work time that means done, and check interval
+///   TILDE_KEEP_AWAKE_{LIMIT,DONE_LIMIT,QUIET,TICK}_SECONDS  keep awake's timed run, longest run
+///                              until done, no-work time that means done, and check interval
 #[derive(serde::Serialize)]
 struct AutoTest {
     folder: String,

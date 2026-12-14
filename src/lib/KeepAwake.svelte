@@ -1,11 +1,10 @@
 <script lang="ts">
-  // Keep awake, a cup in the top strip: one click holds the computer awake
-  // while the user steps away (the core ends it when they're back, when no
-  // chat is working, or after two hours). While on it is lit and shows the
-  // time left; clicking it then offers stop, or overnight after a check of
-  // what it means.
+  // Keep awake, a cup in the top strip. Its menu holds the computer awake
+  // until no chat is working, for two hours, or overnight (after a check of
+  // what it means); the core ends it. While on it is lit and shows when it
+  // ends, and the menu offers stop or another of the three.
   import type { AppState } from "./state/app.svelte";
-  import { keepAwakeStart, keepAwakeStop, onBattery } from "./ipc";
+  import { keepAwakeStart, keepAwakeStop, onBattery, type KeepAwakeMode } from "./ipc";
   import { loadPrefs } from "./themes";
   import BarIcon from "./BarIcon.svelte";
 
@@ -35,14 +34,18 @@
     const timer = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(timer);
   });
-  // Closes the menu when it ends while open.
+  // Closes the menu when it ends while open: its choices were for the one running.
+  let wasOn = false;
   $effect(() => {
-    if (!app.keepAwake) open = false;
+    const on = app.keepAwake !== null;
+    if (wasOn && !on) open = false;
+    wasOn = on;
   });
 
   const timeLeft = $derived.by(() => {
     const on = app.keepAwake;
     if (!on) return "";
+    if (on.mode === "until_done") return "till done";
     return on.mode === "overnight" ? `till ${clock(on.ends_at)}` : left(on.ends_at - now);
   });
 
@@ -74,18 +77,19 @@
   const waiting = $derived(confirming ? app.waitingChats() : []);
 
   async function click() {
-    if (!app.keepAwake) {
-      try {
-        app.keepAwake = await keepAwakeStart("away");
-      } catch (e) {
-        app.problem = String(e);
-      }
-      return;
-    }
     open = !open;
     confirming = false;
     problem = "";
     if (open) battery = await onBattery().catch(() => false);
+  }
+
+  async function start(mode: Exclude<KeepAwakeMode, "overnight">) {
+    open = false;
+    try {
+      app.keepAwake = await keepAwakeStart(mode);
+    } catch (e) {
+      app.problem = String(e);
+    }
   }
 
   async function stop() {
@@ -128,8 +132,8 @@
     class:open
     title={hover}
     aria-label={hover}
-    aria-haspopup={app.keepAwake ? "menu" : undefined}
-    aria-expanded={app.keepAwake ? open : undefined}
+    aria-haspopup="menu"
+    aria-expanded={open}
     onclick={click}
     ><BarIcon name="awake" />{#if timeLeft && !short}<span>{timeLeft}</span>{/if}</button
   >
@@ -146,7 +150,13 @@
       </div>
     {:else}
       <div class="menu" role="menu">
-        <button role="menuitem" onclick={stop}>stop</button>
+        {#if app.keepAwake}<button role="menuitem" onclick={stop}>stop</button>{/if}
+        {#if app.keepAwake?.mode !== "until_done"}
+          <button role="menuitem" onclick={() => start("until_done")}>smart</button>
+        {/if}
+        {#if app.keepAwake?.mode !== "two_hours"}
+          <button role="menuitem" onclick={() => start("two_hours")}>2 hours</button>
+        {/if}
         {#if app.keepAwake?.mode !== "overnight"}
           {#if battery}
             <button role="menuitem" class="battery" disabled><span>overnight</span><span class="reason">plug in first</span></button>

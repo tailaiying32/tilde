@@ -292,7 +292,7 @@
       items: [
         { label: pinned ? "unpin" : "pin", run: () => void app.pin(session.id, !pinned) },
         { label: "rename", run: () => (renaming = session.id) },
-        { label: "trash", run: () => (deleting = session.id), danger: true },
+        { label: "delete", run: () => (deleting = session.id), danger: true },
       ],
     };
   }
@@ -481,7 +481,7 @@
       </button>
       <!-- The pull request mark. A chat's worktree alone gets no mark; only
            a pull request does. One mark stands for all of a chat's pull
-           requests. Pin, rename and trash are in the right-click menu. -->
+           requests. Pin, rename and delete are in the right-click menu. -->
       <span class="end">
         {#if session.prs.length}
           <span class="branch" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
