@@ -432,6 +432,7 @@ mod tests {
             tools: Vec::new(),
             chat_folder: None,
             project_docs: None,
+            lent_docs: Vec::new(),
             memory: None,
             preferences: None,
             env: Vec::new(),

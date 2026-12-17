@@ -120,6 +120,10 @@ pub struct SpawnOptions {
     /// The agent is told where it is and may read it, and a main chat may
     /// write it too.
     pub project_docs: Option<PathBuf>,
+    /// Docs folders of other projects, each with a doc the user has had on
+    /// show beside this chat (a pinned doc opens in any chat). Only for an
+    /// agent that can't ask its way to them (`AgentAdapter::walled_in`).
+    pub lent_docs: Vec<PathBuf>,
     /// The memory folder of the chat's project, in the app's home folder:
     /// one memory for every agent that works on the project. An agent with a
     /// memory of its own is made to keep it there; one without is told where
@@ -394,6 +398,13 @@ pub trait RunningAgent: Send + Sync {
 pub trait AgentAdapter: Send + Sync {
     /// Start the agent. Must be called from inside the async runtime.
     fn spawn(&self, opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, String>;
+
+    /// Whether the agent is kept to the folders it was started with: its
+    /// commands elsewhere fail, with no question to the user. Such an agent
+    /// is started again to reach a doc from another project.
+    fn walled_in(&self) -> bool {
+        false
+    }
 
     /// The models the agent offers right now, in the order it lists them.
     /// `efforts_for` names the models whose effort levels to read when that

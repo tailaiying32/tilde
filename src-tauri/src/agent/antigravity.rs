@@ -71,7 +71,23 @@ static PRINT_COMMANDS: &[PrintCommand] = &[
     PrintCommand { name: "changelog", aliases: &[], description: "Show release notes and changes" },
 ];
 
+/// The chat's notes folder, the project's docs, its memory and any docs
+/// folder lent to the chat are outside the project: added to the workspace so
+/// the agent may write there without being turned away.
+fn launch_args(opts: &SpawnOptions) -> Vec<String> {
+    let own = [opts.chat_folder.as_deref(), opts.project_docs.as_deref(), opts.memory.as_deref()];
+    let mut args = vec!["acp".to_string()];
+    for dir in own.into_iter().flatten().chain(opts.lent_docs.iter().map(PathBuf::as_path)) {
+        args.extend(["--add-dir".to_string(), dir.display().to_string()]);
+    }
+    args
+}
+
 impl AgentAdapter for AntigravityAdapter {
+    fn walled_in(&self) -> bool {
+        true
+    }
+
     fn spawn(&self, opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, String> {
         let mut opts = opts;
         let side = opts.side.is_some();
@@ -81,17 +97,9 @@ impl AgentAdapter for AntigravityAdapter {
         if side {
             opts.mode = Some("default".to_string());
         }
-        // The chat's notes folder, the project's docs and its memory are
-        // outside the project: added to the workspace so the agent may write
-        // there without being turned away.
-        let mut args = vec!["acp".to_string()];
-        let notes_dir = opts.chat_folder.as_deref();
-        for dir in [notes_dir, opts.project_docs.as_deref(), opts.memory.as_deref()].into_iter().flatten() {
-            args.extend(["--add-dir".to_string(), dir.display().to_string()]);
-        }
         let config = AcpConfig {
             label: LABEL,
-            args,
+            args: launch_args(&opts),
             client_meta: json!({}),
             dialect: &DIALECT,
             side,
@@ -622,6 +630,31 @@ mod tests {
     const WRITE: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"write_file","status":"in_progress","kind":"edit","title":"File out.txt","locations":[{"path":"/w/out.txt"}],"rawInput":{"Content":"hi","Path":"/w/out.txt"}}"#;
     const MCP: &str = r#"{"sessionUpdate":"tool_call","toolCallId":"call_4","name":"mcp_tilde_worktree_ask","status":"in_progress","kind":"other","title":"Run mcp_tilde_worktree_ask","rawInput":{"name":"fix it","toolSummary":"Ask for a worktree"}}"#;
     const PLAN: &str = r##"{"sessionUpdate":"tool_call","toolCallId":"call_5","name":"write_file","status":"in_progress","kind":"edit","title":"File readme_plan.md","rawInput":{"ArtifactMetadata":{"RequestFeedback":true,"Summary":"Plan","UserFacing":true},"Content":"# Plan\n- do it","Path":"/brain/s/readme_plan.md"}}"##;
+
+    #[test]
+    fn a_lent_docs_folder_joins_the_chats_own_in_the_workspace() {
+        let opts = SpawnOptions {
+            binary: "agy".into(),
+            project_path: "/w".into(),
+            resume_id: None,
+            mode: None,
+            model: None,
+            effort: None,
+            side: None,
+            tools: Vec::new(),
+            chat_folder: Some("/h/projects/-w/chats/c".into()),
+            project_docs: Some("/h/projects/-w/docs".into()),
+            lent_docs: vec!["/h/projects/-other/docs".into()],
+            memory: None,
+            preferences: None,
+            env: Vec::new(),
+            retell: false,
+        };
+        assert_eq!(
+            launch_args(&opts),
+            ["acp", "--add-dir", "/h/projects/-w/chats/c", "--add-dir", "/h/projects/-w/docs", "--add-dir", "/h/projects/-other/docs"]
+        );
+    }
 
     #[test]
     fn tools_get_the_names_the_window_words() {

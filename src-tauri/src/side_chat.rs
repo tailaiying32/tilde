@@ -400,6 +400,7 @@ impl SideChats {
                         tools,
                         chat_folder: chat_folder_for(&self.0.notes, chat_id),
                         project_docs: project_docs_for(&self.0.notes, chat_id),
+                        lent_docs: Vec::new(),
                         memory: self.0.notes.project_memory(chat_id),
                         preferences: self.0.notes.preferences(),
                         env: Vec::new(),

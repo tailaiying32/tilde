@@ -866,13 +866,19 @@ export class Chat {
    * finds its doc without a search.
    */
   private get panelShows(): string {
-    if (!this.panelOpen || this.panelView !== "docs") return "";
-    const tab = this.activeTab;
-    if (tab === PLAN_TAB) return this.planPath ? `the plan, ${this.planPath}` : "the plan";
-    return tab ? `the doc ${tab}` : "";
+    const doc = this.shownDoc;
+    if (doc) return `the doc ${doc}`;
+    if (!this.panelOpen || this.panelView !== "docs" || this.activeTab !== PLAN_TAB) return "";
+    return this.planPath ? `the plan, ${this.planPath}` : "the plan";
   }
 
-  /** What the agent was last told the panel shows; told again only when it changes. */
+  /** The doc on show in the panel, if any. Not the plan. */
+  private get shownDoc(): string | null {
+    if (!this.panelOpen || this.panelView !== "docs" || this.activeTab === PLAN_TAB) return null;
+    return this.activeTab || null;
+  }
+
+  /** What the agent was last told the panel shows; told again only when it changes, or the chat goes to another agent. */
   private toldShown = "";
 
   /**
@@ -2254,6 +2260,8 @@ export class Chat {
       // message is sent (`send`), so only a replay adds it here.
       case "agent_switched":
         this.ranOn = event.to as AgentId;
+        // It starts fresh, and what the app told the old one isn't in the chat it rereads.
+        this.toldShown = "";
         this.held = null;
         this.usage = null;
         this.model = null;
@@ -2524,7 +2532,7 @@ export class Chat {
         // A fact, not "the user means X": the agent judges whether it applies.
         // Not with a `/command`: the note would sit in front of it.
         const shown = message.trimStart().startsWith("/") ? "" : this.panelShows;
-        const notes = shown && shown !== this.toldShown ? [...this.appNotes, `The side panel is showing ${shown}.`] : this.appNotes;
+        const notes = shown && (switched || shown !== this.toldShown) ? [...this.appNotes, `The side panel is showing ${shown}.`] : this.appNotes;
         // A doc started before the chat's first message moves with the chat's
         // folder when this makes the chat: saved as typed first.
         if (this.docs.some((d) => d.path.replace(/\\/g, "/").includes(`/unsent/${this.sessionId}/`))) await this.flushTyping?.();
@@ -2539,6 +2547,7 @@ export class Chat {
           messageId,
           images.map((i) => i.n),
           notes,
+          this.shownDoc,
         );
         this.appNotes = [];
         if (shown) this.toldShown = shown;

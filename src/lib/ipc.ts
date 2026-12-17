@@ -334,7 +334,9 @@ export const sendMessage = (
   images: number[] = [],
   /** Things the app tells the agent with this message; not shown or saved. */
   appNotes: string[] = [],
-) => invoke<void>("send_message", { sessionId, agent, projectPath, mode, model, effort, text, images, messageId, appNotes });
+  /** The doc the side panel shows: an agent kept to its own folders is let into its folder. */
+  shownDoc: string | null = null,
+) => invoke<void>("send_message", { sessionId, agent, projectPath, mode, model, effort, text, images, messageId, appNotes, shownDoc });
 
 /**
  * Hands a chat whose plan waits to another agent, with the user's answer to
