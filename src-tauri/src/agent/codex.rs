@@ -2962,6 +2962,7 @@ mod tests {
             tools: servers.iter().map(|s| tools(s)).collect(),
             chat_folder: None,
             project_docs: None,
+            lent_docs: Vec::new(),
             memory: None,
             preferences: None,
             env: Vec::new(),

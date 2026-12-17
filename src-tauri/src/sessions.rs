@@ -176,6 +176,11 @@ struct Session {
     idle_round: u64,
     /// Asked to exit; waiting for the process to finish up.
     closing: bool,
+    /// Other projects' docs folders this chat's agent may use, each from a
+    /// doc the user had on show here (see `lend_doc`).
+    lent_docs: Vec<PathBuf>,
+    /// One was added since the process started, which hasn't got it.
+    lent_new: bool,
     /// A title request is running in the background.
     titling: bool,
     /// The process has background commands or agents running. An idle chat
@@ -473,6 +478,29 @@ impl SessionManager {
             .await
     }
 
+    /// The panel shows `doc` as a message is sent. One of another project's
+    /// docs (a pinned doc opens in any chat) is out of reach for an agent
+    /// kept to its folders, so the chat is lent that docs folder: the
+    /// message's process starts with it, or is started again to get it. Not
+    /// while it works, in a turn or in the background: the next message
+    /// after that sees to it.
+    pub fn lend_doc(&self, session_id: &str, agent: &str, project_path: &Path, doc: &Path) {
+        let inner = &self.0;
+        if !inner.agents.adapter(agent).is_some_and(|adapter| adapter.walled_in()) {
+            return;
+        }
+        let Some(folder) = inner.home.docs_folder_of(doc) else { return };
+        if folder == inner.home.project_docs(&project_path.to_string_lossy()) {
+            return;
+        }
+        let mut sessions = inner.sessions.lock().unwrap();
+        let session = sessions.entry(session_id.to_string()).or_default();
+        if !session.lent_docs.contains(&folder) {
+            session.lent_docs.push(folder);
+            session.lent_new = true;
+        }
+    }
+
     /// Hands a chat whose plan waits to another agent, with the user's answer
     /// to the plan (`switch_agent`). An approved plan goes on as a note from
     /// the app (`text`, not shown: Approve says nothing in the chat); one
@@ -546,12 +574,13 @@ impl SessionManager {
         // A process that was asked to exit can't take messages. Stop it now
         // rather than wait: chats are only closed with nothing running in the
         // background, so nothing is lost. Then start a fresh one that resumes.
+        // The same for one that was lent a docs folder since it started.
         let closing = inner
             .sessions
             .lock()
             .unwrap()
             .get(session_id)
-            .filter(|s| s.closing)
+            .filter(|s| s.closing || (s.lent_new && !s.busy && !s.background))
             .and_then(|s| s.agent.clone());
         if let Some(agent) = closing {
             agent.stop();
@@ -664,6 +693,12 @@ impl SessionManager {
             let folder = self.work_folder(session_id, &project_path).await;
             self.note_repo(session_id, &folder).await;
             let tab = self.tab_route(session_id, &project_path, &folder);
+            let lent_docs = {
+                let mut sessions = inner.sessions.lock().unwrap();
+                let session = sessions.entry(session_id.to_string()).or_default();
+                session.lent_new = false;
+                session.lent_docs.clone()
+            };
             let env = tab.iter().map(|t| ("TILDE_TAB_URL".to_string(), t.url.clone())).collect();
             // Not under the sessions lock: starting reports "starting" through
             // the sink, which takes that lock.
@@ -691,6 +726,7 @@ impl SessionManager {
                     },
                     chat_folder: chat_folder_for(&inner.notes, session_id),
                     project_docs: project_docs_for(&inner.notes, session_id),
+                    lent_docs,
                     memory: inner.notes.project_memory(session_id),
                     preferences: inner.home.preferences(),
                     env,
@@ -1680,6 +1716,10 @@ mod tests {
         retold: Mutex<Vec<bool>>,
         /// Each start's folder.
         folders: Mutex<Vec<PathBuf>>,
+        /// Each start's docs folders lent from other projects.
+        lent: Mutex<Vec<Vec<PathBuf>>>,
+        /// Plays an agent kept to the folders it was started with.
+        walled: AtomicBool,
         sinks: Mutex<Vec<EventSink>>,
         told: Arc<Mutex<Vec<String>>>,
         /// Plays a process that ignores being asked to exit.
@@ -1777,10 +1817,14 @@ mod tests {
     }
 
     impl AgentAdapter for Fake {
+        fn walled_in(&self) -> bool {
+            self.walled.load(Ordering::SeqCst)
+        }
         fn spawn(&self, opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, String> {
             self.spawns.lock().unwrap().push((opts.resume_id, opts.mode));
             self.retold.lock().unwrap().push(opts.retell);
             self.folders.lock().unwrap().push(opts.project_path);
+            self.lent.lock().unwrap().push(opts.lent_docs);
             // What the test plays as the agent passes the adapter first, which
             // keeps the requests that wait for an answer.
             let open = self.open.clone();
@@ -2454,6 +2498,51 @@ are there now, so use the new paths.)\n\ncarry on",
         let spawns = rig.fake.spawns.lock().unwrap();
         assert_eq!(spawns.len(), 2);
         assert_eq!(spawns[1].0.as_deref(), Some("agent-7"));
+    }
+
+    #[tokio::test]
+    async fn a_doc_of_another_project_on_show_is_put_within_a_walled_in_agents_reach() {
+        let rig = rig(LONG);
+        let home = rig.manager.home().clone();
+        let doc_in = |project: &str| {
+            let docs = home.project_docs(project);
+            std::fs::create_dir_all(&docs).unwrap();
+            std::fs::write(docs.join("essay.md"), "# Essay").unwrap();
+            docs
+        };
+        let (own, other) = (doc_in("/work"), doc_in("/elsewhere"));
+        let lend = |docs: &Path| rig.manager.lend_doc("s1", crate::agent::CLAUDE, Path::new("/work"), &docs.join("essay.md"));
+
+        // An agent that can ask its way there is left alone.
+        lend(&other);
+        rig.send("one").await;
+        rig.turn_ends();
+        assert_eq!(rig.fake.lent.lock().unwrap().last().unwrap(), &Vec::<PathBuf>::new());
+
+        // The project's own docs are within reach already.
+        rig.fake.walled.store(true, Ordering::SeqCst);
+        lend(&own);
+        rig.send("two").await;
+        assert_eq!(rig.told(), vec!["say one", "say two"]);
+
+        // Not while it works: the message goes to the process as it is.
+        lend(&other);
+        rig.send("three").await;
+        rig.background(1);
+        rig.turn_ends();
+        rig.send("four").await;
+        rig.background(0);
+        rig.turn_ends();
+        assert_eq!(rig.told(), vec!["say one", "say two", "say three", "say four"]);
+
+        // Then it is started again with the folder, once.
+        for text in ["five", "six"] {
+            lend(&other);
+            rig.send(text).await;
+            rig.turn_ends();
+        }
+        assert_eq!(rig.told()[4..], ["kill", "say five", "say six"]);
+        assert_eq!(*rig.fake.lent.lock().unwrap(), vec![vec![], vec![other]]);
     }
 
     /// The cleanup sweep holds a chat's start lock while it puts that chat's

@@ -581,6 +581,8 @@ async fn send_message(
     message_id: String,
     // Things the window tells the agent with this message; not shown or saved.
     app_notes: Option<Vec<String>>,
+    // The doc the side panel shows, if it shows one.
+    shown_doc: Option<String>,
 ) -> Result<(), String> {
     let project_path = PathBuf::from(project_path);
     if !project_path.is_dir() {
@@ -590,6 +592,9 @@ async fn send_message(
 
     // The manager is cloned so nothing borrowed from `state` is held while waiting.
     let sessions = state.sessions.clone();
+    if let Some(doc) = shown_doc {
+        sessions.lend_doc(&session_id, &agent, &project_path, Path::new(&doc));
+    }
     sessions
         .send_message(&session_id, &agent, project_path, mode, model, effort, &text, &images.unwrap_or_default(), &message_id, &app_notes.unwrap_or_default())
         .await

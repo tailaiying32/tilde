@@ -325,6 +325,19 @@ fi
         self.project(project_path).join("docs")
     }
 
+    /// The docs folder a doc sits right in, when that is some project's (any
+    /// project's, in the sidebar or not). None for a file anywhere else.
+    pub fn docs_folder_of(&self, doc: &Path) -> Option<PathBuf> {
+        let file = std::fs::canonicalize(doc).ok().filter(|file| crate::docs::is_doc(file) && file.is_file())?;
+        let project = file.parent().filter(|docs| docs.ends_with("docs"))?.parent()?;
+        let projects = self.root.join("projects");
+        if project.parent()? != std::fs::canonicalize(&projects).ok()? {
+            return None;
+        }
+        // Spelled as the app spells it, not as the disk resolves it.
+        Some(projects.join(project.file_name()?).join("docs"))
+    }
+
     /// The project's memory: notes every agent that works on it keeps and
     /// reads, one markdown file each, with `MEMORY.md` as the index.
     pub fn project_memory(&self, project_path: &str) -> PathBuf {
@@ -626,6 +639,30 @@ mod tests {
         assert_eq!(home.chat("/w/app", "c1"), PathBuf::from("/h/projects/-w-app/chats/c1"));
         assert_eq!(home.unsent("c1"), PathBuf::from("/h/unsent/c1"));
         assert_eq!(home.project_memory("/w/app"), PathBuf::from("/h/projects/-w-app/memory"));
+    }
+
+    #[test]
+    fn only_a_doc_right_in_a_projects_docs_gives_its_folder() {
+        let dir = std::env::temp_dir().join(format!("tilde-home-test-{}", uuid::Uuid::new_v4()));
+        let home = Home::new(dir.clone());
+        let docs = home.project_docs("/w/app");
+        let put = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        assert_eq!(home.docs_folder_of(&put(docs.join("plan.md"))), Some(docs.clone()));
+        for other in [
+            put(docs.join("assets").join("a.md")),
+            put(docs.join("run.sh")),
+            put(home.project_memory("/w/app").join("note.md")),
+            put(home.chat("/w/app", "c1").join("draft.md")),
+            put(dir.join("repo").join("docs").join("readme.md")),
+            docs.join("gone.md"),
+        ] {
+            assert_eq!(home.docs_folder_of(&other), None, "{}", other.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 // properties set here, so adding a theme never touches a component.
 // See PLAN.md, "Look" and "Appearance settings".
 
+import { untrack } from "svelte";
 import { isAgent } from "./agents";
 import { iconUrl, type IconColours } from "./appIcon";
 import { devBuild, setAppIcon, titleBar } from "./ipc";
@@ -58,6 +59,15 @@ export function currentTheme(): Theme {
 /** Told when the theme or text size changes, for what isn't drawn with CSS (the terminal). */
 export const LOOK_CHANGED = "tilde-look";
 
+/**
+ * Says the look changed. Listeners run right here, so inside an effect (the
+ * theme's, in App.svelte) state they read would become the effect's own: one
+ * that counts with `tick++` would then set the effect off again, without end.
+ */
+function lookChanged(): void {
+  untrack(() => window.dispatchEvent(new Event(LOOK_CHANGED)));
+}
+
 /** Switching a theme only sets custom properties; nothing re-renders. */
 export function applyTheme(id: string): void {
   const t = themes.find((theme) => theme.id === id) ?? themes[0];
@@ -66,7 +76,7 @@ export function applyTheme(id: string): void {
   for (const [name, value] of Object.entries(themeVars(t))) root.style.setProperty(name, value);
   root.style.colorScheme = t.dark ? "dark" : "light";
   if (WINDOWS) void titleBar(t.bg, t.dim, t.dark).catch(() => {});
-  window.dispatchEvent(new Event(LOOK_CHANGED));
+  lookChanged();
 }
 
 /** Spacing: line height, gaps and margins. Defined in app.css, keyed on this attribute. */
@@ -145,7 +155,7 @@ function offeredSize(px: unknown): number | null {
 /** The text size. Spacing (`applySize`) is separate and doesn't change it. */
 export function applyFontSize(px: number): void {
   document.documentElement.style.setProperty("--font", `${px}px`);
-  window.dispatchEvent(new Event(LOOK_CHANGED));
+  lookChanged();
 }
 
 /** `size` is the spacing: line height, gaps and margins. */
