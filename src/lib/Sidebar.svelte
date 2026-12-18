@@ -482,11 +482,9 @@
       <!-- The pull request mark. A chat's worktree alone gets no mark; only
            a pull request does. One mark stands for all of a chat's pull
            requests. Pin, rename and delete are in the right-click menu. -->
-      <span class="end">
-        {#if session.prs.length}
-          <span class="branch" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
-        {/if}
-      </span>
+      {#if session.prs.length}
+        <span class="end" title={prLabel(session.prs)}><BranchMark prs={session.prs} /></span>
+      {/if}
     {/if}
   </div>
 {/snippet}
@@ -522,7 +520,6 @@
                 <span class="title">{docLabel(doc)}</span>
                 <span class="proj">{folderName(doc.project)}</span>
               </button>
-              <span class="end"></span>
             {/if}
           </div>
         {/each}
@@ -685,14 +682,15 @@
   .list {
     flex: 1;
     min-height: 0;
-    overflow-y: auto;
+    /* Always keep the custom 10px scrollbar track (transparent when idle)
+       instead of scrollbar-gutter: stable, which WebKit sizes at 17px before
+       overflow and shrinks to 10px once scrolling. Pulling into aside's right
+       padding and subtracting those 10px keeps left and right padding even. */
+    overflow-y: scroll;
     /* Scrolling down only: a pixel of overhang must not add a sideways bar. */
     overflow-x: hidden;
-    /* The scroll bar sits in the sidebar's right padding, at its edge, clear
-       of the branch marks; the gutter is kept so rows don't shift when the
-       list starts to scroll. */
     margin-right: calc(var(--pad-x) * -0.6);
-    padding-right: calc(var(--pad-x) * 0.6 - 4px);
+    padding-right: max(0px, calc(var(--pad-x) * 0.6 - 10px));
     /* Room on the left for marks that reach past the titles' column (a
        pinned doc's icon), which the sideways clip would cut off. */
     margin-left: -0.5em;
@@ -700,7 +698,6 @@
     /* The same above, for the pinned section's drop highlight (see .pin-drop). */
     margin-top: -0.5em;
     padding-top: 0.5em;
-    scrollbar-gutter: stable;
     display: flex;
     flex-direction: column;
     gap: calc(var(--gap) * 1.6);
@@ -862,23 +859,21 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  /* Shown only while the pointer is on the row, so titles stay bare. */
+  /* Shown only while the pointer is on the row, so long folder names aren't
+     clipped early by an invisible slot at rest. */
   .quiet {
+    flex-shrink: 0;
     color: var(--faint);
-    visibility: hidden;
+    display: none;
   }
   .row:hover .quiet {
-    visibility: visible;
+    display: block;
   }
   .quiet:hover {
     color: var(--fg);
   }
   .end {
     flex-shrink: 0;
-    display: grid;
-    /* As wide as the branch mark (1em), which is wider than 1.5ch in monospace. */
-    width: max(1.5ch, 1em);
-    justify-items: end;
   }
   .ask {
     flex: 1;
