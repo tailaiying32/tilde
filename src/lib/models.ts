@@ -67,7 +67,11 @@ export function saveCachedModels(agent: AgentId, models: ModelInfo[]): void {
   }
 }
 
-/** Each agent's modes, in the order the mode button steps through them. */
+/**
+ * Each agent's modes, in the order the mode button steps through them. The
+ * terminal has its own copy of these and of `modeFor` and `defaultMode`
+ * (`src-tauri/src/cli/agents.rs`): keep the two in step.
+ */
 export const agentModes: Record<AgentId, { id: string; label: string }[]> = {
   "claude-code": [
     { id: "default", label: "ask before edits" },

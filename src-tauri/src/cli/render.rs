@@ -11,7 +11,43 @@
 
 use std::io::{self, Write};
 
-use super::text::{Color, Line, Style};
+use super::text::{Color, Line, Style, clean};
+
+/// The colours a terminal takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Palette {
+    /// None: `NO_COLOR` is set.
+    Plain,
+    /// The terminal's own eight.
+    Basic,
+    /// The 256 numbered ones.
+    Numbered,
+    /// Any shade.
+    Any,
+}
+
+impl Palette {
+    /// What the terminal says of itself, the way terminals do: in the
+    /// environment.
+    pub fn from_env() -> Palette {
+        Palette::of(|name| std::env::var(name).ok())
+    }
+
+    fn of(var: impl Fn(&str) -> Option<String>) -> Palette {
+        let set = |name: &str| var(name).filter(|value| !value.is_empty());
+        if set("NO_COLOR").is_some() {
+            return Palette::Plain;
+        }
+        // Windows Terminal takes any shade and doesn't always say so.
+        if set("COLORTERM").is_some_and(|value| value == "truecolor" || value == "24bit") || set("WT_SESSION").is_some() {
+            return Palette::Any;
+        }
+        if set("TERM").is_some_and(|term| term.contains("256color")) {
+            return Palette::Numbered;
+        }
+        Palette::Basic
+    }
+}
 
 pub struct Screen<W: Write> {
     out: W,
@@ -19,17 +55,16 @@ pub struct Screen<W: Write> {
     live: Vec<usize>,
     /// The cursor's row within the live region, from its top.
     cursor_row: usize,
-    /// Colours are written (not when `NO_COLOR` is set).
-    color: bool,
+    palette: Palette,
 }
 
 impl<W: Write> Screen<W> {
-    pub fn new(out: W, color: bool) -> Self {
+    pub fn new(out: W, palette: Palette) -> Self {
         Screen {
             out,
             live: Vec::new(),
             cursor_row: 0,
-            color,
+            palette,
         }
     }
 
@@ -89,6 +124,24 @@ impl<W: Write> Screen<W> {
         self.draw(&[], &[], Some((0, 0)))
     }
 
+    /// Names the terminal's window or tab.
+    pub fn set_title(&mut self, title: &str) -> io::Result<()> {
+        write!(self.out, "\x1b]0;{}\x07", clean(title))?;
+        self.out.flush()
+    }
+
+    /// Asks the terminal to keep the title it has, to put back at the end
+    /// (`restore_title`). One that can't simply keeps ours.
+    pub fn keep_title(&mut self) -> io::Result<()> {
+        self.out.write_all(b"\x1b[22;0t")?;
+        self.out.flush()
+    }
+
+    pub fn restore_title(&mut self) -> io::Result<()> {
+        self.out.write_all(b"\x1b[23;0t")?;
+        self.out.flush()
+    }
+
     fn write_line(&self, buf: &mut String, line: &Line) {
         for span in &line.spans {
             let codes = self.codes(span.style);
@@ -118,12 +171,16 @@ impl<W: Write> Screen<W> {
         if style.strike {
             codes.push("9");
         }
-        if self.color {
-            codes.extend(style.fg.map(|color| match color {
-                Color::Red => "31",
-                Color::Green => "32",
-                Color::Yellow => "33",
-                Color::Cyan => "36",
+        if self.palette != Palette::Plain {
+            codes.extend(style.fg.map(|color| match (color, self.palette) {
+                (Color::Red, _) => "31",
+                (Color::Green, _) => "32",
+                (Color::Yellow, _) => "33",
+                (Color::Cyan, _) => "36",
+                // #d9a35b, its nearest numbered colour, or yellow.
+                (Color::Accent, Palette::Any) => "38;2;217;163;91",
+                (Color::Accent, Palette::Numbered) => "38;5;179",
+                (Color::Accent, _) => "33",
             }));
         }
         codes.join(";")
@@ -231,7 +288,7 @@ mod tests {
 
     #[test]
     fn final_lines_stack_up_above_a_live_region_that_is_redrawn() {
-        let mut screen = Screen::new(Vec::new(), false);
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
         let mut term = Term::new(40);
         draw(&mut screen, &mut term, &[], &["> ", "status"], Some((0, 2)));
         assert_eq!(term.text(), ">\nstatus");
@@ -248,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_live_region_can_shrink_to_nothing() {
-        let mut screen = Screen::new(Vec::new(), false);
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
         let mut term = Term::new(40);
         draw(&mut screen, &mut term, &["one"], &["a", "b", "c"], Some((2, 1)));
         screen.leave().unwrap();
@@ -260,18 +317,18 @@ mod tests {
     #[test]
     fn styles_are_written_and_colour_can_be_left_out() {
         let line = Line::styled("x", Style::PLAIN.bold().fg(Color::Red));
-        let mut colour = Screen::new(Vec::new(), true);
+        let mut colour = Screen::new(Vec::new(), Palette::Basic);
         colour.draw(std::slice::from_ref(&line), &[], None).unwrap();
         assert!(String::from_utf8_lossy(&colour.out).contains("\x1b[1;31mx\x1b[0m"));
 
-        let mut plain = Screen::new(Vec::new(), false);
+        let mut plain = Screen::new(Vec::new(), Palette::Plain);
         plain.draw(&[line], &[], None).unwrap();
         assert!(String::from_utf8_lossy(&plain.out).contains("\x1b[1mx\x1b[0m"));
     }
 
     #[test]
     fn a_narrower_terminal_counts_the_rows_its_rewrap_made() {
-        let mut screen = Screen::new(Vec::new(), false);
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
         screen.draw(&[], &lines(&["0123456789", "ab", "> "]), Some((2, 2))).unwrap();
         // At 4 columns the first line takes 3 rows and the second 1.
         screen.resized(4);

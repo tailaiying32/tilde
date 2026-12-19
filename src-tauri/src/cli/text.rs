@@ -4,13 +4,17 @@
 
 use unicode_width::UnicodeWidthChar;
 
-/// The terminal's own eight colours, so the user's theme decides the shade.
+/// The terminal's own colours, so the user's theme decides the shade, and
+/// one of Tilde's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Color {
     Red,
     Green,
     Yellow,
     Cyan,
+    /// The app's amber (`--accent` in app.css): that very shade where the
+    /// terminal takes any, else the nearest it has.
+    Accent,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -186,17 +190,53 @@ pub fn wrap(line: &Line, width: usize) -> Vec<Line> {
 /// line after it (a list mark and its hanging indent, a quote's bar). Both
 /// count towards the width. An empty line still gives one line: `first` alone.
 pub fn wrap_with(line: &Line, width: usize, first: &[Span], rest: &[Span]) -> Vec<Line> {
+    wrap_as(line, width, first, rest, false)
+}
+
+/// Like `wrap`, for text that is printed for good: a path or an address too
+/// long for a row is left whole on a row of its own, for the terminal to
+/// wrap. Cut here it would be two words to the terminal, no longer one thing
+/// to click or to copy. Never for the live region, where a row wider than
+/// the screen throws the count of rows off (see `render.rs`).
+pub fn wrap_whole(line: &Line, width: usize) -> Vec<Line> {
+    wrap_as(line, width, &[], &[], true)
+}
+
+/// Whether the line holds a word `wrap_whole` leaves whole: a path or an
+/// address wider than `width`.
+pub fn holds_whole(line: &Line, width: usize) -> bool {
+    let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+    text.split(' ').any(|word| is_address(word) && self::width(word) > width)
+}
+
+/// A path or a web address, by its separators.
+fn is_address(word: &str) -> bool {
+    word.contains(['/', '\\'])
+}
+
+fn wrap_as(line: &Line, width: usize, first: &[Span], rest: &[Span], whole: bool) -> Vec<Line> {
     let prefix_width = |spans: &[Span]| spans.iter().map(|s| self::width(&s.text)).sum::<usize>();
     // Room for at least one character beside the prefix, however narrow the terminal.
     let room = |prefix: &[Span]| width.saturating_sub(prefix_width(prefix)).max(1);
 
     let chars: Vec<(char, Style)> = line.spans.iter().flat_map(|s| s.text.chars().map(move |c| (c, s.style))).collect();
+    // The characters of words that are never cut: paths and addresses.
+    let mut kept = vec![false; chars.len()];
+    if whole {
+        let mut at = 0;
+        for word in chars.split(|&(c, _)| c == ' ') {
+            if word.iter().any(|&(c, _)| c == '/' || c == '\\') {
+                kept[at..at + word.len()].fill(true);
+            }
+            at += word.len() + 1;
+        }
+    }
     let mut rows: Vec<Vec<(char, Style)>> = Vec::new();
     let mut row: Vec<(char, Style)> = Vec::new();
     let mut used = 0;
     // Where the row can be broken: just after its last space.
     let mut break_at: Option<usize> = None;
-    for &(c, style) in &chars {
+    for (i, &(c, style)) in chars.iter().enumerate() {
         let w = char_width(c);
         // A row after the first doesn't start with the space it was broken at.
         if c == ' ' && row.is_empty() && !rows.is_empty() {
@@ -218,8 +258,8 @@ pub fn wrap_with(line: &Line, width: usize, first: &[Span], rest: &[Span]) -> Ve
                 used = row.iter().map(|&(c, _)| char_width(c)).sum();
             }
             // No space to go back to, or the word brought down fills its row
-            // too: the word is cut here.
-            if used + w > room(if rows.is_empty() { first } else { rest }) && !row.is_empty() {
+            // too: the word is cut here, unless it is one kept whole.
+            if used + w > room(if rows.is_empty() { first } else { rest }) && !row.is_empty() && !kept[i] {
                 rows.push(std::mem::take(&mut row));
                 used = 0;
             }
@@ -283,6 +323,29 @@ mod tests {
         assert_eq!(texts(&wrap(&Line::plain("aa bbbbbb"), 4)), ["aa", "bbbb", "bb"]);
         // An indent stays where it is, with the start of a long word after it.
         assert_eq!(texts(&wrap(&Line::plain("  abcdefgh"), 5)), ["  abc", "defgh"]);
+    }
+
+    #[test]
+    fn a_long_path_is_left_whole_where_asked_and_cut_everywhere_else() {
+        let line = Line::plain("Saved to /Users/me/notes/a-long-file-name.md for you");
+        // Cut, every row fits: the live region needs that.
+        let cut = wrap(&line, 20);
+        assert!(cut.iter().all(|row| row.width() <= 20), "{:?}", texts(&cut));
+        // Whole, the path has a row of its own and the words around it wrap as usual.
+        assert_eq!(texts(&wrap_whole(&line, 20)), ["Saved to", "/Users/me/notes/a-long-file-name.md", "for you"]);
+        assert!(holds_whole(&wrap_whole(&line, 20)[1], 20));
+        assert!(!holds_whole(&wrap_whole(&line, 20)[0], 20));
+        // An address is one too; a long word that is neither is cut as ever.
+        assert_eq!(texts(&wrap_whole(&Line::plain("see https://example.com/a/very/long/page"), 12)), ["see", "https://example.com/a/very/long/page"]);
+        assert_eq!(texts(&wrap_whole(&Line::plain("abcdefghij kl"), 4)), ["abcd", "efgh", "ij", "kl"]);
+        // One that fits is nothing special.
+        assert_eq!(texts(&wrap_whole(&Line::plain("in src/a.rs and src/b.rs"), 12)), ["in src/a.rs", "and src/b.rs"]);
+        // Styles are kept, and an indent stays before a path that starts the line.
+        let code = Style::PLAIN.fg(Color::Cyan);
+        let styled = Line::new(vec![Span::plain("  "), Span::new("/a/long/path/to/a/file.txt", code)]);
+        let rows = wrap_whole(&styled, 10);
+        assert_eq!(texts(&rows), ["  /a/long/path/to/a/file.txt"]);
+        assert_eq!(rows[0].spans[1], Span::new("/a/long/path/to/a/file.txt", code));
     }
 
     #[test]

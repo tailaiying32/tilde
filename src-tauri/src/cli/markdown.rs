@@ -5,7 +5,7 @@
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd, TextMergeStream};
 
-use super::text::{Color, Line, Span, Style, clean, width as columns, wrap, wrap_with};
+use super::text::{Color, Line, Span, Style, clean, holds_whole, width as columns, wrap, wrap_whole, wrap_with};
 
 const BOLD: Style = Style::PLAIN.bold();
 const DIM: Style = Style::PLAIN.dim();
@@ -21,8 +21,20 @@ const RULE: usize = 40;
 /// What goes before every line of code.
 const CODE_INDENT: &str = "  ";
 
-/// Markdown as lines ready to print, wrapped to `width` columns.
+/// Markdown as lines ready to print, wrapped to `width` columns: every line fits.
 pub fn render(text: &str, width: usize) -> Vec<Line> {
+    render_as(text, width, false)
+}
+
+/// Markdown as lines to print for good. As `render`, but a path or an
+/// address too long for a line is left whole for the terminal to wrap, so
+/// it is still one thing to click or copy (`wrap_whole`). Such a line is
+/// wider than `width`: not for the live region.
+pub fn render_for_good(text: &str, width: usize) -> Vec<Line> {
+    render_as(text, width, true)
+}
+
+fn render_as(text: &str, width: usize, whole: bool) -> Vec<Line> {
     let width = width.max(1);
     // Subscript is on only so that a single `~` stays as typed. Without it
     // `~a~` would be struck, and the app strikes only `~~a~~`.
@@ -30,14 +42,19 @@ pub fn render(text: &str, width: usize) -> Vec<Line> {
     // The parser hands text over in pieces. Joined up, an escape code is whole
     // when it gets cleaned out.
     let events: Vec<Event> = TextMergeStream::new(Parser::new_ext(text, options)).collect();
-    let mut reader = Reader { events: &events, at: 0, depth: 0 };
+    let mut reader = Reader {
+        events: &events,
+        at: 0,
+        depth: 0,
+        whole,
+    };
     let mut blocks = Vec::new();
     while reader.at < events.len() {
         blocks.extend(reader.blocks(width));
         // An end with nothing open: step over it.
         reader.at += 1;
     }
-    fit(join(blocks, true), width)
+    fit(join(blocks, true), width, whole)
 }
 
 /// How much of a reply that is still streaming in can be shown for good: the
@@ -99,6 +116,8 @@ struct Reader<'e, 'a> {
     at: usize,
     /// How many quotes and list items we are inside.
     depth: usize,
+    /// Paths and addresses too long for a line are left whole (`render_for_good`).
+    whole: bool,
 }
 
 impl Reader<'_, '_> {
@@ -169,7 +188,8 @@ impl Reader<'_, '_> {
 
     /// Inline content, wrapped. A hard break starts a new line.
     fn flow(&mut self, width: usize, style: Style) -> Vec<Line> {
-        self.inline(style).iter().filter(|row| !row.is_blank()).flat_map(|row| wrap(row, width)).collect()
+        let whole = self.whole;
+        self.inline(style).iter().filter(|row| !row.is_blank()).flat_map(|row| if whole { wrap_whole(row, width) } else { wrap(row, width) }).collect()
     }
 
     /// The inline content from here to the end of its block, not yet wrapped:
@@ -519,8 +539,10 @@ fn chop(line: &Line, room: usize) -> Vec<Line> {
 
 /// Cuts any line still wider than `width`. Nearly nothing gets here: a
 /// screen only a few columns wide, where a mark or an indent alone is too much.
-fn fit(lines: Vec<Line>, width: usize) -> Vec<Line> {
-    lines.into_iter().flat_map(|line| if line.width() > width { chop(&line, width) } else { vec![line] }).collect()
+fn fit(lines: Vec<Line>, width: usize, whole: bool) -> Vec<Line> {
+    // A line wide for the path it was left whole with stays as it is.
+    let cut = |line: &Line| line.width() > width && !(whole && holds_whole(line, width / 2));
+    lines.into_iter().flat_map(|line| if cut(&line) { chop(&line, width) } else { vec![line] }).collect()
 }
 
 /// A table's rows as lines. Columns go side by side when they all fit in
@@ -672,6 +694,21 @@ Last words.
     #[test]
     fn a_paragraph_wraps_at_the_width() {
         assert_eq!(texts(&render("one two three four five six", 12)), ["one two", "three four", "five six"]);
+    }
+
+    #[test]
+    fn printed_for_good_a_long_path_stays_whole_wherever_it_stands() {
+        let path = "/Users/me/.tilde/projects/app/chats/1234/project-notes.md";
+        let text = format!("I wrote the notes here:\n\n{path}\n\n- also `{path}`\n\n> and [the notes](<{path}>)");
+        // Every line fits where it must.
+        assert!(render(&text, 30).iter().all(|line| line.width() <= 30));
+        // For good, the path is one piece each time: alone, in a list, in a quote.
+        let lines = texts(&render_for_good(&text, 30));
+        assert_eq!(lines.iter().filter(|line| line.contains(path)).count(), 3, "{lines:#?}");
+        assert!(lines.contains(&path.to_string()), "{lines:#?}");
+        // What isn't a path wraps as ever.
+        let prose = "one two three four five six seven eight nine ten";
+        assert_eq!(render_for_good(prose, 12), render(prose, 12));
     }
 
     #[test]
