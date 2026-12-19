@@ -8,6 +8,10 @@
 //! put the cursor in the message box. Only relative moves are used, so the
 //! terminal is never asked where its cursor is. Every line handed in must
 //! already fit the width, or the count of rows would be off.
+//!
+//! A terminal that changes width rewraps what is on it, each in its own
+//! way, and the rows can't be counted any more. The screen is then wiped
+//! (`wipe`) and everything is printed again for the new width.
 
 use std::io::{self, Write};
 
@@ -51,10 +55,12 @@ impl Palette {
 
 pub struct Screen<W: Write> {
     out: W,
-    /// The widths of the live region's lines as last drawn.
-    live: Vec<usize>,
+    /// The rows the live region took as last drawn.
+    live_rows: usize,
     /// The cursor's row within the live region, from its top.
     cursor_row: usize,
+    /// The next draw starts from an empty terminal.
+    wipe: bool,
     palette: Palette,
 }
 
@@ -62,8 +68,9 @@ impl<W: Write> Screen<W> {
     pub fn new(out: W, palette: Palette) -> Self {
         Screen {
             out,
-            live: Vec::new(),
+            live_rows: 0,
             cursor_row: 0,
+            wipe: false,
             palette,
         }
     }
@@ -75,10 +82,15 @@ impl<W: Write> Screen<W> {
         let mut buf = String::new();
         // One frame: terminals that know this hold the screen until the end mark.
         buf.push_str("\x1b[?2026h\x1b[?25l");
-        if self.cursor_row > 0 {
-            buf.push_str(&format!("\x1b[{}A", self.cursor_row));
+        if std::mem::take(&mut self.wipe) {
+            // The screen, then what scrolled off it, then to the top corner.
+            buf.push_str("\x1b[2J\x1b[3J\x1b[H");
+        } else {
+            if self.cursor_row > 0 {
+                buf.push_str(&format!("\x1b[{}A", self.cursor_row));
+            }
+            buf.push_str("\r\x1b[J");
         }
-        buf.push_str("\r\x1b[J");
         for line in commit {
             self.write_line(&mut buf, line);
             buf.push_str("\r\n");
@@ -104,18 +116,23 @@ impl<W: Write> Screen<W> {
             buf.push_str("\x1b[?25h");
         }
         buf.push_str("\x1b[?2026l");
-        self.live = live.iter().map(Line::width).collect();
+        self.live_rows = live.len();
         self.cursor_row = row;
         self.out.write_all(buf.as_bytes())?;
         self.out.flush()
     }
 
-    /// The terminal changed width, and has rewrapped what was on it: the
-    /// live region now takes as many rows as its lines need at `columns`.
-    pub fn resized(&mut self, columns: usize) {
-        let columns = columns.max(1);
-        let rows = |w: usize| w.max(1).div_ceil(columns);
-        self.cursor_row = self.live.iter().take(self.cursor_row).map(|&w| rows(w)).sum();
+    /// Makes the next draw start from an empty terminal: the screen and
+    /// what scrolled off it are cleared, so `commit` must then hold all
+    /// that should be on it. For after a change of width, when what is
+    /// there is wrapped for the old one.
+    pub fn wipe(&mut self) {
+        self.wipe = true;
+    }
+
+    /// The rows the live region took as last drawn.
+    pub fn live_rows(&self) -> usize {
+        self.live_rows
     }
 
     /// Wipes the live region and leaves the cursor where it was, shown, so
@@ -250,10 +267,14 @@ mod tests {
                         match end {
                             'A' => self.row = self.row.checked_sub(n).expect("moved above the top"),
                             'C' => self.col += n,
+                            // The whole screen, and what scrolled off it:
+                            // here they are one, so either empties it.
+                            'J' if arg == "2" || arg == "3" => self.rows = vec![Vec::new()],
                             'J' => {
                                 self.rows.truncate(self.row + 1);
                                 self.rows[self.row].truncate(self.col);
                             }
+                            'H' => (self.row, self.col) = (0, 0),
                             _ => {} // colours, cursor on and off, frame marks
                         }
                     }
@@ -327,12 +348,23 @@ mod tests {
     }
 
     #[test]
-    fn a_narrower_terminal_counts_the_rows_its_rewrap_made() {
+    fn a_wipe_starts_over_from_an_empty_terminal() {
         let mut screen = Screen::new(Vec::new(), Palette::Plain);
-        screen.draw(&[], &lines(&["0123456789", "ab", "> "]), Some((2, 2))).unwrap();
-        // At 4 columns the first line takes 3 rows and the second 1.
-        screen.resized(4);
-        assert_eq!(screen.cursor_row, 4);
+        let mut term = Term::new(40);
+        draw(&mut screen, &mut term, &["a long line printed for good"], &["working…", "> ", "status"], Some((1, 2)));
+        assert_eq!(screen.live_rows(), 3);
+
+        // Narrower: everything is printed again, wrapped for the new width.
+        let mut term = Term::new(20);
+        term.feed(b"left from before");
+        screen.wipe();
+        draw(&mut screen, &mut term, &["a long line printed", "for good"], &["> ", "status"], Some((0, 2)));
+        assert_eq!(term.text(), "a long line printed\nfor good\n>\nstatus");
+        assert_eq!((term.row, term.col), (2, 2));
+
+        // The draw after it is an ordinary one again.
+        draw(&mut screen, &mut term, &["more"], &["> ", "status"], Some((0, 2)));
+        assert_eq!(term.text(), "a long line printed\nfor good\nmore\n>\nstatus");
     }
 
     #[test]

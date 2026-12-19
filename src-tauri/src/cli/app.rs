@@ -22,9 +22,9 @@ use super::logo;
 use super::menu::{self, Item, Menu, Picked};
 use super::prompt::{Prompt, Reply, Step};
 use super::render::{self, Palette, Screen};
-use super::text::{Color, Line, Span, Style, clean, clip, width};
+use super::text::{Color, Line, Span, Style, clean, clip, width, wrap};
 use super::tools;
-use super::view::{Ask, AskKind, View};
+use super::view::{Ask, AskKind, Maker, View};
 use super::{Start, Which};
 use crate::agent::{self, Agents, CURSOR};
 use crate::chats::{age, short_id};
@@ -38,6 +38,9 @@ use crate::chat_lock;
 /// How often the screen is drawn again while the agent works, for the
 /// spinner and the clock beside it.
 const TICK: Duration = Duration::from_millis(100);
+/// How long the terminal's width must hold still before the chat is printed
+/// again for it. Dragging a window's edge changes it many times a second.
+const SETTLE: Duration = Duration::from_millis(80);
 /// A second Ctrl+C within this long quits.
 const QUIT_WINDOW: Duration = Duration::from_secs(2);
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -239,8 +242,15 @@ struct App {
     edited_plan: Option<(String, String)>,
     /// Lines waiting to be printed for good on the next draw.
     commit: Vec<Line>,
+    /// What this run printed above the chat on screen, oldest first: the
+    /// banner, the chats before this one, the rules between, this chat's
+    /// heading. Kept to print again when the terminal changes width.
+    above: Vec<Maker>,
     /// The terminal's columns and rows.
     size: (usize, usize),
+    /// The terminal changed width at this time. Nothing is drawn until it
+    /// has held still for `SETTLE`; then everything is printed again.
+    resized: Option<Instant>,
     /// When the running turn began, for the clock.
     turn_started: Option<Instant>,
     /// A message went out and the agent hasn't said anything yet.
@@ -306,7 +316,9 @@ impl App {
             menu: None,
             edited_plan: None,
             commit: Vec::new(),
+            above: Vec::new(),
             size,
+            resized: None,
             turn_started: None,
             starting: false,
             quit_armed: None,
@@ -357,8 +369,12 @@ impl App {
             "default" => agent,
             model => format!("{agent} · {}", agents::model_name(&self.picks.agent, self.models_of(&self.picks.agent), model)),
         };
-        self.commit.extend(logo::banner(env!("CARGO_PKG_VERSION"), &on, &shown_path(&self.home_project), self.width()));
-        self.commit.push(Line::empty());
+        let folder = shown_path(&self.home_project);
+        self.put(move |columns| {
+            let mut lines = logo::banner(env!("CARGO_PKG_VERSION"), &on, &folder, columns);
+            lines.push(Line::empty());
+            lines
+        });
 
         let mut first = start.message.filter(|text| !text.trim().is_empty());
         if let Some(chat) = saved {
@@ -403,14 +419,18 @@ impl App {
                 }
                 Some(done) = came_back.recv() => self.on_done(done),
                 _ = tick.tick() => {
-                    if !self.turn_running() {
+                    if self.resized.is_some_and(|at| at.elapsed() >= SETTLE) {
+                        self.reprint();
+                    } else if self.turn_running() {
+                        self.frame += 1;
+                    } else {
                         continue;
                     }
-                    self.frame += 1;
                 }
             }
             self.draw()?;
         }
+        self.settle()?;
         self.screen.leave()?;
         self.screen.restore_title()
     }
@@ -542,6 +562,48 @@ impl App {
         self.say_error(&failure.why);
     }
 
+    /// The terminal changed size. A new height only moves what is on it up
+    /// or down, and the next draw finds its place. A new width rewraps it,
+    /// each terminal in its own way, so the rows can't be counted any more:
+    /// everything is printed again once the width holds still. The same
+    /// goes for a terminal now shorter than the live lines, whose top has
+    /// scrolled out of reach.
+    fn on_resize(&mut self, columns: usize, rows: usize) {
+        if columns != self.size.0 || self.screen.live_rows() > rows {
+            self.resized = Some(Instant::now());
+        }
+        self.size = (columns, rows);
+        self.view.set_width(self.width());
+    }
+
+    /// Empties the terminal on the next draw and prints all of this run
+    /// again, for the width the terminal has now.
+    fn reprint(&mut self) {
+        self.resized = None;
+        let columns = self.width();
+        self.commit = self.above.iter().flat_map(|make| make(columns)).collect();
+        self.commit.extend(self.view.reprint());
+        self.screen.wipe();
+    }
+
+    /// Before the terminal is handed on (to the shell, to an editor): a
+    /// resize still waiting is dealt with now, since the rows on screen
+    /// aren't where the last draw left them.
+    fn settle(&mut self) -> io::Result<()> {
+        if self.resized.is_some() {
+            self.reprint();
+            self.draw()?;
+        }
+        Ok(())
+    }
+
+    /// Prints lines of the app's own above the chat on screen, and keeps
+    /// how they are made. `make` gives them for a width.
+    fn put(&mut self, make: impl Fn(usize) -> Vec<Line> + Send + 'static) {
+        self.commit.extend(make(self.width()));
+        self.above.push(Box::new(make));
+    }
+
     /// A line from the app in the chat.
     fn say(&mut self, text: &str) {
         let lines = self.view.note(text);
@@ -555,11 +617,7 @@ impl App {
 
     fn on_input(&mut self, event: Event) -> io::Result<Flow> {
         match event {
-            Event::Resize(columns, rows) => {
-                self.size = (columns as usize, rows as usize);
-                self.view.set_width(self.width());
-                self.screen.resized(columns as usize);
-            }
+            Event::Resize(columns, rows) => self.on_resize(columns as usize, rows as usize),
             Event::Paste(text) => match &mut self.menu {
                 Some((menu, _)) => menu.paste(&text),
                 None => {
@@ -740,8 +798,8 @@ impl App {
     fn run_own(&mut self, own: Own, rest: &str) -> Flow {
         match own {
             Own::Help => {
-                let lines = commands::help().lines().map(|line| Line::styled(line.to_string(), DIM)).collect();
-                let lines = self.view.own_lines(lines);
+                let help = commands::help();
+                let lines = self.view.own_lines(move |columns| help.lines().flat_map(|line| wrap(&Line::styled(line, DIM), columns)).collect());
                 self.commit.extend(lines);
             }
             Own::Model if rest.is_empty() => self.open_model_menu(&self.picks.agent.clone()),
@@ -836,15 +894,17 @@ impl App {
     /// Under the banner alone there is nothing to set it apart from.
     fn rule_off(&mut self) {
         if !self.fresh {
-            self.commit.push(Line::empty());
-            self.commit.push(render::rule(self.width()));
+            self.put(|columns| vec![Line::empty(), render::rule(columns)]);
         }
         self.fresh = false;
     }
 
-    /// What every chat on screen starts without.
+    /// What every chat on screen starts without. What the one before it
+    /// printed stays above.
     fn clear_chat(&mut self, project: PathBuf) {
-        self.view = View::new(self.width(), &project.to_string_lossy());
+        let fresh = View::new(self.width(), &project.to_string_lossy());
+        let before = std::mem::replace(&mut self.view, fresh).into_printed();
+        self.above.push(Box::new(move |columns| before.lines(columns)));
         self.project = project;
         self.prompt = None;
         self.edited_plan = None;
@@ -914,17 +974,11 @@ impl App {
         }
 
         self.rule_off();
+        let title = clean(&chat.title);
         let about = format!("  {} · {}", short_id(&chat.id), age(now_ms(), chat.last_used_at));
-        let title = clip(&clean(&chat.title), self.width().saturating_sub(width(&about)).max(8));
-        self.commit.push(Line::new(vec![Span::new(title, Style::PLAIN.bold()), Span::new(about, DIM)]));
-        if earlier > 0 {
-            let plural = if earlier == 1 { "" } else { "s" };
-            self.commit.push(Line::styled(format!("{earlier} earlier message{plural} not shown"), DIM));
-        }
-        if !lines.is_empty() {
-            self.commit.push(Line::empty());
-            self.commit.extend(lines);
-        }
+        let more = !lines.is_empty();
+        self.put(move |columns| heading(&title, &about, earlier, more, columns));
+        self.commit.extend(lines);
         if let Some(holder) = holder {
             self.say(&chat_lock::busy_message(&holder));
         }
@@ -1304,6 +1358,7 @@ impl App {
             .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
             .unwrap_or_else(|| if cfg!(windows) { "notepad" } else { "vi" }.to_string());
 
+        self.settle()?;
         self.screen.leave()?;
         self.paused.store(true, Ordering::SeqCst);
         // Long enough for the key thread to finish the poll it is in.
@@ -1328,6 +1383,10 @@ impl App {
     // ---- Drawing ----
 
     fn draw(&mut self) -> io::Result<()> {
+        // Mid-resize the terminal is still rewrapping what it holds.
+        if self.resized.is_some() {
+            return Ok(());
+        }
         let width = self.width();
         let rows = self.size.1;
         // The terminal's tab is named after the chat.
@@ -1416,6 +1475,21 @@ impl App {
 /// The columns text may fill in a terminal of `size`.
 fn columns(size: (usize, usize)) -> usize {
     size.0.saturating_sub(1).max(20)
+}
+
+/// What a saved chat opens under: its title, with its ID and age (`about`),
+/// and how many of its messages are left out. `more`: the chat follows.
+fn heading(title: &str, about: &str, earlier: usize, more: bool, columns: usize) -> Vec<Line> {
+    let title = clip(title, columns.saturating_sub(width(about)).max(8));
+    let mut lines = vec![Line::new(vec![Span::new(title, Style::PLAIN.bold()), Span::new(about, DIM)])];
+    if earlier > 0 {
+        let plural = if earlier == 1 { "" } else { "s" };
+        lines.push(Line::styled(format!("{earlier} earlier message{plural} not shown"), DIM));
+    }
+    if more {
+        lines.push(Line::empty());
+    }
+    lines
 }
 
 /// Reads a saved chat for the screen. A long chat is a lot of rows: call it
@@ -1935,5 +2009,56 @@ mod tests {
         // What was said before is in the message box's history.
         rig.key(KeyCode::Up);
         assert_eq!(rig.app.editor.text(), "first question");
+    }
+
+    #[tokio::test]
+    async fn a_new_width_prints_the_whole_run_again_and_a_new_height_does_not() {
+        let mut rig = rig(&[CLAUDE]);
+        // Whatever the terminal the tests run in is like, this one is 81 wide.
+        rig.app.on_resize(81, 24);
+        rig.app.reprint();
+        rig.app.submit("first question".into());
+        rig.until("the message went out", |rig| !rig.fake.told().is_empty()).await;
+        rig.fake.says(AgentEvent::AssistantBlock {
+            message_id: "a1".into(),
+            block: crate::events::Block::Text {
+                text: "A reply that is long enough to wrap once the terminal is made a good deal narrower.".into(),
+            },
+            parent_tool_id: None,
+        });
+        rig.turn_ends().await;
+        let wide = rig.printed();
+        assert_eq!(wide.lines().count(), 4, "{wide}");
+
+        rig.app.on_resize(81, 30);
+        assert!(rig.app.resized.is_none(), "a taller terminal rewraps nothing");
+
+        rig.app.on_resize(41, 30);
+        assert!(rig.app.resized.is_some());
+        // What is said while the width settles is printed with the rest.
+        rig.app.say("a note");
+        rig.app.reprint();
+        assert!(rig.app.resized.is_none());
+        assert!(rig.app.commit.iter().all(|line| line.width() <= 40));
+        let narrow = rig.printed();
+        assert!(narrow.starts_with("› first question\n\nA reply that is long enough to wrap once\n"), "{narrow}");
+        assert!(narrow.ends_with("narrower.\n\n· a note"), "{narrow}");
+
+        // The chats before the one on screen are printed again too, with
+        // the rule between and the heading a saved chat opens under.
+        let first = rig.app.chat_id.clone();
+        rig.app.submit("/new".into());
+        rig.app.submit("/chats".into());
+        rig.pick(0);
+        rig.until("the chat opened", |rig| rig.app.chat_id == first).await;
+        rig.app.on_resize(61, 30);
+        rig.app.reprint();
+        let all = rig.printed();
+        let rule = "─".repeat(60);
+        let parts: Vec<&str> = all.split(rule.as_str()).collect();
+        assert_eq!(parts.len(), 3, "{all}");
+        assert!(parts[0].starts_with("› first question\n\nA reply") && parts[0].ends_with("· a note\n\n"), "{all}");
+        assert_eq!(parts[1], "\n· new chat\n\n", "{all}");
+        assert!(parts[2].contains(&format!("  {} · just now\n\n› first question\n\nA reply", short_id(&first))) && parts[2].ends_with("narrower."), "{all}");
     }
 }
