@@ -46,6 +46,21 @@ something that was tried, that is not in this chat, even in passing (\"same as w
 we tried in…\"). Don't use it when the message stands on its own.";
 
 /// The group's tool definitions.
+/// The earlier-chats tools as one chat's agent gets them: `chat_id` is the
+/// chat asking, `project` its project's main folder.
+pub fn app_tools(chats: &Chats, chat_id: &str, project: &str) -> crate::agent::AppTools {
+    let (chats, chat_id, project) = (chats.clone(), chat_id.to_string(), project.to_string());
+    crate::agent::AppTools {
+        server: SERVER,
+        instruction: INSTRUCTION.into(),
+        list: tools(),
+        call: Arc::new(move |tool, args| {
+            let (chats, chat_id, project) = (chats.clone(), chat_id.clone(), project.clone());
+            Box::pin(async move { chats.call(&chat_id, &project, &tool, &args).await })
+        }),
+    }
+}
+
 pub fn tools() -> Value {
     json!([
         {

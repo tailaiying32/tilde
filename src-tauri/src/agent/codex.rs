@@ -551,7 +551,7 @@ fn instructions(opts: &SpawnOptions) -> Option<String> {
         }
     }
     if let Some(folder) = &opts.chat_folder {
-        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side));
+        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side, opts.terminal));
     }
     // Codex's own memory isn't shared with the app's other agents, so it is
     // told about the project's.
@@ -2967,6 +2967,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         // Said right after the terminal's own lines.
         let told = instructions(&opts(None, &["tilde_browser", crate::terminal::SERVER])).unwrap();

@@ -140,6 +140,9 @@ pub struct SpawnOptions {
     /// instructions once, with a conversation's first message (Cursor), is
     /// told a main chat's with this start's first message.
     pub retell: bool,
+    /// The chat is shown in a terminal (`tilde`, see `cli/`), not the app's
+    /// window: there is no side panel, so the instructions don't speak of one.
+    pub terminal: bool,
 }
 
 /// The user's working preferences as an agent is told them: standing
@@ -180,10 +183,11 @@ making a new one. Read a note when its line looks relevant. The index now:\n{ind
 
 /// Where the chat's docs are, for the agent's instructions. `writable`: a
 /// main chat writes docs there; a side chat can't change files.
-/// `project_docs` is where the project's saved docs are.
-pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bool) -> String {
+/// `project_docs` is where the project's saved docs are. `terminal`: the chat
+/// is shown in a terminal, where no doc opens by itself.
+pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bool, terminal: bool) -> String {
     if writable {
-        return docs_rule(folder, project_docs);
+        return docs_rule(folder, project_docs, terminal);
     }
     let own = format!(
         "This chat's docs (markdown and HTML files) are in {}. Read them when the user mentions them. Don't write to them.",
@@ -201,7 +205,8 @@ pub fn docs_instruction(folder: &Path, project_docs: Option<&Path>, writable: bo
 /// as the live page it makes. Told to every agent that can write.
 /// A doc saved to the project goes to the project's docs folder in the app's
 /// home folder, never into the repo unless the user asks for exactly that.
-fn docs_rule(folder: &Path, project_docs: Option<&Path>) -> String {
+/// In a terminal there are no tabs: the agent names the file's path instead.
+fn docs_rule(folder: &Path, project_docs: Option<&Path>, terminal: bool) -> String {
     let saving = match project_docs {
         Some(docs) => format!(
             "When the user asks to save a doc to the project, write it into the project's docs folder, {}, \
@@ -214,6 +219,22 @@ the repo itself only when the user asks for that in so many words.",
 (or wherever the project clearly keeps docs), delete the old file, and keep editing the new one."
             .to_string(),
     };
+    if terminal {
+        return format!(
+            "The folder {} is this chat's own and sits outside the project. When you write something \
+for the user to read or keep (notes, a write-up, a summary, a draft, a report, a doc), write it there as \
+a new markdown file named for what it holds (say, project-notes.md) instead of in the chat. Start every \
+doc with a `# Title` line. The user reads this chat in a terminal, where nothing opens by itself: reply \
+with one short line, then the file's full path on a line of its own. For something best shown as a \
+rendered page (a UI prototype, a mockup, an interactive demo), write one self-contained .html file there \
+instead, with a `<title>`, and give its path the same way. The user can edit any doc at any time, so \
+read a doc again before you change it, and change only what they asked for. Here \"docs\" and \"the \
+docs\" mean these files, never an online docs service, so \"put it in the docs\" means write it here. \
+Answers, discussion and status updates stay in the chat. Change a doc later with your edit tool, not \
+shell commands. These files need no worktree. {saving}",
+            folder.display()
+        );
+    }
     format!(
         "The folder {} is this chat's own and sits outside the project. When you write something \
 for the user to read or keep (notes, a write-up, a summary, a draft, a report, a doc), write it there as \

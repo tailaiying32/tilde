@@ -386,6 +386,25 @@ pub fn merge_installed(commands: &mut Vec<CommandInfo>, installed: Vec<CommandIn
 }
 
 /// The line added to the agent's instructions: the skills, and when to load one.
+/// The skills tool as a chat's agent gets it, listing the skills imported
+/// right now. None when there are none: then there is no tool at all.
+pub fn app_tools(skills: &Skills) -> Option<crate::agent::AppTools> {
+    let list = skills.list();
+    if list.is_empty() {
+        return None;
+    }
+    let skills = skills.clone();
+    Some(crate::agent::AppTools {
+        server: SERVER,
+        instruction: instruction(&list),
+        list: tools(&list),
+        call: std::sync::Arc::new(move |tool, args| {
+            let skills = skills.clone();
+            Box::pin(async move { skills.call(&tool, &args).await })
+        }),
+    })
+}
+
 pub fn instruction(skills: &[SkillInfo]) -> String {
     format!(
         "Tilde skills (load one with the {SERVER} skill tool before a task that matches it):\n{}",
