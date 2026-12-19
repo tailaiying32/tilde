@@ -649,6 +649,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         assert_eq!(
             launch_args(&opts),

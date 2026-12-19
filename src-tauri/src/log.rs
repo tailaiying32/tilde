@@ -138,11 +138,22 @@ fn lock(log: &Mutex<Logger>) -> std::sync::MutexGuard<'_, Logger> {
     log.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Set when the app itself is drawn in the terminal it was started from
+/// (`cli/`): a log line printed there would land in the middle of the chat.
+static FILE_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on log lines go to the log file only.
+pub fn file_only() {
+    FILE_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Writes a line to the log file and to the terminal the app was started from.
 pub fn write(level: Level, area: &str, message: &str) {
     let now = Local::now();
     let line = line(now, level, area, message);
-    eprintln!("{line}");
+    if !FILE_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{line}");
+    }
     if let Some(log) = LOG.get() {
         lock(log).append(now.date_naive(), &line);
     }

@@ -1,0 +1,287 @@
+//! Drawing the chat in a terminal. What is printed for good scrolls away
+//! like any program's output; under it sits a live region (the reply still
+//! streaming in, the message box, the status line) that is wiped and drawn
+//! again on every change.
+//!
+//! One draw is one write: go up to the live region's top, clear to the end
+//! of the screen, print the new lines that are final, print the live region,
+//! put the cursor in the message box. Only relative moves are used, so the
+//! terminal is never asked where its cursor is. Every line handed in must
+//! already fit the width, or the count of rows would be off.
+
+use std::io::{self, Write};
+
+use super::text::{Color, Line, Style};
+
+pub struct Screen<W: Write> {
+    out: W,
+    /// The widths of the live region's lines as last drawn.
+    live: Vec<usize>,
+    /// The cursor's row within the live region, from its top.
+    cursor_row: usize,
+    /// Colours are written (not when `NO_COLOR` is set).
+    color: bool,
+}
+
+impl<W: Write> Screen<W> {
+    pub fn new(out: W, color: bool) -> Self {
+        Screen {
+            out,
+            live: Vec::new(),
+            cursor_row: 0,
+            color,
+        }
+    }
+
+    /// Prints `commit` for good above the live region, then draws `live` in
+    /// its place. `cursor` is where the cursor goes in `live`, as (row,
+    /// column); None hides it.
+    pub fn draw(&mut self, commit: &[Line], live: &[Line], cursor: Option<(usize, usize)>) -> io::Result<()> {
+        let mut buf = String::new();
+        // One frame: terminals that know this hold the screen until the end mark.
+        buf.push_str("\x1b[?2026h\x1b[?25l");
+        if self.cursor_row > 0 {
+            buf.push_str(&format!("\x1b[{}A", self.cursor_row));
+        }
+        buf.push_str("\r\x1b[J");
+        for line in commit {
+            self.write_line(&mut buf, line);
+            buf.push_str("\r\n");
+        }
+        for (i, line) in live.iter().enumerate() {
+            if i > 0 {
+                buf.push_str("\r\n");
+            }
+            self.write_line(&mut buf, line);
+        }
+        // The cursor is now at the end of the last live line.
+        let last = live.len().saturating_sub(1);
+        let (row, column) = cursor.unwrap_or((last, 0));
+        let row = row.min(last);
+        if last > row {
+            buf.push_str(&format!("\x1b[{}A", last - row));
+        }
+        buf.push('\r');
+        if column > 0 {
+            buf.push_str(&format!("\x1b[{column}C"));
+        }
+        if cursor.is_some() {
+            buf.push_str("\x1b[?25h");
+        }
+        buf.push_str("\x1b[?2026l");
+        self.live = live.iter().map(Line::width).collect();
+        self.cursor_row = row;
+        self.out.write_all(buf.as_bytes())?;
+        self.out.flush()
+    }
+
+    /// The terminal changed width, and has rewrapped what was on it: the
+    /// live region now takes as many rows as its lines need at `columns`.
+    pub fn resized(&mut self, columns: usize) {
+        let columns = columns.max(1);
+        let rows = |w: usize| w.max(1).div_ceil(columns);
+        self.cursor_row = self.live.iter().take(self.cursor_row).map(|&w| rows(w)).sum();
+    }
+
+    /// Wipes the live region and leaves the cursor where it was, shown, so
+    /// whatever prints next (the shell, an editor) starts on a clean line.
+    pub fn leave(&mut self) -> io::Result<()> {
+        self.draw(&[], &[], Some((0, 0)))
+    }
+
+    fn write_line(&self, buf: &mut String, line: &Line) {
+        for span in &line.spans {
+            let codes = self.codes(span.style);
+            if codes.is_empty() {
+                buf.push_str(&span.text);
+            } else {
+                buf.push_str(&format!("\x1b[{codes}m{}\x1b[0m", span.text));
+            }
+        }
+    }
+
+    /// The style's escape codes, joined by `;`. Empty for plain text.
+    fn codes(&self, style: Style) -> String {
+        let mut codes: Vec<&str> = Vec::new();
+        if style.bold {
+            codes.push("1");
+        }
+        if style.dim {
+            codes.push("2");
+        }
+        if style.italic {
+            codes.push("3");
+        }
+        if style.underline {
+            codes.push("4");
+        }
+        if style.strike {
+            codes.push("9");
+        }
+        if self.color {
+            codes.extend(style.fg.map(|color| match color {
+                Color::Red => "31",
+                Color::Green => "32",
+                Color::Yellow => "33",
+                Color::Cyan => "36",
+            }));
+        }
+        codes.join(";")
+    }
+}
+
+/// Lines cut to at most `rows`, keeping the last ones: the live region must
+/// never be taller than the terminal, or going up to its top would stop
+/// short. Returns how many were cut from the top.
+pub fn keep_last(lines: &mut Vec<Line>, rows: usize) -> usize {
+    let cut = lines.len().saturating_sub(rows);
+    lines.drain(..cut);
+    cut
+}
+
+/// A line that fills `columns` with `─`, dim.
+pub fn rule(columns: usize) -> Line {
+    Line::styled("─".repeat(columns), Style::PLAIN.dim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Just enough of a terminal to see what a run of draws leaves on it:
+    /// text, line breaks, cursor up and right, and clearing to the end.
+    struct Term {
+        rows: Vec<Vec<char>>,
+        row: usize,
+        col: usize,
+        columns: usize,
+    }
+
+    impl Term {
+        fn new(columns: usize) -> Self {
+            Term {
+                rows: vec![Vec::new()],
+                row: 0,
+                col: 0,
+                columns,
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\r' => self.col = 0,
+                    '\n' => {
+                        self.row += 1;
+                        if self.row == self.rows.len() {
+                            self.rows.push(Vec::new());
+                        }
+                    }
+                    '\x1b' => {
+                        assert_eq!(chars.next(), Some('['));
+                        let mut arg = String::new();
+                        let end = loop {
+                            let c = chars.next().unwrap();
+                            if c.is_ascii_alphabetic() {
+                                break c;
+                            }
+                            arg.push(c);
+                        };
+                        let n: usize = arg.parse().unwrap_or(1);
+                        match end {
+                            'A' => self.row = self.row.checked_sub(n).expect("moved above the top"),
+                            'C' => self.col += n,
+                            'J' => {
+                                self.rows.truncate(self.row + 1);
+                                self.rows[self.row].truncate(self.col);
+                            }
+                            _ => {} // colours, cursor on and off, frame marks
+                        }
+                    }
+                    c => {
+                        assert!(self.col < self.columns, "printed past the last column");
+                        let row = &mut self.rows[self.row];
+                        while row.len() <= self.col {
+                            row.push(' ');
+                        }
+                        row[self.col] = c;
+                        self.col += 1;
+                    }
+                }
+            }
+        }
+
+        fn text(&self) -> String {
+            let lines: Vec<String> = self.rows.iter().map(|row| row.iter().collect::<String>().trim_end().to_string()).collect();
+            lines.join("\n")
+        }
+    }
+
+    fn lines(texts: &[&str]) -> Vec<Line> {
+        texts.iter().map(|t| Line::plain(*t)).collect()
+    }
+
+    /// Draws, then shows the terminal what was written.
+    fn draw(screen: &mut Screen<Vec<u8>>, term: &mut Term, commit: &[&str], live: &[&str], cursor: Option<(usize, usize)>) {
+        screen.draw(&lines(commit), &lines(live), cursor).unwrap();
+        term.feed(&std::mem::take(&mut screen.out));
+    }
+
+    #[test]
+    fn final_lines_stack_up_above_a_live_region_that_is_redrawn() {
+        let mut screen = Screen::new(Vec::new(), false);
+        let mut term = Term::new(40);
+        draw(&mut screen, &mut term, &[], &["> ", "status"], Some((0, 2)));
+        assert_eq!(term.text(), ">\nstatus");
+        assert_eq!((term.row, term.col), (0, 2));
+
+        draw(&mut screen, &mut term, &["› hello"], &["working…", "> ", "status"], Some((1, 2)));
+        assert_eq!(term.text(), "› hello\nworking…\n>\nstatus");
+        assert_eq!((term.row, term.col), (2, 2));
+
+        draw(&mut screen, &mut term, &["Hi there.", "● read a.rs"], &["> typed", "status"], Some((0, 7)));
+        assert_eq!(term.text(), "› hello\nHi there.\n● read a.rs\n> typed\nstatus");
+        assert_eq!((term.row, term.col), (3, 7));
+    }
+
+    #[test]
+    fn a_live_region_can_shrink_to_nothing() {
+        let mut screen = Screen::new(Vec::new(), false);
+        let mut term = Term::new(40);
+        draw(&mut screen, &mut term, &["one"], &["a", "b", "c"], Some((2, 1)));
+        screen.leave().unwrap();
+        term.feed(&std::mem::take(&mut screen.out));
+        assert_eq!(term.text(), "one\n");
+        assert_eq!((term.row, term.col), (1, 0));
+    }
+
+    #[test]
+    fn styles_are_written_and_colour_can_be_left_out() {
+        let line = Line::styled("x", Style::PLAIN.bold().fg(Color::Red));
+        let mut colour = Screen::new(Vec::new(), true);
+        colour.draw(std::slice::from_ref(&line), &[], None).unwrap();
+        assert!(String::from_utf8_lossy(&colour.out).contains("\x1b[1;31mx\x1b[0m"));
+
+        let mut plain = Screen::new(Vec::new(), false);
+        plain.draw(&[line], &[], None).unwrap();
+        assert!(String::from_utf8_lossy(&plain.out).contains("\x1b[1mx\x1b[0m"));
+    }
+
+    #[test]
+    fn a_narrower_terminal_counts_the_rows_its_rewrap_made() {
+        let mut screen = Screen::new(Vec::new(), false);
+        screen.draw(&[], &lines(&["0123456789", "ab", "> "]), Some((2, 2))).unwrap();
+        // At 4 columns the first line takes 3 rows and the second 1.
+        screen.resized(4);
+        assert_eq!(screen.cursor_row, 4);
+    }
+
+    #[test]
+    fn only_the_last_rows_are_kept_when_there_are_too_many() {
+        let mut all = lines(&["1", "2", "3", "4"]);
+        assert_eq!(keep_last(&mut all, 3), 1);
+        assert_eq!(all.iter().map(Line::text).collect::<Vec<_>>(), ["2", "3", "4"]);
+    }
+}

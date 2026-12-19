@@ -120,6 +120,20 @@ plan mode, call EnterPlanMode. Write the plan to the plan file, then present it 
 This app shows the plan in a side panel with approve buttons. This applies in every permission \
 mode. Short answers, status summaries and discussion are not plans and stay in the chat.";
 
+/// The sentence of `PLAN_INSTRUCTION` that names the side panel, and what a
+/// chat shown in a terminal is told in its place.
+const PLAN_IN_PANEL: &str = "This app shows the plan in a side panel with approve buttons.";
+const PLAN_IN_TERMINAL: &str = "This app shows the plan and asks the user to approve it.";
+
+/// `PLAN_INSTRUCTION` as a chat is told it: a terminal has no side panel.
+fn plan_instruction(terminal: bool) -> String {
+    if terminal {
+        PLAN_INSTRUCTION.replace(PLAN_IN_PANEL, PLAN_IN_TERMINAL)
+    } else {
+        PLAN_INSTRUCTION.to_string()
+    }
+}
+
 /// Claude Code's own worktree tools, turned off: the app's worktree tool
 /// (`sessions/worktrees.rs`) is how every agent asks for one. A deny rule
 /// takes them off the model's tool list (tested on CLI 2.1.325).
@@ -238,7 +252,7 @@ fn launch_args(opts: &SpawnOptions) -> Vec<String> {
     if let Some(memory) = &opts.memory {
         args.extend(["--add-dir".to_string(), memory.display().to_string()]);
     }
-    let mut instructions = PLAN_INSTRUCTION.to_string();
+    let mut instructions = plan_instruction(opts.terminal);
     if !opts.tools.is_empty() {
         args.extend(["--mcp-config".to_string(), mcp_config(&opts.tools)]);
         for tools in &opts.tools {
@@ -249,7 +263,7 @@ fn launch_args(opts: &SpawnOptions) -> Vec<String> {
     if let Some(folder) = &opts.chat_folder {
         args.extend(docs_access(folder, opts.project_docs.as_deref()));
         instructions.push_str("\n\n");
-        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), true));
+        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), true, opts.terminal));
         instructions.push(' ');
         instructions.push_str(CLAUDE_DOCS_INSTRUCTION);
     }
@@ -320,7 +334,7 @@ fn side_args(opts: &SpawnOptions, side: &SideOptions) -> Vec<String> {
     if let Some(folder) = &opts.chat_folder {
         args.extend(docs_access(folder, opts.project_docs.as_deref()));
         instructions.push_str("\n\n");
-        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), false));
+        instructions.push_str(&docs_instruction(folder, opts.project_docs.as_deref(), false, opts.terminal));
     }
     if let Some(preferences) = &opts.preferences {
         instructions.push_str("\n\n");
@@ -1770,6 +1784,7 @@ mod tests {
                 preferences: None,
                 env: Vec::new(),
                 retell: false,
+                terminal: false,
             })
         };
         let args = with(Some("max"));
@@ -1797,6 +1812,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         });
         assert!(args.contains(&"--replay-user-messages".to_string()));
         let at = args.iter().position(|a| a == "--append-system-prompt").unwrap();
@@ -1847,6 +1863,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         });
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1879,6 +1896,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         });
         let at = args.iter().position(|a| a == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1916,6 +1934,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         });
         let at = args.iter().position(|a| a == "--settings").unwrap();
         let settings: Value = serde_json::from_str(&args[at + 1]).unwrap();
@@ -1942,6 +1961,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         for args in [launch_args(&opts(None)), launch_args(&opts(Some(SideOptions::default())))] {
             assert!(args.windows(2).any(|w| w == ["--add-dir", "/data/notes/chat-1"]));
@@ -1969,6 +1989,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let arg_after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
 
@@ -2010,6 +2031,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let arg_after = |args: &[String], flag: &str| args.iter().position(|a| a == flag).map(|at| args[at + 1].clone());
 
@@ -2032,6 +2054,22 @@ mod tests {
         assert!(!prompt.contains(CLAUDE_DOCS_INSTRUCTION));
     }
 
+    #[test]
+    fn a_chat_in_a_terminal_isnt_told_of_a_side_panel() {
+        let args = launch_args(&SpawnOptions {
+            chat_folder: Some("/data/notes/chat-1".into()),
+            terminal: true,
+            ..bare_options()
+        });
+        let at = args.iter().position(|a| a == "--append-system-prompt").unwrap();
+        let prompt = &args[at + 1];
+        assert!(prompt.contains("The folder /data/notes/chat-1 is this chat's own"));
+        assert!(prompt.contains("the file's full path on a line of its own"));
+        assert!(prompt.contains(PLAN_IN_TERMINAL));
+        assert!(!prompt.contains("side panel"), "{prompt}");
+        assert!(!prompt.contains("docs panel"), "{prompt}");
+    }
+
     /// A chat with nothing extra: no tools, chat folder, docs folder or memory.
     fn bare_options() -> SpawnOptions {
         SpawnOptions {
@@ -2050,6 +2088,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         }
     }
 
@@ -2336,6 +2375,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         });
         assert!(args.contains(&"--forward-subagent-text".to_string()));
     }
@@ -2816,6 +2856,7 @@ they differ from your defaults, they win. Pass the ones that matter on to any he
                 preferences: None,
                 env: Vec::new(),
                 retell: false,
+                terminal: false,
             })
         };
         let first = side(Some("main-1"));
