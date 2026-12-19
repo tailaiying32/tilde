@@ -19,6 +19,7 @@ use super::text::{Color, Line, Span, Style, clean, clip, wrap_with};
 use super::tools;
 use crate::agent;
 use crate::events::{AgentEvent, ApprovalKind, Block, Decision, SessionState};
+use crate::worktree::PrInfo;
 
 /// Lines of a tool's output shown under its call.
 const OUTPUT_LINES: usize = 5;
@@ -31,7 +32,7 @@ const ERROR: Style = Style::PLAIN.fg(Color::Red);
 
 /// Tool calls that are shown as a question of their own, which says how it
 /// went, so they get no line as a call (`hasOwnCard` in `src/lib/tools.ts`).
-const OWN_QUESTION: [&str; 6] = [
+pub(super) const OWN_QUESTION: [&str; 6] = [
     "ExitPlanMode",
     "AskUserQuestion",
     "mcp__tilde_worktree__ask",
@@ -122,6 +123,10 @@ pub struct View {
     pub agent: Option<String>,
     /// User messages seen while replaying, oldest first: the input's history.
     pub said: Vec<String>,
+    /// The chat's pull requests, oldest first.
+    pub prs: Vec<PrInfo>,
+    /// How much of each usage limit is spent, 0 to 1, by the limit's name.
+    pub usage: Vec<(String, f64)>,
 }
 
 impl View {
@@ -144,7 +149,51 @@ impl View {
             compacting: false,
             agent: None,
             said: Vec::new(),
+            prs: Vec::new(),
+            usage: Vec::new(),
         }
+    }
+
+    /// Takes a saved chat's history in, and returns what to print of it: the
+    /// last `turns` messages of the user's with what came of them, and how
+    /// many earlier ones were left out. The chat is then as it was left: a
+    /// question nobody answered is over, but the worktree question, which
+    /// can still be answered.
+    pub fn replay(&mut self, events: &[AgentEvent], turns: usize) -> (Vec<Line>, usize) {
+        // A message taken back was never read: it isn't part of the chat.
+        let withdrawn: HashSet<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::MessageWithdrawn { id, ok: true } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let mut lines = Vec::new();
+        // Where each of the user's messages starts in `lines`.
+        let mut starts = Vec::new();
+        for event in events {
+            if let AgentEvent::UserMessage { id, .. } = event {
+                if id.as_deref().is_some_and(|id| withdrawn.contains(id)) {
+                    continue;
+                }
+                starts.push(lines.len());
+            }
+            lines.extend(self.handle(event, true));
+        }
+        self.flush(&mut lines);
+        if self.ask.take_if(|ask| ask.kind != AskKind::Worktree).is_some() {
+            self.print_note("a question here was left unanswered", NOTE, &mut lines);
+        }
+        self.interrupted = false;
+        self.compacting = false;
+
+        let earlier = starts.len().saturating_sub(turns);
+        if earlier > 0 {
+            lines.drain(..starts[earlier]);
+            let blank = lines.iter().take_while(|line| line.is_blank()).count();
+            lines.drain(..blank);
+        }
+        (lines, earlier)
     }
 
     /// The terminal was resized: what is printed from now on fits the new width.
@@ -183,6 +232,15 @@ impl View {
     pub fn note(&mut self, text: &str) -> Vec<Line> {
         let mut out = Vec::new();
         self.print_note(text, NOTE, &mut out);
+        out
+    }
+
+    /// Lines of the app's own (its help, a chat's heading), set apart from
+    /// what is around them and printed as they are.
+    pub fn own_lines(&mut self, lines: Vec<Line>) -> Vec<Line> {
+        let mut out = Vec::new();
+        self.space(Kind::Text, &mut out);
+        out.extend(lines);
         out
     }
 
@@ -240,6 +298,11 @@ impl View {
             }
             AgentEvent::ContextUsage { used, max, .. } => self.context = Some((*used, *max)),
             AgentEvent::TitleChanged { title } => self.title = Some(title.clone()),
+            AgentEvent::PrsChanged { prs } => self.prs = prs.clone(),
+            AgentEvent::UsageUpdate { window: Some(window), utilization, .. } => match self.usage.iter_mut().find(|(name, _)| name == window) {
+                Some((_, spent)) => *spent = *utilization,
+                None => self.usage.push((window.clone(), *utilization)),
+            },
             AgentEvent::Compacting { active } => self.compacting = *active,
 
             AgentEvent::TextDelta { message_id, block_index, text } => {
@@ -432,6 +495,9 @@ impl View {
             AgentEvent::AgentSwitched { to, model, .. } => {
                 self.agent = Some(to.clone());
                 self.model = None;
+                // The limits and the context read were the other agent's.
+                self.usage.clear();
+                self.context = None;
                 let note = match model {
                     Some(model) => format!("→ {} · {model}", agent::label(to)),
                     None => format!("→ {}", agent::label(to)),
@@ -488,7 +554,7 @@ impl View {
 
     fn print_user(&mut self, text: &str, out: &mut Vec<Line>) {
         self.space(Kind::User, out);
-        let mark = [Span::new("› ", Style::PLAIN.fg(Color::Cyan).bold())];
+        let mark = [Span::new("› ", Style::PLAIN.fg(Color::Accent).bold())];
         let hang = [Span::plain("  ")];
         for (i, line) in text.lines().enumerate() {
             let first: &[Span] = if i == 0 { &mark } else { &hang };
@@ -501,7 +567,7 @@ impl View {
             return;
         }
         self.space(Kind::Text, out);
-        out.extend(markdown::render(markdown, self.width));
+        out.extend(markdown::render_for_good(markdown, self.width));
     }
 
     fn print_thinking(&mut self, text: &str, out: &mut Vec<Line>) {
@@ -797,6 +863,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_path_is_cut_while_it_streams_and_whole_once_printed() {
+        let mut view = View::new(30, "/repo");
+        let path = "/Users/me/.tilde/projects/app/chats/1234/project-notes.md";
+        assert!(view.handle(&delta(&format!("The notes are at {path}")), false).is_empty());
+        // Live, every row fits: the screen counts on it.
+        let live = view.live(5);
+        assert!(live.len() > 1 && live.iter().all(|line| line.width() <= 30), "{live:?}");
+        // Printed for good, the path is one piece for the terminal to wrap.
+        let printed = view.handle(&block(&format!("The notes are at {path}")), false);
+        assert_eq!(text(&printed), format!("The notes are at\n{path}"));
+    }
+
+    #[test]
     fn a_saved_chat_replays_with_its_messages() {
         let mut view = view();
         let mut printed = Vec::new();
@@ -813,6 +892,126 @@ mod tests {
         }
         assert_eq!(text(&printed), "› hello\n\nHi there.");
         assert_eq!(view.said, ["hello"]);
+    }
+
+    fn said(text: &str, id: &str) -> AgentEvent {
+        AgentEvent::UserMessage {
+            text: text.into(),
+            id: Some(id.into()),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_long_chat_opens_on_its_last_turns_and_says_how_many_came_before() {
+        let mut view = view();
+        let mut events = Vec::new();
+        for n in 1..=5 {
+            events.push(said(&format!("question {n}"), &format!("u{n}")));
+            events.push(block(&format!("Answer {n}.")));
+            events.push(turn_ended());
+        }
+        let (printed, earlier) = view.replay(&events, 2);
+        assert_eq!(earlier, 3);
+        assert_eq!(text(&printed), "› question 4\n\nAnswer 4.\n\n› question 5\n\nAnswer 5.");
+        // The message box's history has them all.
+        assert_eq!(view.said.len(), 5);
+
+        // A short chat is shown whole.
+        let mut view = self::view();
+        let (printed, earlier) = view.replay(&events[..6], 3);
+        assert_eq!(earlier, 0);
+        assert!(text(&printed).starts_with("› question 1"));
+    }
+
+    #[test]
+    fn a_message_taken_back_is_not_part_of_the_chat_replayed() {
+        let mut view = view();
+        let events = [
+            said("first", "u1"),
+            block("Working on it."),
+            said("never mind this", "u2"),
+            AgentEvent::MessageWithdrawn { id: "u2".into(), ok: true },
+            turn_ended(),
+        ];
+        let (printed, earlier) = view.replay(&events, 3);
+        assert_eq!(earlier, 0);
+        assert_eq!(text(&printed), "› first\n\nWorking on it.");
+        assert_eq!(view.said, ["first"]);
+    }
+
+    #[test]
+    fn a_chat_left_mid_question_replays_as_unanswered_and_waits_for_nothing() {
+        let mut view = view();
+        let events = [
+            said("edit it", "u1"),
+            AgentEvent::AssistantBlock {
+                message_id: "a1".into(),
+                block: Block::ToolCall {
+                    tool_id: "t1".into(),
+                    name: "Edit".into(),
+                    input: serde_json::json!({ "file_path": "/repo/app.py", "old_string": "a", "new_string": "b" }),
+                },
+                parent_tool_id: None,
+            },
+            AgentEvent::ApprovalRequest {
+                request_id: "r1".into(),
+                approval: ApprovalKind::Tool,
+                tool_name: "Edit".into(),
+                title: "Edit app.py".into(),
+                input: serde_json::json!({ "file_path": "/repo/app.py" }),
+                tool_id: Some("t1".into()),
+                always_label: None,
+                forever_label: None,
+            },
+        ];
+        let (printed, _) = view.replay(&events, 3);
+        let shown = text(&printed);
+        assert!(shown.contains("app.py") && shown.ends_with("· a question here was left unanswered"), "{shown}");
+        assert!(view.ask().is_none());
+        assert!(view.live(5).is_empty());
+        assert!(!view.busy());
+    }
+
+    #[test]
+    fn the_worktree_question_can_still_be_answered_after_a_replay() {
+        let mut view = view();
+        let events = [
+            said("build it", "u1"),
+            AgentEvent::WorktreeAsk {
+                request_id: "w1".into(),
+                repo_root: "/repo".into(),
+                tool_id: None,
+                name: Some("build it".into()),
+            },
+            turn_ended(),
+        ];
+        view.replay(&events, 3);
+        assert_eq!(view.ask().map(|ask| ask.kind.clone()), Some(AskKind::Worktree));
+    }
+
+    #[test]
+    fn pull_requests_and_usage_are_kept_for_the_status_line() {
+        let mut view = view();
+        let usage = |window: &str, utilization: f64| AgentEvent::UsageUpdate {
+            agent: None,
+            window: Some(window.into()),
+            utilization,
+            resets_at: None,
+        };
+        view.handle(&usage("five_hour", 0.4), false);
+        view.handle(&usage("seven_day", 0.2), false);
+        view.handle(&usage("five_hour", 0.95), false);
+        assert_eq!(view.usage, [("five_hour".to_string(), 0.95), ("seven_day".to_string(), 0.2)]);
+        let pr = PrInfo {
+            number: 12,
+            state: "open".into(),
+            url: "https://example.com/pr/12".into(),
+            head: "abc".into(),
+            branch: "fix".into(),
+        };
+        view.handle(&AgentEvent::PrsChanged { prs: vec![pr.clone()] }, false);
+        assert_eq!(view.prs, [pr]);
     }
 
     #[test]

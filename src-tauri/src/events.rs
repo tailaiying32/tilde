@@ -520,8 +520,9 @@ impl AgentEvent {
     }
 }
 
-/// One model the agent offers.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+/// One model the agent offers. Read back too: the terminal keeps each
+/// agent's list between runs (`cli/agents.rs`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     /// What to pass back to pick it: an alias, a full name, or "default".
     pub value: String,

@@ -230,12 +230,12 @@ pub fn titles_note(store: &Store, project: &str, asking: &str) -> Option<String>
 }
 
 /// The start of a chat's ID, which is what agents are shown and give back.
-fn short_id(id: &str) -> String {
+pub(crate) fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
 /// How long ago, in plain words.
-fn age(now: i64, then: i64) -> String {
+pub(crate) fn age(now: i64, then: i64) -> String {
     let minutes = (now - then).max(0) / 60_000;
     let plural = |n: i64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match minutes {

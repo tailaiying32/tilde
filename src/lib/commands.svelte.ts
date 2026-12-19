@@ -18,7 +18,11 @@ import {
 /** A command in the menu. `tilde` marks the app's own: `/model`, `/btw`, `/clear`, or one of its skills. */
 export type Command = CommandInfo & { tilde?: "model" | "btw" | "clear" | "skill" };
 
-/** Commands each agent lists that aren't offered. */
+/**
+ * Commands each agent lists that aren't offered. The terminal has its own
+ * copy of this list and of `SCREEN_ONLY` (`src-tauri/src/cli/commands.rs`):
+ * keep the two in step.
+ */
 const HIDDEN: Record<AgentId, Set<string>> = {
   "claude-code": new Set([
     "model", // Tilde's own `/model` opens the model menu instead
