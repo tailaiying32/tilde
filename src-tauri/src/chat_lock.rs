@@ -5,14 +5,15 @@
 //!
 //! Whoever starts a chat's agent holds that chat's lock file until the agent
 //! exits. The lock is the system's own (`flock`, `LockFileEx`), so a process
-//! that dies lets go of it. Beside each lock a small file names the holder,
-//! for the message the other side shows.
+//! that dies lets go of it. Beside each held lock a small file names the
+//! holder; it is removed when the lock is let go of.
 //!
 //! One catch on a Mac and Linux: a program started by a process gets a copy
 //! of every file that process has open, lock files too, and closes them only
 //! as it comes up. So a lock just let go of can read as held for a moment,
-//! by a `git` that some other chat started. A lock that looks taken is
-//! therefore tried again for a short while before it is believed.
+//! by a `git` that some other chat started. The holder's file tells the two
+//! apart: a lock that is taken with a holder named is held; one that is
+//! taken with nobody named is on its way to being free, and is waited for.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions, TryLockError};
@@ -25,14 +26,10 @@ pub const APP: &str = "app";
 /// The holder's name when it is a terminal.
 pub const TERMINAL: &str = "terminal";
 
-/// How long a lock that looks taken is tried again before it is believed
-/// (see the catch above). A chat really running elsewhere is refused this
-/// much later.
-const GRACE: Duration = Duration::from_millis(150);
-/// The same when the last to take the lock was this very process, which
-/// holds it no more: then only a program it started can have it, and that
-/// is over as soon as the program is up.
-const OWN_GRACE: Duration = Duration::from_secs(2);
+/// How long a lock that is taken with nobody named as its holder is waited
+/// for (see the catch above). It is free within moments; past this, someone
+/// holds it who couldn't write their name.
+const LINGER: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_millis(3);
 
 /// The lock files of one data folder, as seen by one process.
@@ -51,6 +48,8 @@ pub struct Held {
     /// None when the lock file couldn't be made: the chat runs unlocked.
     file: Option<File>,
     chat: String,
+    /// The file that names this holder.
+    who_file: PathBuf,
     mine: Arc<Mutex<HashSet<String>>>,
 }
 
@@ -58,6 +57,9 @@ impl Drop for Held {
     fn drop(&mut self) {
         if self.file.is_some() {
             self.mine.lock().unwrap().remove(&self.chat);
+            // The name goes before the lock does: nobody else can have
+            // written theirs yet.
+            let _ = std::fs::remove_file(&self.who_file);
         }
         // The file closes after this, which lets go of the lock.
     }
@@ -86,28 +88,31 @@ impl ChatLocks {
         self.file(chat).with_extension("who")
     }
 
-    /// Who took the chat last, as written beside its lock: the kind of
-    /// process, and its token. A holder that never got to write it is taken
-    /// for the other kind of process.
-    fn named(&self, chat: &str) -> (String, String) {
-        let text = std::fs::read_to_string(self.who_file(chat)).unwrap_or_default();
+    /// The chat's holder as written beside its lock: the kind of process,
+    /// and its token. None when nobody is named.
+    fn named(&self, chat: &str) -> Option<(&'static str, String)> {
+        let text = std::fs::read_to_string(self.who_file(chat)).ok()?;
         let mut words = text.split_whitespace();
-        let who = match words.next() {
-            Some(APP) => APP,
-            Some(TERMINAL) => TERMINAL,
-            _ if self.who == APP => TERMINAL,
-            _ => APP,
+        let who = match words.next()? {
+            APP => APP,
+            TERMINAL => TERMINAL,
+            _ => return None,
         };
-        (who.to_string(), words.next().unwrap_or_default().to_string())
+        Some((who, words.next().unwrap_or_default().to_string()))
+    }
+
+    /// The other kind of process: the holder, when it couldn't say so itself.
+    fn other(&self) -> &'static str {
+        if self.who == APP { TERMINAL } else { APP }
     }
 
     fn holds(&self, chat: &str) -> bool {
         self.mine.lock().unwrap().contains(chat)
     }
 
-    /// The chat's lock file, locked. Err names who has it. None when the
-    /// file can't be made or locked at all (a data folder that can't be
-    /// written, a file system without locks).
+    /// The chat's lock file, locked, with nobody named as its holder. Err
+    /// names who has it. None when the file can't be made or locked at all
+    /// (a data folder that can't be written, a file system without locks).
     fn lock(&self, chat: &str) -> Result<Option<File>, String> {
         if std::fs::create_dir_all(&self.dir).is_err() {
             return Ok(None);
@@ -118,16 +123,27 @@ impl ChatLocks {
         let started = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(Some(file)),
+                Ok(()) => {
+                    // A name still there is from a holder that died.
+                    let _ = std::fs::remove_file(self.who_file(chat));
+                    return Ok(Some(file));
+                }
                 Err(TryLockError::WouldBlock) => {
                     // Taken here meanwhile, on another thread.
                     if self.holds(chat) {
                         return Err(self.who.to_string());
                     }
-                    let (who, token) = self.named(chat);
-                    let grace = if token == self.token { OWN_GRACE } else { GRACE };
-                    if started.elapsed() >= grace {
-                        return Err(who);
+                    match self.named(chat) {
+                        // Held, by another process.
+                        Some((who, token)) if token != self.token => return Err(who.to_string()),
+                        // Nobody's (or this process's, which holds it no
+                        // more): a copy of the file in a program that is
+                        // starting up. It closes in a moment.
+                        named => {
+                            if started.elapsed() >= LINGER {
+                                return Err(named.map_or(self.other(), |(who, _)| who).to_string());
+                            }
+                        }
                     }
                     std::thread::sleep(RETRY);
                 }
@@ -151,6 +167,7 @@ impl ChatLocks {
         Ok(Held {
             file,
             chat: chat.to_string(),
+            who_file: self.who_file(chat),
             mine: self.mine.clone(),
         })
     }
@@ -267,7 +284,7 @@ mod tests {
             let copy = held.file.as_ref().unwrap().try_clone().unwrap();
             drop(held);
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(60));
                 drop(copy);
             })
         };
@@ -294,9 +311,34 @@ mod tests {
 
         locks.sweep(&HashSet::from(["kept".to_string()]));
         let there = |name: &str| dir.join("locks").join(name).exists();
-        assert!(there("kept") && there("kept.who"));
-        assert!(!there("gone") && !there("gone.who"));
+        assert!(there("kept"));
+        assert!(!there("gone"));
         assert!(there("running") && there("running.who"));
+    }
+
+    #[test]
+    fn the_holder_is_named_only_while_it_holds() {
+        let dir = scratch();
+        let app = ChatLocks::new(&dir, APP);
+        let named = dir.join("locks").join("chat-1.who");
+        let held = app.try_hold("chat-1").unwrap();
+        assert!(std::fs::read_to_string(&named).unwrap().starts_with("app "));
+        drop(held);
+        assert!(!named.exists());
+    }
+
+    #[test]
+    fn a_holder_that_died_is_forgotten() {
+        let dir = scratch();
+        let terminal = ChatLocks::new(&dir, TERMINAL);
+        // What a crashed app leaves: its name, and a lock nobody has.
+        std::fs::create_dir_all(dir.join("locks")).unwrap();
+        std::fs::write(dir.join("locks").join("chat-1"), "").unwrap();
+        std::fs::write(dir.join("locks").join("chat-1.who"), "app 0123abcd").unwrap();
+
+        assert!(terminal.held_elsewhere("chat-1").is_none());
+        assert!(!dir.join("locks").join("chat-1.who").exists());
+        assert!(terminal.try_hold("chat-1").is_ok());
     }
 
     #[test]
