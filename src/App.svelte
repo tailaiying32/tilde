@@ -271,6 +271,8 @@
     void sideEndAll().catch(() => {});
     app.home = await homeDir();
     await app.refresh();
+    // Back from somewhere else, a terminal with Tilde in it maybe: the chats follow what was done there.
+    window.addEventListener("focus", () => void app.cameBack());
     // A first chat starts where the last one was, or at home.
     app.current.projectPath = app.projects[0]?.path ?? app.home;
     const existingUser = localStorage.getItem("tilde.prefs") !== null;

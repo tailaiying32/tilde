@@ -184,6 +184,9 @@ struct LoadedSession {
     /// The chat's own folder (its notes and docs) as it is now. Paths saved
     /// in the history may name an older place for it.
     chat_folder: String,
+    /// Marks how far `events` goes. The window gives it back to ask what
+    /// the chat did somewhere else since (`chats_added`).
+    stamp: i64,
 }
 
 #[tauri::command]
@@ -195,7 +198,7 @@ async fn load_session(state: State<'_, AppState>, session_id: String) -> Result<
     let store = state.store.clone();
     let id = session_id.clone();
     // A long chat is a lot of rows; read them off the main thread.
-    let events = tauri::async_runtime::spawn_blocking(move || store.events(&id))
+    let (events, stamp) = tauri::async_runtime::spawn_blocking(move || store.events_stamped(&id))
         .await
         .map_err(|e| e.to_string())??;
     Ok(LoadedSession {
@@ -203,7 +206,40 @@ async fn load_session(state: State<'_, AppState>, session_id: String) -> Result<
         events,
         live: state.sessions.is_live(&session_id),
         chat_folder: state.sessions.notes().folder(&session_id)?.display().to_string(),
+        stamp,
     })
+}
+
+/// What a chat did somewhere else since the window last read it.
+#[derive(serde::Serialize)]
+struct Added {
+    session_id: String,
+    /// The events to take in, in order. Empty when only the stamp moved.
+    events: Vec<AgentEvent>,
+    stamp: i64,
+}
+
+/// What Tilde in a terminal added to the chats the window has in memory,
+/// since it read them. `seen` is each chat's stamp as the window has it;
+/// a chat comes back when its stamp moved. The window asks this when it
+/// comes to the front. A chat whose agent runs here is left out: it is this
+/// app's alone meanwhile (see `chat_lock`).
+#[tauri::command]
+async fn chats_added(state: State<'_, AppState>, seen: HashMap<String, i64>) -> Result<Vec<Added>, String> {
+    let idle: Vec<(String, i64)> = seen.into_iter().filter(|(id, _)| !state.sessions.is_live(id)).collect();
+    let store = state.store.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (session_id, seen) in idle {
+            let (events, stamp) = store.added_elsewhere(&session_id, seen)?;
+            if stamp != seen {
+                out.push(Added { session_id, events, stamp });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Moves a chat to the trash.
@@ -976,6 +1012,41 @@ async fn bug_report(app: tauri::AppHandle, state: State<'_, AppState>, session_i
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// Where the `tilde` command is on the user's PATH, when Tilde put it there:
+/// for Settings to show.
+#[tauri::command]
+fn cli_installed(state: State<'_, AppState>) -> Option<String> {
+    #[cfg(unix)]
+    return cli::install::linked(state.sessions.home());
+    #[cfg(not(unix))]
+    {
+        let _ = state;
+        None
+    }
+}
+
+/// Puts the `tilde` command on the user's PATH, or says what line the user
+/// can add to their shell's startup file (see `cli/install.rs`).
+#[cfg(unix)]
+#[tauri::command]
+async fn install_cli(state: State<'_, AppState>) -> Result<cli::install::Installed, String> {
+    let home = state.sessions.home().clone();
+    // The user's shell is asked for its PATH, which can take a moment.
+    tauri::async_runtime::spawn_blocking(move || {
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        cli::install::install(&home, &program)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Windows has no `tilde` command yet: the app is built without a console there.
+#[cfg(not(unix))]
+#[tauri::command]
+async fn install_cli() -> Result<(), String> {
+    Err("The tilde command isn't available on Windows yet.".to_string())
 }
 
 /// Opens the folder the log files are in.
@@ -2200,6 +2271,8 @@ pub fn run() {
             log_ui,
             bug_report,
             show_logs,
+            cli_installed,
+            install_cli,
             keep_awake_start,
             keep_awake_stop,
             keep_awake_state,
@@ -2214,6 +2287,7 @@ pub fn run() {
             sidebar,
             relocate_project,
             load_session,
+            chats_added,
             delete_session,
             list_trash,
             restore_chat,

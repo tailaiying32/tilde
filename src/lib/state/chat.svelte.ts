@@ -354,8 +354,9 @@ export class Chat {
    * Rebuilds a saved chat by replaying its history through the same code that
    * handles live events, so a reloaded chat looks exactly as it did.
    */
-  static fromSaved(row: SessionRow, events: AgentEvent[], live: boolean, folder = ""): Chat {
+  static fromSaved(row: SessionRow, events: AgentEvent[], live: boolean, folder = "", stamp = 0): Chat {
     const chat = new Chat(row.id);
+    chat.stamp = stamp;
     chat.folder = folder.replace(/[\\/]+$/, "");
     chat.projectPath = row.project_path;
     chat.syncRow(row);
@@ -382,6 +383,34 @@ export class Chat {
     // A plan still waiting for an answer is shown, as it would be live.
     if (chat.planPending) chat.openPanel(PLAN_TAB);
     return chat;
+  }
+
+  /** Marks how far the chat's saved history was read: given back to ask what was added since (`chatsAdded`). */
+  stamp = 0;
+
+  /**
+   * Takes in what the chat did somewhere else since the window read it:
+   * Tilde in a terminal ran it. The events go through the same code as a
+   * saved chat's history, and leave the chat as one with no agent running
+   * here. `row` is the chat's row as it is now.
+   */
+  catchUp(events: AgentEvent[], row?: SessionRow): void {
+    if (!events.length) return;
+    this.replaying = true;
+    for (const event of events) this.handle(event);
+    this.replaying = false;
+    for (const doc of this.docs) {
+      if (this.isChatDoc(doc.path) || this.wasSaved(doc.path)) void this.refreshDoc(doc.path);
+    }
+    // The terminal may have changed these; a pick waiting here for the next message stays.
+    if (row && !this.switching) {
+      this.mode = row.mode as Mode;
+      this.modelChoice = row.model;
+      this.effortChoice = row.effort ?? "default";
+    }
+    this.settle();
+    this.info.processGone();
+    for (const item of this.items) if (item.type === "user") item.queued = false;
   }
 
   /** What is typed in the message box but not sent yet. */

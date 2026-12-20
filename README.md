@@ -54,6 +54,11 @@ Most agent tools either wrap heavy Electron shells around a single vendor or opt
 - **Project-scoped terminal:** Real login shell tabs shared across the project, with options to open tabs in the main checkout or the active chat's worktree. Agents can open new tabs (e.g., for dev servers) and read terminal output directly.
 - **Side-panel browser:** Preview localhost apps or browse any website right beside the chat, with viewport sizing (**Fit**, **Screen**, device presets, rotate, and mobile emulation), persistent sign-in storage, sign-in popups, an "open in default browser" button, and built-in agent inspection tools (navigate, read DOM, click, type, check console logs, run JS, and capture screenshots). Agent browser access works on localhost and a per-project allow list, prompting with an approval card for other sites.
 
+### Tilde in the terminal
+- **`tilde` from any folder:** Install the command from Settings > Workspace, then type `tilde` in a terminal to chat in the folder you're in, with the same chats, agents, memory, and preferences as the app. It works with the app closed. Mac only for now.
+- **Chats and controls:** `tilde -c` continues the folder's latest chat, `tilde resume` picks one, and `tilde list` lists them. Inside a chat, `/model`, `/mode`, `/chats`, and `/new` sit beside the agent's own commands and your skills, with completion as you type. `tilde -p "..."` prints one reply and exits, for scripts.
+- **In step with the app:** A chat runs in one place at a time, the app or a terminal. What a chat did in the terminal shows up in the app when its window comes back to the front.
+
 ### Long runs & multitasking
 - **Chat info view:** Dedicated side-panel view tracking context window usage, active task lists, background commands, and subagents.
 - **Read-only side chat:** Open a quick tangent thread in the side panel to ask questions without interrupting or crowding an active run. If the tangent turns into real work, move it to the sidebar (right-click or drag its tab, or accept the agent's card) and it becomes a chat of its own with the agent's context intact.

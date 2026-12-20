@@ -22,7 +22,9 @@
     agentLabel,
     browserSites,
     bugReport,
+    cliInstalled,
     importSkill,
+    installCli,
     listSkills,
     mergedHours,
     pickFile,
@@ -424,6 +426,41 @@
   function openLogs() {
     logProblem = "";
     showLogs().catch((e) => (logProblem = String(e)));
+  }
+
+  // The `tilde` command, which runs Tilde in a terminal. Windows has none yet.
+  const WINDOWS = /Windows/.test(navigator.userAgent);
+  /** Where the command is on the PATH, once it is. */
+  let cliPath = $state<string | null>(null);
+  /** With no folder to put it in: the line to add by hand, and the file it goes in. */
+  let cliLine = $state<{ line: string; file: string } | null>(null);
+  let cliBusy = $state(false);
+  let cliCopied = $state(false);
+  let cliProblem = $state("");
+  if (!WINDOWS) cliInstalled().then((path) => (cliPath = path), () => {});
+
+  async function installCommand() {
+    cliProblem = "";
+    cliCopied = false;
+    cliBusy = true;
+    try {
+      const done = await installCli();
+      cliPath = done.path;
+      cliLine = done.line ? { line: done.line, file: done.file ?? "your shell's startup file" } : null;
+    } catch (e) {
+      cliProblem = String(e);
+    }
+    cliBusy = false;
+  }
+
+  async function copyCliLine() {
+    if (!cliLine) return;
+    try {
+      await navigator.clipboard.writeText(cliLine.line);
+      cliCopied = true;
+    } catch (e) {
+      cliProblem = String(e);
+    }
   }
 
   // The sites the browser lets the agent use per project, besides localhost.
@@ -922,6 +959,28 @@
                 </div>
               </section>
 
+              {#if !WINDOWS}
+                <section>
+                  <div class="label">Terminal command</div>
+                  <div class="choices">
+                    <button onclick={installCommand} disabled={cliBusy}>{cliBusy ? "installing…" : cliPath ? "install again" : "install tilde"}</button>
+                    {#if cliLine}
+                      <button onclick={copyCliLine}>{cliCopied ? "copied" : "copy line"}</button>
+                    {/if}
+                  </div>
+                  {#if cliProblem}
+                    <div class="sub">{cliProblem}</div>
+                  {:else if cliLine}
+                    <div class="sub">No folder on your PATH can be written without a password. Add this line to {cliLine.file}, then open a new terminal:</div>
+                    <div class="sub cli-line">{cliLine.line}</div>
+                  {:else if cliPath}
+                    <div class="sub">Installed at {cliPath}. Type tilde in a new terminal to chat in the folder you're in.</div>
+                  {:else}
+                    <div class="sub">Puts a tilde command on your PATH, to chat from a terminal in the folder you're in.</div>
+                  {/if}
+                </section>
+              {/if}
+
               <section>
                 <div class="label">Logs</div>
                 <div class="choices">
@@ -1134,6 +1193,12 @@
   .sub {
     color: var(--faint);
     margin-top: calc(var(--gap) * 0.8);
+  }
+  /* A line to copy: shown as it is typed, and selectable. */
+  .cli-line {
+    color: var(--fg);
+    user-select: text;
+    overflow-wrap: anywhere;
   }
   .choices {
     display: flex;

@@ -20,6 +20,9 @@ function emit(session_id: string, event: AgentEvent) {
   callbacks.get(channel)?.({ message: { session_id, event }, index: index++ });
 }
 
+/** How many times the terminal command was installed. */
+let cliTries = 0;
+
 /** The user's preferences file. */
 let preferences = "# Working preferences\n\n- Be brief.\n- Ask before anything hard to undo.\n";
 
@@ -1298,6 +1301,13 @@ const commands: Record<string, (args: Args) => unknown> = {
     "2026-12-08 14:03:22.123 INFO  app: started Tilde 0.6.0 · macos aarch64\n" +
     "2026-12-08 14:03:25.901 INFO  chat planning: → Working\n",
   show_logs: () => undefined,
+  // The terminal command: the first try finds no folder to write, the next one does.
+  cli_installed: () => null,
+  install_cli: () =>
+    cliTries++ % 2 === 0
+      ? { path: null, line: 'export PATH="$HOME/.tilde/bin:$PATH"', file: "~/.zshrc" }
+      : { path: "/opt/homebrew/bin/tilde", line: null, file: null },
+  chats_added: () => [],
   read_image_file: () => {
     throw "The preview can't read files.";
   },
