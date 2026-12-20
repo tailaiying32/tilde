@@ -1932,10 +1932,13 @@ mod tests {
         assert_eq!((next.agent.as_str(), next.model.as_str(), next.effort.as_str()), (CODEX, "gpt-9", "high"));
 
         rig.app.submit("second".into());
-        rig.until("the chat moved", |rig| rig.store.session(&rig.app.chat_id).unwrap().unwrap().agent == CODEX).await;
+        // The agent, the model and the effort are each written on their own.
+        rig.until("the chat moved, with its model and effort", |rig| {
+            let row = rig.store.session(&rig.app.chat_id).unwrap().unwrap();
+            (row.agent.as_str(), row.model.as_str(), row.effort.as_str()) == (CODEX, "gpt-9", "high")
+        })
+        .await;
         assert_eq!(rig.app.chat_id, chat);
-        let row = rig.store.session(&chat).unwrap().unwrap();
-        assert_eq!((row.model.as_str(), row.effort.as_str()), ("gpt-9", "high"));
         rig.until("the switch is marked in the chat", |rig| rig.app.view.agent.as_deref() == Some(CODEX)).await;
         assert!(rig.printed().contains("→ Codex"));
     }
