@@ -2,6 +2,7 @@
 //! One SQLite file. A chat's history comes only from here, never from the
 //! agent's own transcript files.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,11 +13,26 @@ use serde::Serialize;
 use crate::events::{AgentEvent, Block};
 use crate::worktree::{PrInfo, Worktree};
 
+/// A chat's saved events after the one with ID `after`, oldest first: each
+/// one's ID and the event as saved.
+fn events_after(conn: &Connection, session_id: &str, after: i64) -> Result<Vec<(i64, String)>, String> {
+    conn.prepare("SELECT id, payload FROM events WHERE session_id = ?1 AND id > ?2 ORDER BY id")
+        .map_err(err)?
+        .query_map(params![session_id, after], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(err)?
+        .collect::<Result<_, _>>()
+        .map_err(err)
+}
+
 /// A chat's title is its first message, cut to this many characters.
 const TITLE_CHARS: usize = 60;
 
 pub struct Store {
     conn: Mutex<Connection>,
+    /// The events this process added, by chat: their IDs, oldest first.
+    /// Anything else in a chat's history came from another process, the
+    /// terminal mode when this is the app (see `added_elsewhere`).
+    own: Mutex<HashMap<String, Vec<i64>>>,
 }
 
 /// A chat, as the sidebar and the chat view need it.
@@ -481,6 +497,7 @@ impl Store {
         build_chat_index(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            own: Mutex::default(),
         })
     }
 
@@ -1184,6 +1201,8 @@ impl Store {
         if !saved {
             return Ok(());
         }
+        let event_id = conn.last_insert_rowid();
+        self.own.lock().unwrap().entry(session_id.to_string()).or_default().push(event_id);
         // What was said goes in the search index too (see `build_chat_index`).
         let said = match event {
             AgentEvent::UserMessage { text, .. } => Some(("user", text)),
@@ -1195,7 +1214,7 @@ impl Store {
         if let Some((role, text)) = said {
             conn.execute(
                 "INSERT INTO chat_text (body, session_id, event_id, role) VALUES (?1, ?2, ?3, ?4)",
-                params![text, session_id, conn.last_insert_rowid(), role],
+                params![text, session_id, event_id, role],
             )
             .map_err(err)?;
         }
@@ -1421,18 +1440,32 @@ impl Store {
     /// A chat's history in order. Entries this version can't read are skipped,
     /// so an older or newer build's data never breaks loading.
     pub fn events(&self, session_id: &str) -> Result<Vec<AgentEvent>, String> {
+        Ok(self.events_stamped(session_id)?.0)
+    }
+
+    /// A chat's history in order, with its stamp: the ID of the last event
+    /// in it, 0 when it has none. Whoever keeps the history in memory gives
+    /// the stamp back later to ask what came after (`added_elsewhere`).
+    pub fn events_stamped(&self, session_id: &str) -> Result<(Vec<AgentEvent>, i64), String> {
         let conn = self.conn.lock().unwrap();
-        let payloads: Vec<String> = conn
-            .prepare("SELECT payload FROM events WHERE session_id = ?1 ORDER BY id")
-            .map_err(err)?
-            .query_map([session_id], |row| row.get(0))
-            .map_err(err)?
-            .collect::<Result<_, _>>()
-            .map_err(err)?;
-        Ok(payloads
-            .iter()
-            .filter_map(|p| serde_json::from_str(p).ok())
-            .collect())
+        let rows = events_after(&conn, session_id, 0)?;
+        let stamp = rows.last().map_or(0, |(id, _)| *id);
+        Ok((rows.iter().filter_map(|(_, payload)| serde_json::from_str(payload).ok()).collect(), stamp))
+    }
+
+    /// What another process added to a chat's history after `stamp`, in
+    /// order, and the chat's stamp now. The events this process added are
+    /// left out: whoever asks took those in as they happened. The app asks
+    /// this to show what a chat did in the terminal. Ask with the stamp last
+    /// given, never an older one: what came before it is forgotten here.
+    pub fn added_elsewhere(&self, session_id: &str, stamp: i64) -> Result<(Vec<AgentEvent>, i64), String> {
+        let conn = self.conn.lock().unwrap();
+        let rows = events_after(&conn, session_id, stamp)?;
+        let mut own = self.own.lock().unwrap();
+        let mine = own.entry(session_id.to_string()).or_default();
+        mine.retain(|id| *id > stamp);
+        let added = rows.iter().filter(|(id, _)| !mine.contains(id)).filter_map(|(_, payload)| serde_json::from_str(payload).ok()).collect();
+        Ok((added, rows.last().map_or(stamp, |(id, _)| *id)))
     }
 
     /// A chat's last `limit` saved events, oldest first: when each was saved
@@ -1691,6 +1724,41 @@ mod tests {
         store.clear_agent_session_id("a").unwrap();
         assert_eq!(store.session("a").unwrap().unwrap().agent_session_id, None);
         assert_eq!(store.session("nope").unwrap(), None);
+    }
+
+    #[test]
+    fn what_another_process_added_to_a_chat_is_told_from_this_ones_own() {
+        // Two stores on one file stand in for the app and the terminal.
+        let dir = std::env::temp_dir().join(format!("tilde-store-{}", uuid::Uuid::new_v4()));
+        let app = Store::open(&dir).unwrap();
+        let terminal = Store::open(&dir).unwrap();
+        app.touch_session("s1", "/p", "hi", "default", "default").unwrap();
+        app.append_event("s1", &user("one")).unwrap();
+        let (events, stamp) = app.events_stamped("s1").unwrap();
+        assert_eq!(events, [user("one")]);
+        assert!(stamp > 0);
+        assert_eq!(app.added_elsewhere("s1", stamp).unwrap(), (vec![], stamp));
+
+        // The terminal's turn, with an event of the app's own in the middle
+        // (a pull request it checked, say), which the window saw as it came.
+        terminal.append_event("s1", &user("two")).unwrap();
+        app.append_event("s1", &user("three")).unwrap();
+        terminal.append_event("s1", &user("four")).unwrap();
+        let (added, later) = app.added_elsewhere("s1", stamp).unwrap();
+        assert_eq!(added, [user("two"), user("four")]);
+        assert!(later > stamp);
+        // Asked twice with one stamp, the answer is the same.
+        assert_eq!(app.added_elsewhere("s1", stamp).unwrap(), (added, later));
+        assert_eq!(app.added_elsewhere("s1", later).unwrap(), (vec![], later));
+
+        // The app's own events move the stamp and are never handed back.
+        app.append_event("s1", &user("five")).unwrap();
+        let (added, last) = app.added_elsewhere("s1", later).unwrap();
+        assert!(added.is_empty() && last > later);
+
+        assert_eq!(app.events_stamped("no such chat").unwrap(), (vec![], 0));
+        drop((app, terminal));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

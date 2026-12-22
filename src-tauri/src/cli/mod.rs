@@ -9,6 +9,8 @@ mod app;
 mod commands;
 mod core;
 mod input;
+#[cfg(unix)]
+pub mod install;
 mod logo;
 mod markdown;
 mod menu;

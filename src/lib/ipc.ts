@@ -252,10 +252,21 @@ export const sidebar = () => invoke<ProjectRow[]>("sidebar");
 
 /**
  * A saved chat's details and history. `live` says whether its process is
- * running; `chat_folder` is the chat's own folder (its docs) today.
+ * running; `chat_folder` is the chat's own folder (its docs) today; `stamp`
+ * marks how far the history goes, to ask later what was added (`chatsAdded`).
  */
 export const loadSession = (sessionId: string) =>
-  invoke<{ session: SessionRow; events: AgentEvent[]; live: boolean; chat_folder?: string }>("load_session", { sessionId });
+  invoke<{ session: SessionRow; events: AgentEvent[]; live: boolean; chat_folder?: string; stamp?: number }>("load_session", {
+    sessionId,
+  });
+
+/**
+ * What Tilde in a terminal added to chats since the window read them. `seen`
+ * is each chat's stamp as the window has it. A chat comes back when its stamp
+ * moved, with the events to take in (none when only this app added any).
+ */
+export const chatsAdded = (seen: Record<string, number>) =>
+  invoke<{ session_id: string; events: AgentEvent[]; stamp: number }[]>("chats_added", { seen });
 
 /** A chat folder's git state, for the git buttons. Mirrors `GitState` in src-tauri/src/gitops.rs. */
 export type GitState = {
@@ -552,6 +563,16 @@ export const openFile = (path: string) => invoke<void>("open_file", { path });
 export const bugReport = (sessionId: string | null) => invoke<string>("bug_report", { sessionId });
 /** Opens the folder the app's log files are in. */
 export const showLogs = () => invoke<void>("show_logs");
+/** Where the `tilde` terminal command is on the PATH, when Tilde put it there. Mirrors `Installed` in src-tauri/src/cli/install.rs. */
+export type CliInstall = {
+  path: string | null;
+  /** With no `path`: the line that puts the command on the PATH, and the shell startup file it goes in. */
+  line: string | null;
+  file: string | null;
+};
+export const cliInstalled = () => invoke<string | null>("cli_installed");
+/** Puts the `tilde` command on the PATH, or gives the line to add by hand. Mac and Linux. */
+export const installCli = () => invoke<CliInstall>("install_cli");
 /** Paths of the files on the system clipboard (copied in Finder or Explorer); none when it holds something else. */
 export const clipboardFiles = () => invoke<string[]>("clipboard_files");
 

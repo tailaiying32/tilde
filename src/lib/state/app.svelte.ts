@@ -4,6 +4,7 @@
 import { terminals } from "./terminals.svelte";
 import { tabKey } from "./tabKeys";
 import {
+  chatsAdded,
   deleteSession,
   emptyTrash,
   keepAwakeState,
@@ -332,6 +333,36 @@ export class AppState {
     }
   }
 
+  /** The catch-up under way, so that no chat's stamp is asked with twice at once. */
+  private catching: Promise<void> | null = null;
+
+  /**
+   * The window came back to the front. Tilde in a terminal may have been at
+   * work meanwhile: the sidebar is read again, and the chats in memory take
+   * in what was added to them there.
+   */
+  cameBack(): Promise<void> {
+    this.catching ??= this.catchUp().finally(() => (this.catching = null));
+    return this.catching;
+  }
+
+  private async catchUp(): Promise<void> {
+    await this.refresh();
+    // A chat at work here is this app's alone meanwhile.
+    const seen: Record<string, number> = {};
+    for (const chat of this.chats.values()) if (chat.started && !chat.busy) seen[chat.sessionId] = chat.stamp;
+    if (!Object.keys(seen).length) return;
+    const added = await chatsAdded(seen).catch(() => []);
+    const rows = new Map(this.projects.flatMap((p) => p.sessions).map((row) => [row.id, row]));
+    for (const { session_id: id, events, stamp } of added) {
+      const chat = this.chats.get(id);
+      // Started a turn while this was asked: it is asked again next time, with the same stamp.
+      if (!chat || chat.busy) continue;
+      chat.stamp = stamp;
+      chat.catchUp(events, rows.get(id));
+    }
+  }
+
   /** The last project whose folder moved, for the sidebar to swap what it keeps by path. */
   moved = $state<{ from: string; to: string } | null>(null);
 
@@ -418,7 +449,7 @@ export class AppState {
     if (!wait) {
       wait = loadSession(sessionId)
         .then((saved) => {
-          const chat = Chat.fromSaved(saved.session, saved.events, saved.live, saved.chat_folder);
+          const chat = Chat.fromSaved(saved.session, saved.events, saved.live, saved.chat_folder, saved.stamp);
           // Claude may have opened a page while the chat wasn't loaded here.
           void chat.loadBrowser();
           this.adopt(chat);
