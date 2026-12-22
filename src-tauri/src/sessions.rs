@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::agent::{AgentAdapter, Agents, AppTools, EventSink, ImagePayload, RunningAgent, SpawnOptions};
+use crate::chat_lock::{self, ChatLocks, Held};
 use crate::events::{AgentEvent, ApprovalKind, Block, Decision, Envelope, SessionState};
 use crate::images::{self, ImageRef, Images};
 use crate::home::Home;
@@ -34,6 +35,16 @@ pub const YOLO_MODE: &str = "yolo";
 
 /// Where every chat's events go once saved: the window.
 pub type Out = Arc<dyn Fn(Envelope) + Send + Sync>;
+
+/// Where this copy of the app shows its chats: the app's window, or a
+/// terminal (`tilde`, see `cli/`). A terminal has no side panel, so its
+/// agents get no tools for one and aren't told of one; they work in the
+/// folder the user is in, and don't ask for a worktree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Surface {
+    Window,
+    Terminal,
+}
 
 /// Makes the app's own tools for one chat, given its ID and its project's
 /// main folder (as the window names it).
@@ -225,6 +236,10 @@ struct Session {
     yolo: bool,
     /// The live process's `tilde-tab` route; gone with the process.
     tab: Option<crate::agent::mcp_http::TabEndpoint>,
+    /// The chat's lock, held from just before its process starts until it
+    /// exits, so the chat isn't run from the window and a terminal at once
+    /// (see `chat_lock.rs`).
+    lock: Option<Held>,
 }
 
 /// The agent asked for a worktree; the question waits for the user.
@@ -274,6 +289,10 @@ struct Inner {
     app_tools: OnceLock<ToolsFor>,
     /// The side panel's terminal; set once at start.
     terminal: OnceLock<TerminalHooks>,
+    /// The window or a terminal.
+    surface: Surface,
+    /// Each chat's lock against the other place it could run.
+    locks: ChatLocks,
 }
 
 #[derive(Clone)]
@@ -287,9 +306,21 @@ impl SessionManager {
             worktree_idle: None,
             keep: None,
         };
-        Self::build(agents, store, out, timings, data_dir, home, PrLookup::github())
+        Self::build(agents, store, out, timings, data_dir, home, PrLookup::github(), Surface::Window)
     }
 
+    /// The manager for the app run in a terminal (see `Surface`).
+    pub fn for_terminal(agents: Agents, store: Arc<Store>, out: Out, data_dir: PathBuf, home: Home) -> Self {
+        let timings = Timings {
+            idle: None,
+            close_grace: CLOSE_GRACE,
+            worktree_idle: None,
+            keep: None,
+        };
+        Self::build(agents, store, out, timings, data_dir, home, PrLookup::github(), Surface::Terminal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build(
         agents: Agents,
         store: Arc<Store>,
@@ -298,8 +329,15 @@ impl SessionManager {
         data_dir: PathBuf,
         home: Home,
         pr_lookup: PrLookup,
+        surface: Surface,
     ) -> Self {
+        let who = match surface {
+            Surface::Window => chat_lock::APP,
+            Surface::Terminal => chat_lock::TERMINAL,
+        };
         Self(Arc::new(Inner {
+            surface,
+            locks: ChatLocks::new(&data_dir, who),
             agents,
             notes: Notes::for_store(home.clone(), store.clone()),
             home,
@@ -416,12 +454,14 @@ impl SessionManager {
         &self.0.skills
     }
 
-    /// Removes images and notes left by chats that don't exist. Run once at start.
+    /// Removes images, notes and lock files left by chats that don't exist.
+    /// Run once at start.
     pub fn sweep_chat_files(&self) {
         match self.0.store.session_ids() {
             Ok(ids) => {
                 self.0.images.sweep(&ids);
                 self.0.notes.sweep(&ids);
+                self.0.locks.sweep(&ids);
             }
             Err(e) => crate::log_warn!("chat", "couldn't list chats to tidy images and notes: {e}"),
         }
@@ -554,6 +594,11 @@ impl SessionManager {
         // must be there before anything is saved or switched.
         let agent_id = agent.to_string();
         let (adapter, binary) = inner.agents.get(&agent_id)?;
+        // A chat running in the other place (the window, or a terminal) is
+        // left to it. Checked before anything is saved or stopped.
+        if let Some(holder) = self.held_elsewhere(session_id) {
+            return Err(chat_lock::busy_message(&holder));
+        }
         let switch_from = inner.store.session(session_id)?.map(|saved| saved.agent).filter(|saved| *saved != agent_id);
 
         // Read before anything is saved: a missing image fails the send.
@@ -688,6 +733,23 @@ impl SessionManager {
             let resume_id = saved.as_ref().and_then(|s| s.agent_session_id.clone());
             // A side chat that became a chat starts as one for the first time.
             let retell = resume_id.is_some() && inner.store.retell(session_id);
+            // The chat's lock, kept until this process exits (`on_state`). One
+            // left from a process that is only now exiting is still ours.
+            // Taken before the chat's folder is looked at: the cleanup in the
+            // other place holds it while it puts a folder away (`sweep`).
+            let held = inner.sessions.lock().unwrap().get(session_id).is_some_and(|s| s.lock.is_some());
+            if !held {
+                let taken = inner.locks.try_hold(session_id);
+                let mut sessions = inner.sessions.lock().unwrap();
+                let session = sessions.entry(session_id.to_string()).or_default();
+                match taken {
+                    Ok(lock) => session.lock = Some(lock),
+                    Err(holder) => {
+                        session.busy = false;
+                        return Err(chat_lock::busy_message(&holder));
+                    }
+                }
+            }
             // A saved chat runs where its row says: its worktree if it has one,
             // brought back first if it was put away.
             let folder = self.work_folder(session_id, &project_path).await;
@@ -718,10 +780,12 @@ impl SessionManager {
                             .get()
                             .map(|tools| tools(session_id, &project_path.to_string_lossy()))
                             .unwrap_or_default();
-                        // Every main chat's agent asks for a worktree this way.
-                        tools.push(self.worktree_tools(session_id));
-                        // ...and starts chats for parts of a piece of work this way.
-                        tools.push(self.new_chats_tools(session_id));
+                        if inner.surface == Surface::Window {
+                            // Every main chat's agent asks for a worktree this way.
+                            tools.push(self.worktree_tools(session_id));
+                            // ...and starts chats for parts of a piece of work this way.
+                            tools.push(self.new_chats_tools(session_id));
+                        }
                         tools
                     },
                     chat_folder: chat_folder_for(&inner.notes, session_id),
@@ -731,6 +795,7 @@ impl SessionManager {
                     preferences: inner.home.preferences(),
                     env,
                     retell,
+                    terminal: inner.surface == Surface::Terminal,
                 },
                 self.sink(session_id, run, &agent_id),
             );
@@ -740,6 +805,7 @@ impl SessionManager {
                     crate::log_error!(&crate::log::chat_area(session_id), "its agent couldn't start: {e}");
                     if let Some(session) = inner.sessions.lock().unwrap().get_mut(session_id) {
                         session.busy = false;
+                        session.lock = None;
                     }
                     return Err(e);
                 }
@@ -1370,13 +1436,18 @@ impl SessionManager {
             SessionState::Exited => {
                 session.agent = None;
                 session.tab = None;
+                session.lock = None;
                 session.closing = false;
                 session.busy = false;
                 session.background = false;
                 // An open worktree question stays: its answer comes as a new
                 // message, which starts a process again.
                 drop(sessions);
-                self.sweep_soon();
+                // The cleanup is the window's: a terminal is gone again soon,
+                // maybe halfway through one.
+                if self.0.surface == Surface::Window {
+                    self.sweep_soon();
+                }
             }
             SessionState::Idle => {
                 session.busy = false;
@@ -1583,6 +1654,14 @@ impl SessionManager {
             .is_some_and(|s| s.busy)
     }
 
+    /// Who runs the chat in the other place right now (the window when this
+    /// is a terminal, a terminal when this is the window, or a second copy
+    /// of either), as `chat_lock` names it. None when nobody does, or when
+    /// this process holds the chat itself.
+    pub(crate) fn held_elsewhere(&self, session_id: &str) -> Option<String> {
+        self.0.locks.held_elsewhere(session_id)
+    }
+
     /// Whether the chat has a process right now.
     pub fn is_live(&self, session_id: &str) -> bool {
         self.0
@@ -1597,6 +1676,9 @@ impl SessionManager {
     /// work) and its worktree put away. Its history stays until the trash is
     /// emptied (see `worktrees.rs`).
     pub async fn delete(&self, session_id: &str) -> Result<(), String> {
+        if let Some(holder) = self.held_elsewhere(session_id) {
+            return Err(chat_lock::busy_message(&holder));
+        }
         self.mark_trashed(session_id)?;
         self.finish_trash(session_id).await;
         Ok(())
@@ -1606,6 +1688,9 @@ impl SessionManager {
     /// process and putting a large worktree away can take a minute, so that
     /// carries on in the background.
     pub fn delete_soon(&self, session_id: &str) -> Result<(), String> {
+        if let Some(holder) = self.held_elsewhere(session_id) {
+            return Err(chat_lock::busy_message(&holder));
+        }
         self.mark_trashed(session_id)?;
         let manager = self.clone();
         let id = session_id.to_string();
@@ -1690,7 +1775,7 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Tests written from the outside: what a user does and should see.
@@ -1701,7 +1786,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// The stand-in, as the only agent: Claude Code's.
-    fn fake_agents(fake: &Arc<Fake>) -> Agents {
+    pub(crate) fn fake_agents(fake: &Arc<Fake>) -> Agents {
         let agents = Agents::default();
         agents.add(crate::agent::CLAUDE, fake.clone(), Some("claude".into()));
         agents
@@ -1710,8 +1795,11 @@ mod tests {
     /// A stand-in agent: remembers how it was started and what it was told, and
     /// lets the test play the agent's side through `sink`.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         spawns: Mutex<Vec<(Option<String>, Option<String>)>>, // (resume id, mode)
+        /// Each start: whether the chat is shown in a terminal, and the
+        /// groups of the app's tools it was given.
+        shown: Mutex<Vec<(bool, Vec<&'static str>)>>,
         /// Each start: whether it was told to tell a main chat's instructions again.
         retold: Mutex<Vec<bool>>,
         /// Each start's folder.
@@ -1822,6 +1910,7 @@ mod tests {
         }
         fn spawn(&self, opts: SpawnOptions, sink: EventSink) -> Result<Box<dyn RunningAgent>, String> {
             self.spawns.lock().unwrap().push((opts.resume_id, opts.mode));
+            self.shown.lock().unwrap().push((opts.terminal, opts.tools.iter().map(|tools| tools.server).collect()));
             self.retold.lock().unwrap().push(opts.retell);
             self.folders.lock().unwrap().push(opts.project_path);
             self.lent.lock().unwrap().push(opts.lent_docs);
@@ -1872,6 +1961,18 @@ mod tests {
         fn forget_session(&self, _: &str) {}
     }
 
+    impl Fake {
+        /// Plays an event from the most recently started process.
+        pub(crate) fn says(&self, event: AgentEvent) {
+            let sink = self.sinks.lock().unwrap().last().expect("a started process").clone();
+            sink(event);
+        }
+        /// What the processes were told, in order.
+        pub(crate) fn told(&self) -> Vec<String> {
+            self.told.lock().unwrap().clone()
+        }
+    }
+
     struct Rig {
         fake: Arc<Fake>,
         store: Arc<Store>,
@@ -1884,8 +1985,15 @@ mod tests {
     }
 
     fn rig_with(idle: Duration, worktree_idle: Duration, keep: Duration, lookup: PrLookup) -> Rig {
-        let fake = Arc::new(Fake::default());
         let dir = std::env::temp_dir().join(format!("tilde-test-{}", uuid::Uuid::new_v4()));
+        rig_in(dir, idle, worktree_idle, keep, lookup, Surface::Window)
+    }
+
+    /// A manager on the data folder `dir`, with a store and a stand-in agent
+    /// of its own. A second one on the same folder plays the app running
+    /// twice: the window, and a terminal beside it.
+    fn rig_in(dir: PathBuf, idle: Duration, worktree_idle: Duration, keep: Duration, lookup: PrLookup, surface: Surface) -> Rig {
+        let fake = Arc::new(Fake::default());
         let store = Arc::new(Store::open(&dir).unwrap());
         // Merged worktrees go at once, unless a test says otherwise.
         store.set_setting(worktrees::MERGED_HOURS_KEY, "0").unwrap();
@@ -1901,7 +2009,7 @@ mod tests {
             keep: Some(keep),
         };
         let home = Home::new(dir.join("home"));
-        let manager = SessionManager::build(fake_agents(&fake), store.clone(), out, timings, dir, home, lookup);
+        let manager = SessionManager::build(fake_agents(&fake), store.clone(), out, timings, dir, home, lookup, surface);
         Rig {
             fake,
             store,
@@ -1919,8 +2027,7 @@ mod tests {
         }
         /// Plays an event from the most recently started process.
         fn agent_says(&self, event: AgentEvent) {
-            let sink = self.fake.sinks.lock().unwrap().last().unwrap().clone();
-            sink(event);
+            self.fake.says(event);
         }
         fn turn_ends(&self) {
             self.agent_says(AgentEvent::TurnEnded {
@@ -1932,7 +2039,16 @@ mod tests {
             });
         }
         fn told(&self) -> Vec<String> {
-            self.fake.told.lock().unwrap().clone()
+            self.fake.told()
+        }
+        /// The app running a second time on the same data, as the window or
+        /// in a terminal.
+        fn beside(&self, surface: Surface, worktree_idle: Duration) -> Rig {
+            rig_in(self.manager.0.data_dir.clone(), LONG, worktree_idle, LONG, PrLookup::none(), surface)
+        }
+        /// Sends to the one chat these tests use, and says how it went.
+        async fn try_send(&self, id: &str, text: &str) -> Result<(), String> {
+            self.manager.send_message("s1", crate::agent::CLAUDE, "/work".into(), Some("plan".into()), None, None, text, &[], id, &[]).await
         }
         fn background(&self, running: u32) {
             self.agent_says(AgentEvent::BackgroundWork { running, agents: 0, tasks: vec![] });
@@ -1943,6 +2059,61 @@ mod tests {
     }
 
     const LONG: Duration = Duration::from_secs(3600);
+
+    #[tokio::test]
+    async fn a_chat_running_in_the_window_is_refused_in_a_terminal_until_its_process_ends() {
+        let window = rig(LONG);
+        window.send("Hello there").await;
+        let terminal = window.beside(Surface::Terminal, LONG);
+
+        let refused = terminal.try_send("m2", "me too").await.unwrap_err();
+        assert_eq!(refused, chat_lock::busy_message(chat_lock::APP));
+        assert!(refused.contains("running in the Tilde app"), "{refused}");
+        // Nothing of it was saved or started.
+        assert_eq!(terminal.store.events("s1").unwrap().len(), 1);
+        assert!(terminal.fake.spawns.lock().unwrap().is_empty());
+        assert!(terminal.seen.lock().unwrap().is_empty());
+
+        // The window's process ends, and the chat is free to run in the terminal.
+        window.manager.close("s1");
+        terminal.try_send("m2", "me too").await.unwrap();
+        assert_eq!(terminal.told(), vec!["say me too"]);
+        assert_eq!(terminal.store.events("s1").unwrap().len(), 2);
+
+        // Now the window is the one refused, and told where the chat runs.
+        let refused = window.try_send("m3", "back here").await.unwrap_err();
+        assert_eq!(refused, chat_lock::busy_message(chat_lock::TERMINAL));
+        assert!(refused.contains("running in the terminal"), "{refused}");
+        assert_eq!(window.store.events("s1").unwrap().len(), 2);
+        assert_eq!(window.fake.spawns.lock().unwrap().len(), 1, "no second process in the window");
+    }
+
+    #[tokio::test]
+    async fn a_chat_running_elsewhere_cant_be_deleted() {
+        let window = rig(LONG);
+        window.send("Hello there").await;
+        let terminal = window.beside(Surface::Terminal, LONG);
+
+        assert_eq!(terminal.manager.delete("s1").await.unwrap_err(), chat_lock::busy_message(chat_lock::APP));
+        assert_eq!(terminal.manager.delete_soon("s1").unwrap_err(), chat_lock::busy_message(chat_lock::APP));
+        assert!(terminal.store.session("s1").unwrap().is_some_and(|chat| chat.trashed_at.is_none()));
+
+        // The one running it can.
+        window.manager.delete("s1").await.unwrap();
+        assert!(window.store.session("s1").unwrap().is_some_and(|chat| chat.trashed_at.is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_chat_in_a_terminal_works_in_its_folder_and_isnt_offered_a_worktree() {
+        let window = rig(LONG);
+        window.send("Hello there").await;
+        assert_eq!(*window.fake.shown.lock().unwrap(), vec![(false, vec![worktrees::SERVER, new_chats::SERVER])]);
+
+        let terminal = window.beside(Surface::Terminal, LONG);
+        terminal.manager.send_message("s2", crate::agent::CLAUDE, "/work".into(), None, None, None, "hi", &[], "m1", &[]).await.unwrap();
+        assert_eq!(*terminal.fake.shown.lock().unwrap(), vec![(true, vec![])]);
+        assert_eq!(*terminal.fake.folders.lock().unwrap(), vec![PathBuf::from("/work")]);
+    }
 
     #[tokio::test]
     async fn git_buttons_are_refused_while_the_agent_works() {
@@ -2268,7 +2439,7 @@ are there now, so use the new paths.)\n\ncarry on",
         };
         let timings = Timings { idle: Some(LONG), close_grace: Duration::from_millis(100), worktree_idle: Some(LONG), keep: Some(LONG) };
         let home = Home::new(dir.join("home"));
-        let manager = SessionManager::build(agents, store, out, timings, dir, home, PrLookup::none());
+        let manager = SessionManager::build(agents, store, out, timings, dir, home, PrLookup::none(), Surface::Window);
 
         manager
             .send_message("s1", crate::agent::ANTIGRAVITY, PathBuf::from("/proj"), None, None, None, "hi", &[], "m1", &[])
@@ -3038,6 +3209,32 @@ are there now, so use the new paths.)\n\ncarry on",
         assert_eq!(rig.store.chat_git("s1").unwrap().unwrap().status.as_deref(), Some("live"));
         assert_eq!(*rig.fake.folders.lock().unwrap().last().unwrap(), wt.work_path());
         assert!(rig.saw(|e| matches!(e, AgentEvent::WorktreeChanged { status, .. } if status == "restored")) == 1);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_whose_chat_runs_in_a_terminal_isnt_put_away() {
+        let window = rig_with(LONG, Duration::ZERO, LONG, PrLookup::none());
+        let repo = scratch_repo();
+        let wt = window.into_worktree(&repo).await;
+        window.manager.close("s1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        window.sweep().await;
+        assert!(!wt.path.exists(), "put away once its process ended");
+
+        // The chat carries on in a terminal, in its worktree, brought back.
+        let terminal = window.beside(Surface::Terminal, LONG);
+        terminal.send_at(&repo, "auto", "carry on").await;
+        assert_eq!(*terminal.fake.folders.lock().unwrap().last().unwrap(), wt.work_path());
+        assert!(wt.path.exists());
+
+        // The window has no process for it, but leaves the folder alone.
+        window.sweep().await;
+        assert!(wt.path.exists(), "kept while the chat runs in the terminal");
+
+        terminal.manager.close("s1");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        window.sweep().await;
+        assert!(!wt.path.exists(), "put away once it ended there");
     }
 
     #[tokio::test]

@@ -1,7 +1,9 @@
 mod agent;
 mod bookmarks;
 mod browser;
+mod chat_lock;
 mod chats;
+pub mod cli;
 mod diff;
 mod docs;
 mod events;
@@ -17,6 +19,7 @@ mod notes;
 mod pages;
 mod panel;
 mod sessions;
+mod setup;
 mod side_chat;
 mod sites;
 mod skills;
@@ -44,12 +47,13 @@ use events::{AgentEvent, CommandInfo, Decision, Envelope, ModelInfo};
 use home::Home;
 use locate::SetupInfo;
 use sessions::{Out, SessionManager, TerminalHooks};
+use setup::{load_connected_agents, save_connected_agents, setup_from_agents};
 use side_chat::SideChats;
 use store::{ProjectRow, SessionRow, Store};
 use terminal::{TabInfo, Terminals};
 
 /// How long quitting waits for chat processes to finish up.
-const QUIT_WAIT: Duration = Duration::from_secs(3);
+pub(crate) const QUIT_WAIT: Duration = Duration::from_secs(3);
 
 struct AppState {
     sessions: SessionManager,
@@ -413,101 +417,12 @@ fn subscribe(state: State<'_, AppState>, on_event: Channel<Envelope>) {
     *state.channel.lock().unwrap() = Some(on_event);
 }
 
-const CONNECTED_AGENTS_KEY: &str = "connected_agents";
-
-fn canonical_agents(list: &[String]) -> Vec<String> {
-    agent::ALL
-        .iter()
-        .filter(|id| list.iter().any(|x| x == *id))
-        .map(|id| (*id).to_string())
-        .collect()
-}
-
-fn load_connected_agents(store: &Store) -> Option<Vec<String>> {
-    let raw = store.setting(CONNECTED_AGENTS_KEY)?;
-    let parsed: Vec<String> = serde_json::from_str(&raw).ok()?;
-    Some(canonical_agents(&parsed))
-}
-
-fn save_connected_agents(store: &Store, list: &[String]) -> Result<Vec<String>, String> {
-    let canonical = canonical_agents(list);
-    let json = serde_json::to_string(&canonical).map_err(|e| e.to_string())?;
-    store.set_setting(CONNECTED_AGENTS_KEY, &json)?;
-    Ok(canonical)
-}
-
-fn setup_from_agents(agents: &Agents, connected: &[String]) -> SetupInfo {
-    let connected = canonical_agents(connected);
-    let path_for = |id: &str| {
-        connected
-            .iter()
-            .any(|c| c == id)
-            .then(|| agents.binary(id))
-            .flatten()
-    };
-    let claude = path_for(agent::CLAUDE);
-    let codex = path_for(agent::CODEX);
-    let antigravity = path_for(agent::ANTIGRAVITY);
-    let cursor = path_for(agent::CURSOR);
-    let present: Vec<String> = agent::ALL
-        .iter()
-        .filter(|id| match **id {
-            agent::CLAUDE => claude.is_some(),
-            agent::CODEX => codex.is_some(),
-            agent::ANTIGRAVITY => antigravity.is_some(),
-            agent::CURSOR => cursor.is_some(),
-            _ => false,
-        })
-        .map(|id| (*id).to_string())
-        .collect();
-    let shown = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
-    SetupInfo {
-        problem: (!connected.is_empty() && present.is_empty())
-            .then(|| "None of your connected providers could be found. Check Providers in Settings.".into()),
-        binary: shown(claude),
-        cursor: shown(cursor),
-        codex: shown(codex),
-        antigravity: shown(antigravity),
-        agents: present,
-    }
-}
-
 #[tauri::command]
 async fn check_setup(state: State<'_, AppState>, existing_user: Option<bool>) -> Result<SetupInfo, String> {
-    let info = if let Some(saved) = load_connected_agents(&state.store) {
-        tauri::async_runtime::spawn_blocking(move || locate::check_connected(&saved))
-            .await
-            .map_err(|e| e.to_string())?
-    } else if crate::home::app_env_text("AUTOTEST_FOLDER").is_some() {
-        tauri::async_runtime::spawn_blocking(locate::check_setup)
-            .await
-            .map_err(|e| e.to_string())?
-    } else {
-        let has_history = !state.store.sidebar().unwrap_or_default().is_empty()
-            || !state.store.trash().unwrap_or_default().is_empty();
-        if existing_user == Some(true) || has_history {
-            let found = tauri::async_runtime::spawn_blocking(locate::check_setup)
-                .await
-                .map_err(|e| e.to_string())?;
-            save_connected_agents(&state.store, &found.agents)?;
-            found
-        } else {
-            save_connected_agents(&state.store, &[])?;
-            SetupInfo {
-                binary: None,
-                cursor: None,
-                codex: None,
-                antigravity: None,
-                agents: Vec::new(),
-                problem: None,
-            }
-        }
-    };
-    state.agents.set_binary(agent::CLAUDE, info.binary.as_ref().map(PathBuf::from));
-    state.agents.set_binary(agent::CURSOR, info.cursor.as_ref().map(PathBuf::from));
-    state.agents.set_binary(agent::CODEX, info.codex.as_ref().map(PathBuf::from));
-    state.agents.set_binary(agent::ANTIGRAVITY, info.antigravity.as_ref().map(PathBuf::from));
-    Ok(info)
+    let (store, agents) = (state.store.clone(), state.agents.clone());
+    tauri::async_runtime::spawn_blocking(move || setup::check(&store, &agents, existing_user))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Connects a provider: verifies its CLI is installed, triggers browser sign-in
@@ -2083,6 +1998,18 @@ pub fn run() {
                 crate::log_warn!("app", "couldn't write tilde-tab: {e}");
             }
             let tab_command = home.tab_command();
+            // The command that runs the app in a terminal (`cli/`). A dev
+            // build leaves it alone: it would point the user's `tilde` at a
+            // build folder.
+            #[cfg(unix)]
+            if !cfg!(debug_assertions) {
+                let written = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|program| home.write_cli_command(&program));
+                if let Err(e) = written {
+                    crate::log_warn!("app", "couldn't write the tilde command: {e}");
+                }
+            }
             let side = SideChats::new(agents.clone(), store.clone(), out.clone(), home.clone(), &dir);
             let terminals = Terminals::new(out.clone(), store.clone());
             // How an agent's tab learns that its command failed.
@@ -2105,22 +2032,7 @@ pub fn run() {
                 // A side chat that couldn't copy its chat reads it with this.
                 let chats_tools: side_chat::ChatTools = {
                     let chats = chats.clone();
-                    Arc::new(move |chat_id: &str, project: &str| {
-                        let chats = chats.clone();
-                        let chat_id = chat_id.to_string();
-                        let project = project.to_string();
-                        AppTools {
-                            server: chats::SERVER,
-                            instruction: chats::INSTRUCTION.into(),
-                            list: chats::tools(),
-                            call: Arc::new(move |tool, args| {
-                                let chats = chats.clone();
-                                let chat_id = chat_id.clone();
-                                let project = project.clone();
-                                Box::pin(async move { chats.call(&chat_id, &project, &tool, &args).await })
-                            }),
-                        }
-                    })
+                    Arc::new(move |chat_id: &str, project: &str| chats::app_tools(&chats, chat_id, project))
                 };
                 side.set_chat_tools(chats_tools.clone());
                 let keep_awake = keep_awake.clone();
@@ -2191,19 +2103,7 @@ pub fn run() {
                     let mut tools = vec![browser_tools, terminal_tools, chats_tools, keep_awake_tools, panel_tools];
                     // Read on every start, so a new chat sees the skills
                     // imported since; none means no skills tool at all.
-                    let list = skills.list();
-                    if !list.is_empty() {
-                        let skills = skills.clone();
-                        tools.push(AppTools {
-                            server: skills::SERVER,
-                            instruction: skills::instruction(&list),
-                            list: skills::tools(&list),
-                            call: Arc::new(move |tool, args| {
-                                let skills = skills.clone();
-                                Box::pin(async move { skills.call(&tool, &args).await })
-                            }),
-                        });
-                    }
+                    tools.extend(skills::app_tools(&skills));
                     tools
                 }));
             }

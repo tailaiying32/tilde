@@ -1332,7 +1332,7 @@ fn instructions(opts: &SpawnOptions, plan: &str) -> Option<String> {
     }
     lines.extend(opts.tools.iter().map(|t| t.instruction.to_string()));
     if let Some(folder) = &opts.chat_folder {
-        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side));
+        lines.push(super::docs_instruction(folder, opts.project_docs.as_deref(), !side, opts.terminal));
     }
     // Cursor keeps no memory of its own, and Antigravity's own isn't shared
     // with the app's other agents, so each is told about the project's.
@@ -2317,6 +2317,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let told = instructions(&opts, "").unwrap();
         assert!(told.contains("The folder /data/notes/chat-1 is this chat's own"));
@@ -2347,6 +2348,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let told = instructions(&opts(Some(dir.clone())), "").unwrap();
         assert!(told.contains(&format!("This project has a shared memory in {}", dir.display())));
@@ -3099,11 +3101,12 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let told = instructions(&opts, "").unwrap();
         assert!(told.contains(crate::agent::SIDE_INSTRUCTION));
-        assert_eq!(told, told.replace(&crate::agent::docs_instruction(&dir, None, true), ""));
-        assert!(told.contains(&crate::agent::docs_instruction(&dir, None, false)));
+        assert_eq!(told, told.replace(&crate::agent::docs_instruction(&dir, None, true, false), ""));
+        assert!(told.contains(&crate::agent::docs_instruction(&dir, None, false, false)));
         assert!(!told.contains(&crate::agent::memory_instruction(&dir.join("memory"))));
     }
 }

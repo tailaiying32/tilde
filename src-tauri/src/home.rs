@@ -47,6 +47,23 @@ pub fn data_folder(base: &Path) -> PathBuf {
     if old.is_dir() { old } else { base.join("Tilde") }
 }
 
+/// The system's folder for app data, where the window's own path lookup
+/// puts it (`app.path().data_dir()`), for the app run without a window:
+/// `~/Library/Application Support` on a Mac, `%APPDATA%` on Windows,
+/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
+pub fn system_data_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(user_home()?.join("Library").join("Application Support"))
+    } else if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| Some(user_home()?.join(".local").join("share")))
+    }
+}
+
 /// The home folder inside the user's home directory, `.tilde`. The app kept
 /// it at `.harness` before it was renamed: that folder is moved once, and a
 /// link is left at the old path so paths saved in chats, memory and docs
@@ -117,6 +134,15 @@ fn write_command(path: &Path, text: &str) -> Result<(), String> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// What `tilde` holds: the program's path in single quotes, with any single
+/// quote in it written the shell's way, so a path with spaces or quotes
+/// still runs.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn cli_script(program: &Path) -> String {
+    let quoted = program.to_string_lossy().replace('\'', "'\\''");
+    format!("#!/bin/sh\n# Runs Tilde in the terminal. Written by the Tilde app; changes are overwritten.\nexec '{quoted}' cli \"$@\"\n")
 }
 
 /// The most of the preferences file an agent is given, in characters.
@@ -236,6 +262,22 @@ exec curl -sS --fail-with-body --max-time 20 --data-binary \"$*\" \"$TILDE_TAB_U
             write_command(&old, pass_on)?;
         }
         Ok(())
+    }
+
+    /// The full path of `tilde`, the command that runs the app in a terminal
+    /// (see `write_cli_command`).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn cli_command(&self) -> PathBuf {
+        self.bin_dir().join("tilde")
+    }
+
+    /// Writes `tilde`: a script that starts this app's program in its
+    /// terminal mode (`cli/`), passing its arguments on. `program` is the
+    /// app's own program file. Written again on every start of the app, so
+    /// it follows the app when the app is moved or updated. Mac and Linux only.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn write_cli_command(&self, program: &Path) -> Result<(), String> {
+        write_command(&self.cli_command(), &cli_script(program))
     }
 
     /// Where the zsh startup file for agents' terminal tabs lives (see
@@ -480,6 +522,41 @@ fn copy_folder(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_terminal_command_starts_the_program_in_terminal_mode() {
+        let script = cli_script(Path::new("/Applications/Tilde.app/Contents/MacOS/tilde"));
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.ends_with("exec '/Applications/Tilde.app/Contents/MacOS/tilde' cli \"$@\"\n"), "{script}");
+    }
+
+    /// The real script, run by a shell: a path with a space and a quote
+    /// still starts the program, with the arguments as they were typed.
+    #[cfg(unix)]
+    #[test]
+    fn the_terminal_command_runs_a_program_at_an_awkward_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tilde-cli-test-{}", uuid::Uuid::new_v4()));
+        let folder = dir.join("it's here");
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("tilde");
+        std::fs::write(&program, "#!/bin/sh\nfor arg in \"$@\"; do echo \"[$arg]\"; done\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let home = Home::new(dir.join("home"));
+        home.write_cli_command(&program).unwrap();
+        let out = std::process::Command::new(home.cli_command()).args(["resume", "two words"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[cli]\n[resume]\n[two words]\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_data_folder_is_found_without_a_window() {
+        let base = system_data_dir().expect("a data folder");
+        assert!(base.is_absolute());
+        #[cfg(target_os = "macos")]
+        assert!(base.ends_with("Library/Application Support"));
+    }
 
     #[test]
     fn a_project_is_named_from_its_path() {

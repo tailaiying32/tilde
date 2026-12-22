@@ -437,6 +437,7 @@ mod tests {
             preferences: None,
             env: Vec::new(),
             retell: false,
+            terminal: false,
         };
         let agent = CursorAdapter.spawn(opts, sink).unwrap();
         let mut sessions = Vec::new();

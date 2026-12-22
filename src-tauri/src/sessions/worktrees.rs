@@ -711,7 +711,8 @@ impl SessionManager {
         let merged_wait = i64::from(self.merged_hours()) * 3600 * 1000;
         for mut row in rows {
             let id = row.id.clone();
-            if self.is_live(&id) {
+            // Running here, or in the other place (the window, a terminal).
+            if self.is_live(&id) || self.held_elsewhere(&id).is_some() {
                 continue;
             }
             self.right_repo(&mut row).await;
@@ -741,6 +742,12 @@ impl SessionManager {
             if self.is_live(&id) {
                 continue;
             }
+            // Nor while one starts it in the other place: the chat's lock is
+            // held for as long as its folder is worked on here. (A start in
+            // this process waits on the start lock, and finds it free again.)
+            let Ok(_held) = self.0.locks.try_hold(&id) else {
+                continue;
+            };
             let changed = |status: &str| {
                 self.record(
                     &id,

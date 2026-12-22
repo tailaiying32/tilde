@@ -405,6 +405,7 @@ impl SideChats {
                         preferences: self.0.notes.preferences(),
                         env: Vec::new(),
                         retell: false,
+                        terminal: false,
                     },
                     self.sink(side_id, run),
                 )?);

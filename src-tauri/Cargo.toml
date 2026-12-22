@@ -31,6 +31,11 @@ zip = { version = "9.6.0", default-features = false, features = ["deflate-flate2
 trash = "5.4.0"
 tempfile = "3"
 tauri-plugin-updater = "2"
+# The app run in a terminal (`tilde`, see cli/): keys and raw mode, the chat's
+# markdown, and how wide text is on screen.
+crossterm = "0.29"
+pulldown-cmark = { version = "0.13", default-features = false }
+unicode-width = "0.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
