@@ -8,6 +8,10 @@
 //! later: a tool call is printed when its result is in, and a message sent
 //! mid-turn when the agent takes it in.
 //!
+//! What is printed is also kept, as what it says and not as lines
+//! (`Printed`): a terminal that changes width leaves the old lines wrapped
+//! for the width they had, so the chat is then printed again from the top.
+//!
 //! Nothing here touches the terminal, so it is tested with plain events.
 
 use std::collections::HashSet;
@@ -19,6 +23,7 @@ use super::text::{Color, Line, Span, Style, clean, clip, wrap_with};
 use super::tools;
 use crate::agent;
 use crate::events::{AgentEvent, ApprovalKind, Block, Decision, SessionState};
+use crate::worktree::PrInfo;
 
 /// Lines of a tool's output shown under its call.
 const OUTPUT_LINES: usize = 5;
@@ -31,7 +36,7 @@ const ERROR: Style = Style::PLAIN.fg(Color::Red);
 
 /// Tool calls that are shown as a question of their own, which says how it
 /// went, so they get no line as a call (`hasOwnCard` in `src/lib/tools.ts`).
-const OWN_QUESTION: [&str; 6] = [
+pub(super) const OWN_QUESTION: [&str; 6] = [
     "ExitPlanMode",
     "AskUserQuestion",
     "mcp__tilde_worktree__ask",
@@ -99,6 +104,137 @@ enum Kind {
     Note,
 }
 
+/// Leaves a blank line before a new piece of the chat, unless it sits with
+/// the one before (tool calls together, notes together).
+fn space(last: &mut Option<Kind>, kind: Kind, out: &mut Vec<Line>) {
+    if let Some(last) = *last {
+        let together = last == kind && matches!(kind, Kind::Tool | Kind::Note);
+        if !together {
+            out.push(Line::empty());
+        }
+    }
+    *last = Some(kind);
+}
+
+/// Makes lines of the app's own (its help, a chat's heading) for a width.
+pub type Maker = Box<dyn Fn(usize) -> Vec<Line> + Send>;
+
+/// How a tool call ended.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    Ran,
+    Failed,
+    /// The user said no to it.
+    Skipped,
+    /// The turn was over before its result came.
+    Stopped,
+}
+
+/// A tool call that is over, as its line says it.
+struct Ended {
+    words: String,
+    how: How,
+    /// The lines an edit added and removed.
+    edit: Option<(usize, usize)>,
+    /// Its output's first lines, and how many more there were.
+    output: Vec<String>,
+    more: usize,
+}
+
+/// One thing printed for good.
+enum Piece {
+    User(String),
+    /// A stretch of a reply, as markdown.
+    Text(String),
+    Thinking(String),
+    Note(String, Style),
+    Call(Ended),
+    Own(Maker),
+}
+
+impl Piece {
+    fn kind(&self) -> Kind {
+        match self {
+            Piece::User(_) => Kind::User,
+            Piece::Text(_) | Piece::Own(_) => Kind::Text,
+            Piece::Call(_) => Kind::Tool,
+            Piece::Thinking(_) | Piece::Note(..) => Kind::Note,
+        }
+    }
+
+    /// The piece's lines at `width`.
+    fn lines(&self, width: usize, out: &mut Vec<Line>) {
+        let hang = [Span::plain("  ")];
+        match self {
+            Piece::User(text) => {
+                let mark = [Span::new("› ", Style::PLAIN.fg(Color::Accent).bold())];
+                for (i, line) in text.lines().enumerate() {
+                    let first: &[Span] = if i == 0 { &mark } else { &hang };
+                    out.extend(wrap_with(&Line::styled(clean(line), Style::PLAIN.bold()), width, first, &hang));
+                }
+            }
+            Piece::Text(markdown) => out.extend(markdown::render_for_good(markdown, width)),
+            Piece::Thinking(text) => {
+                let style = Style::PLAIN.dim().italic();
+                let first = [Span::new("✻ ", style)];
+                let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut lines = wrap_with(&Line::styled(clean(&words), style), width, &first, &hang);
+                if lines.len() > THINKING_LINES {
+                    lines.truncate(THINKING_LINES);
+                    if let Some(last) = lines.last_mut() {
+                        last.push(" …", style);
+                    }
+                }
+                out.extend(lines);
+            }
+            // One line from the app: quiet, with a dot before it.
+            Piece::Note(text, style) => {
+                let first = [Span::new("· ", DIM)];
+                for line in text.lines() {
+                    out.extend(wrap_with(&Line::styled(clean(line), *style), width, &first, &hang));
+                }
+            }
+            Piece::Call(call) => {
+                let (mark, mark_style, style) = match call.how {
+                    How::Skipped | How::Stopped => ("◦ ", DIM, DIM),
+                    How::Failed => ("● ", ERROR, Style::PLAIN),
+                    How::Ran => ("● ", Style::PLAIN.fg(Color::Green), Style::PLAIN),
+                };
+                let room = width.saturating_sub(4);
+                let mut line = Line::new(vec![Span::plain("  "), Span::new(mark, mark_style), Span::new(clip(&call.words, room), style)]);
+                if let Some((added, removed)) = call.edit {
+                    line.push(format!("  +{added} −{removed}"), DIM);
+                }
+                out.push(line);
+                for line in &call.output {
+                    out.push(Line::new(vec![Span::new("    │ ", DIM), Span::new(clip(line, width.saturating_sub(7)), DIM)]));
+                }
+                if call.more > 0 {
+                    let more = call.more;
+                    out.push(Line::styled(format!("    │ … {more} more line{}", if more == 1 { "" } else { "s" }), DIM));
+                }
+            }
+            Piece::Own(make) => out.extend(make(width)),
+        }
+    }
+}
+
+/// What a chat has printed for good, kept to print again at another width.
+#[derive(Default)]
+pub struct Printed(Vec<Piece>);
+
+impl Printed {
+    pub fn lines(&self, width: usize) -> Vec<Line> {
+        let mut out = Vec::new();
+        let mut last = None;
+        for piece in &self.0 {
+            space(&mut last, piece.kind(), &mut out);
+            piece.lines(width, &mut out);
+        }
+        out
+    }
+}
+
 pub struct View {
     width: usize,
     /// The project's folder, so tool lines can name files from it.
@@ -110,6 +246,7 @@ pub struct View {
     /// Tool calls the user said no to; their lines say "skipped".
     declined: HashSet<String>,
     interrupted: bool,
+    printed: Printed,
     last: Option<Kind>,
     pub state: Option<SessionState>,
     pub model: Option<String>,
@@ -122,6 +259,10 @@ pub struct View {
     pub agent: Option<String>,
     /// User messages seen while replaying, oldest first: the input's history.
     pub said: Vec<String>,
+    /// The chat's pull requests, oldest first.
+    pub prs: Vec<PrInfo>,
+    /// How much of each usage limit is spent, 0 to 1, by the limit's name.
+    pub usage: Vec<(String, f64)>,
 }
 
 impl View {
@@ -135,6 +276,7 @@ impl View {
             ask: None,
             declined: HashSet::new(),
             interrupted: false,
+            printed: Printed::default(),
             last: None,
             state: None,
             model: None,
@@ -144,12 +286,67 @@ impl View {
             compacting: false,
             agent: None,
             said: Vec::new(),
+            prs: Vec::new(),
+            usage: Vec::new(),
         }
+    }
+
+    /// Takes a saved chat's history in, and returns what to print of it: the
+    /// last `turns` messages of the user's with what came of them, and how
+    /// many earlier ones were left out. The chat is then as it was left: a
+    /// question nobody answered is over, but the worktree question, which
+    /// can still be answered.
+    pub fn replay(&mut self, events: &[AgentEvent], turns: usize) -> (Vec<Line>, usize) {
+        // A message taken back was never read: it isn't part of the chat.
+        let withdrawn: HashSet<&str> = events
+            .iter()
+            .filter_map(|event| match event {
+                AgentEvent::MessageWithdrawn { id, ok: true } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        // What each event prints is kept as it goes (`printed`); the lines
+        // are made once, at the end, for the part that is shown.
+        let mut unused = Vec::new();
+        // Where each of the user's messages starts in what is printed.
+        let mut starts = Vec::new();
+        for event in events {
+            if let AgentEvent::UserMessage { id, .. } = event {
+                if id.as_deref().is_some_and(|id| withdrawn.contains(id)) {
+                    continue;
+                }
+                starts.push(self.printed.0.len());
+            }
+            self.handle(event, true);
+        }
+        self.flush(&mut unused);
+        if self.ask.take_if(|ask| ask.kind != AskKind::Worktree).is_some() {
+            self.print_note("a question here was left unanswered", NOTE, &mut unused);
+        }
+        self.interrupted = false;
+        self.compacting = false;
+
+        let earlier = starts.len().saturating_sub(turns);
+        if earlier > 0 {
+            self.printed.0.drain(..starts[earlier]);
+        }
+        (self.reprint(), earlier)
     }
 
     /// The terminal was resized: what is printed from now on fits the new width.
     pub fn set_width(&mut self, width: usize) {
         self.width = width.max(20);
+    }
+
+    /// All that the chat has printed, at the width it has now.
+    pub fn reprint(&self) -> Vec<Line> {
+        self.printed.lines(self.width)
+    }
+
+    /// What the chat has printed, once it is off the screen's live end: it
+    /// is still up there, and is printed again with the rest after a resize.
+    pub fn into_printed(self) -> Printed {
+        self.printed
     }
 
     /// A turn is running, or about to.
@@ -183,6 +380,14 @@ impl View {
     pub fn note(&mut self, text: &str) -> Vec<Line> {
         let mut out = Vec::new();
         self.print_note(text, NOTE, &mut out);
+        out
+    }
+
+    /// Lines of the app's own (its help), set apart from what is around
+    /// them. `make` gives them for a width.
+    pub fn own_lines(&mut self, make: impl Fn(usize) -> Vec<Line> + Send + 'static) -> Vec<Line> {
+        let mut out = Vec::new();
+        self.put(Piece::Own(Box::new(make)), &mut out);
         out
     }
 
@@ -240,6 +445,11 @@ impl View {
             }
             AgentEvent::ContextUsage { used, max, .. } => self.context = Some((*used, *max)),
             AgentEvent::TitleChanged { title } => self.title = Some(title.clone()),
+            AgentEvent::PrsChanged { prs } => self.prs = prs.clone(),
+            AgentEvent::UsageUpdate { window: Some(window), utilization, .. } => match self.usage.iter_mut().find(|(name, _)| name == window) {
+                Some((_, spent)) => *spent = *utilization,
+                None => self.usage.push((window.clone(), *utilization)),
+            },
             AgentEvent::Compacting { active } => self.compacting = *active,
 
             AgentEvent::TextDelta { message_id, block_index, text } => {
@@ -432,6 +642,9 @@ impl View {
             AgentEvent::AgentSwitched { to, model, .. } => {
                 self.agent = Some(to.clone());
                 self.model = None;
+                // The limits and the context read were the other agent's.
+                self.usage.clear();
+                self.context = None;
                 let note = match model {
                     Some(model) => format!("→ {} · {model}", agent::label(to)),
                     None => format!("→ {}", agent::label(to)),
@@ -474,106 +687,68 @@ impl View {
         }
     }
 
-    /// Leaves a blank line before a new piece of the chat, unless it sits
-    /// with the one before (tool calls together, notes together).
-    fn space(&mut self, kind: Kind, out: &mut Vec<Line>) {
-        if let Some(last) = self.last {
-            let together = last == kind && matches!(kind, Kind::Tool | Kind::Note);
-            if !together {
-                out.push(Line::empty());
-            }
-        }
-        self.last = Some(kind);
+    /// Prints a piece at the end of the chat, and keeps it.
+    fn put(&mut self, piece: Piece, out: &mut Vec<Line>) {
+        space(&mut self.last, piece.kind(), out);
+        piece.lines(self.width, out);
+        self.printed.0.push(piece);
     }
 
     fn print_user(&mut self, text: &str, out: &mut Vec<Line>) {
-        self.space(Kind::User, out);
-        let mark = [Span::new("› ", Style::PLAIN.fg(Color::Cyan).bold())];
-        let hang = [Span::plain("  ")];
-        for (i, line) in text.lines().enumerate() {
-            let first: &[Span] = if i == 0 { &mark } else { &hang };
-            out.extend(wrap_with(&Line::styled(clean(line), Style::PLAIN.bold()), self.width, first, &hang));
-        }
+        self.put(Piece::User(text.to_string()), out);
     }
 
     fn print_text(&mut self, markdown: &str, out: &mut Vec<Line>) {
-        if markdown.trim().is_empty() {
-            return;
+        if !markdown.trim().is_empty() {
+            self.put(Piece::Text(markdown.to_string()), out);
         }
-        self.space(Kind::Text, out);
-        out.extend(markdown::render(markdown, self.width));
     }
 
     fn print_thinking(&mut self, text: &str, out: &mut Vec<Line>) {
-        if text.trim().is_empty() {
-            return;
+        if !text.trim().is_empty() {
+            self.put(Piece::Thinking(text.to_string()), out);
         }
-        self.space(Kind::Note, out);
-        let style = Style::PLAIN.dim().italic();
-        let first = [Span::new("✻ ", style)];
-        let hang = [Span::plain("  ")];
-        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut lines = wrap_with(&Line::styled(clean(&words), style), self.width, &first, &hang);
-        if lines.len() > THINKING_LINES {
-            lines.truncate(THINKING_LINES);
-            if let Some(last) = lines.last_mut() {
-                last.push(" …", style);
-            }
-        }
-        out.extend(lines);
     }
 
-    /// One line from the app: quiet, with a dot before it.
     fn print_note(&mut self, text: &str, style: Style, out: &mut Vec<Line>) {
-        self.space(Kind::Note, out);
-        let first = [Span::new("· ", DIM)];
-        let hang = [Span::plain("  ")];
-        for line in text.lines() {
-            out.extend(wrap_with(&Line::styled(clean(line), style), self.width, &first, &hang));
-        }
+        self.put(Piece::Note(text.to_string(), style), out);
     }
 
     /// A tool call, now that it is over: what it did, and for some its
     /// output's first lines. `result` is None for a call that never finished.
     fn print_call(&mut self, call: &Call, result: Option<(&Value, bool)>, out: &mut Vec<Line>) {
-        self.space(Kind::Tool, out);
         let declined = self.declined.remove(&call.tool_id);
         let failed = result.is_some_and(|(_, is_error)| is_error) && !declined;
+        let how = match (declined, failed, result.is_some()) {
+            (true, _, _) => How::Skipped,
+            (_, true, _) => How::Failed,
+            (_, _, false) => How::Stopped,
+            _ => How::Ran,
+        };
         let mut words = tools::past(&call.name, &call.input);
         if declined {
             // "ran npm test" becomes "skipped npm test".
             let rest = words.split_once(char::is_whitespace).map(|(_, rest)| rest).unwrap_or_default();
             words = format!("skipped {rest}").trim_end().to_string();
         }
-        let (mark, mark_style, style) = match (declined, failed, result.is_some()) {
-            (true, _, _) => ("◦ ", DIM, DIM),
-            (_, true, _) => ("● ", ERROR, Style::PLAIN),
-            (_, _, false) => ("◦ ", DIM, DIM),
-            _ => ("● ", Style::PLAIN.fg(Color::Green), Style::PLAIN),
+        let edit = tools::diff_lines(&call.name, &call.input).filter(|_| !declined && !failed).map(|lines| tools::edit_counts(&lines));
+        let mut ended = Ended {
+            words: clean(&words),
+            how,
+            edit,
+            output: Vec::new(),
+            more: 0,
         };
-        let room = self.width.saturating_sub(4);
-        let mut line = Line::new(vec![Span::plain("  "), Span::new(mark, mark_style), Span::new(clip(&clean(&words), room), style)]);
-        if let Some(lines) = tools::diff_lines(&call.name, &call.input).filter(|_| !declined && !failed) {
-            let (added, removed) = tools::edit_counts(&lines);
-            line.push(format!("  +{added} −{removed}"), DIM);
+        if let Some((content, is_error)) = result
+            && !declined
+            && (is_error || tools::shows_output(&call.name, &call.input))
+        {
+            let text = tools::result_text(content);
+            let shown: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+            ended.output = shown.iter().take(OUTPUT_LINES).map(|line| clean(line)).collect();
+            ended.more = shown.len().saturating_sub(OUTPUT_LINES);
         }
-        out.push(line);
-
-        let Some((content, is_error)) = result else {
-            return;
-        };
-        if declined || !(is_error || tools::shows_output(&call.name, &call.input)) {
-            return;
-        }
-        let text = tools::result_text(content);
-        let shown: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        for line in shown.iter().take(OUTPUT_LINES) {
-            out.push(Line::new(vec![Span::new("    │ ", DIM), Span::new(clip(&clean(line), self.width.saturating_sub(7)), DIM)]));
-        }
-        if shown.len() > OUTPUT_LINES {
-            let more = shown.len() - OUTPUT_LINES;
-            out.push(Line::styled(format!("    │ … {more} more line{}", if more == 1 { "" } else { "s" }), DIM));
-        }
+        self.put(Piece::Call(ended), out);
     }
 
     /// The project's folder, as given at the start.
@@ -797,6 +972,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_path_is_cut_while_it_streams_and_whole_once_printed() {
+        let mut view = View::new(30, "/repo");
+        let path = "/Users/me/.tilde/projects/app/chats/1234/project-notes.md";
+        assert!(view.handle(&delta(&format!("The notes are at {path}")), false).is_empty());
+        // Live, every row fits: the screen counts on it.
+        let live = view.live(5);
+        assert!(live.len() > 1 && live.iter().all(|line| line.width() <= 30), "{live:?}");
+        // Printed for good, the path is one piece for the terminal to wrap.
+        let printed = view.handle(&block(&format!("The notes are at {path}")), false);
+        assert_eq!(text(&printed), format!("The notes are at\n{path}"));
+    }
+
+    #[test]
     fn a_saved_chat_replays_with_its_messages() {
         let mut view = view();
         let mut printed = Vec::new();
@@ -813,6 +1001,154 @@ mod tests {
         }
         assert_eq!(text(&printed), "› hello\n\nHi there.");
         assert_eq!(view.said, ["hello"]);
+    }
+
+    fn said(text: &str, id: &str) -> AgentEvent {
+        AgentEvent::UserMessage {
+            text: text.into(),
+            id: Some(id.into()),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_long_chat_opens_on_its_last_turns_and_says_how_many_came_before() {
+        let mut view = view();
+        let mut events = Vec::new();
+        for n in 1..=5 {
+            events.push(said(&format!("question {n}"), &format!("u{n}")));
+            events.push(block(&format!("Answer {n}.")));
+            events.push(turn_ended());
+        }
+        let (printed, earlier) = view.replay(&events, 2);
+        assert_eq!(earlier, 3);
+        assert_eq!(text(&printed), "› question 4\n\nAnswer 4.\n\n› question 5\n\nAnswer 5.");
+        // The message box's history has them all.
+        assert_eq!(view.said.len(), 5);
+
+        // What is left out isn't kept to print again either.
+        assert_eq!(text(&view.reprint()), text(&printed));
+
+        // A short chat is shown whole.
+        let mut view = self::view();
+        let (printed, earlier) = view.replay(&events[..6], 3);
+        assert_eq!(earlier, 0);
+        assert!(text(&printed).starts_with("› question 1"));
+    }
+
+    #[test]
+    fn a_chat_prints_again_as_it_was_and_rewrapped_for_another_width() {
+        let mut view = view();
+        let mut first = view.user_message("please look at the tests and tell me which of them are the slow ones");
+        first.extend(view.handle(&block("The slow ones are the three that start a real server, and each of them waits for a port."), false));
+        first.extend(view.handle(&call("t1", "Bash", serde_json::json!({ "command": "cargo test" })), false));
+        first.extend(view.handle(&result("t1", "one\ntwo\nthree\nfour\nfive\nsix\nseven", false), false));
+        first.extend(view.handle(&turn_ended(), false));
+        first.extend(view.note("stopped"));
+        first.extend(view.own_lines(|columns| vec![Line::plain("=".repeat(columns))]));
+        assert!(first.iter().any(|line| line.width() > 30));
+        assert_eq!(text(&view.reprint()), text(&first));
+
+        view.set_width(30);
+        let narrow = view.reprint();
+        assert!(narrow.iter().all(|line| line.width() <= 30), "{}", text(&narrow));
+        let narrow = text(&narrow);
+        assert!(narrow.starts_with("› please look at the tests and\n  tell me which of them are\n  the slow ones\n\nThe slow ones"), "{narrow}");
+        assert!(narrow.contains("    │ five\n    │ … 2 more lines\n\n· stopped\n\n"), "{narrow}");
+        assert!(narrow.ends_with(&format!("\n{}", "=".repeat(30))), "{narrow}");
+
+        // What comes next is spaced as if nothing had happened.
+        assert_eq!(text(&view.note("again")), "\n· again");
+    }
+
+    #[test]
+    fn a_message_taken_back_is_not_part_of_the_chat_replayed() {
+        let mut view = view();
+        let events = [
+            said("first", "u1"),
+            block("Working on it."),
+            said("never mind this", "u2"),
+            AgentEvent::MessageWithdrawn { id: "u2".into(), ok: true },
+            turn_ended(),
+        ];
+        let (printed, earlier) = view.replay(&events, 3);
+        assert_eq!(earlier, 0);
+        assert_eq!(text(&printed), "› first\n\nWorking on it.");
+        assert_eq!(view.said, ["first"]);
+    }
+
+    #[test]
+    fn a_chat_left_mid_question_replays_as_unanswered_and_waits_for_nothing() {
+        let mut view = view();
+        let events = [
+            said("edit it", "u1"),
+            AgentEvent::AssistantBlock {
+                message_id: "a1".into(),
+                block: Block::ToolCall {
+                    tool_id: "t1".into(),
+                    name: "Edit".into(),
+                    input: serde_json::json!({ "file_path": "/repo/app.py", "old_string": "a", "new_string": "b" }),
+                },
+                parent_tool_id: None,
+            },
+            AgentEvent::ApprovalRequest {
+                request_id: "r1".into(),
+                approval: ApprovalKind::Tool,
+                tool_name: "Edit".into(),
+                title: "Edit app.py".into(),
+                input: serde_json::json!({ "file_path": "/repo/app.py" }),
+                tool_id: Some("t1".into()),
+                always_label: None,
+                forever_label: None,
+            },
+        ];
+        let (printed, _) = view.replay(&events, 3);
+        let shown = text(&printed);
+        assert!(shown.contains("app.py") && shown.ends_with("· a question here was left unanswered"), "{shown}");
+        assert!(view.ask().is_none());
+        assert!(view.live(5).is_empty());
+        assert!(!view.busy());
+    }
+
+    #[test]
+    fn the_worktree_question_can_still_be_answered_after_a_replay() {
+        let mut view = view();
+        let events = [
+            said("build it", "u1"),
+            AgentEvent::WorktreeAsk {
+                request_id: "w1".into(),
+                repo_root: "/repo".into(),
+                tool_id: None,
+                name: Some("build it".into()),
+            },
+            turn_ended(),
+        ];
+        view.replay(&events, 3);
+        assert_eq!(view.ask().map(|ask| ask.kind.clone()), Some(AskKind::Worktree));
+    }
+
+    #[test]
+    fn pull_requests_and_usage_are_kept_for_the_status_line() {
+        let mut view = view();
+        let usage = |window: &str, utilization: f64| AgentEvent::UsageUpdate {
+            agent: None,
+            window: Some(window.into()),
+            utilization,
+            resets_at: None,
+        };
+        view.handle(&usage("five_hour", 0.4), false);
+        view.handle(&usage("seven_day", 0.2), false);
+        view.handle(&usage("five_hour", 0.95), false);
+        assert_eq!(view.usage, [("five_hour".to_string(), 0.95), ("seven_day".to_string(), 0.2)]);
+        let pr = PrInfo {
+            number: 12,
+            state: "open".into(),
+            url: "https://example.com/pr/12".into(),
+            head: "abc".into(),
+            branch: "fix".into(),
+        };
+        view.handle(&AgentEvent::PrsChanged { prs: vec![pr.clone()] }, false);
+        assert_eq!(view.prs, [pr]);
     }
 
     #[test]

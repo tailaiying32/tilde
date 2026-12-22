@@ -17,12 +17,17 @@ use crate::events::Envelope;
 use crate::home::{self, Home};
 use crate::notes::Notes;
 use crate::sessions::{Out, SessionManager};
-use crate::store::Store;
+use crate::store::{SessionRow, Store};
 use crate::{log, setup, skills};
+
+use super::Which;
 
 pub struct Core {
     pub store: Arc<Store>,
     pub sessions: SessionManager,
+    /// Every agent and where its program is, for what is asked of an agent
+    /// outside a chat: its models, its commands, signing in.
+    pub agents: Agents,
     /// The connected agents whose programs were found, in `agent::ALL`'s order.
     pub connected: Vec<String>,
     /// Every chat's events, as the window gets them.
@@ -33,10 +38,7 @@ impl Core {
     /// Opens the user's data and finds their agents. Looks through the
     /// user's shell for the agents' programs, so call it off the main thread.
     pub fn start() -> Result<Core, String> {
-        let dir = match home::app_env("DATA_DIR") {
-            Some(dir) => PathBuf::from(dir),
-            None => home::data_folder(&home::system_data_dir().ok_or("Can't find the folder Tilde keeps its data in")?),
-        };
+        let dir = data_dir()?;
         let store = Arc::new(Store::open(&dir)?);
         let home = Home::resolve(&dir);
         log::init(&home.logs_dir());
@@ -62,7 +64,7 @@ impl Core {
         let out: Out = Arc::new(move |envelope: Envelope| {
             let _ = tx.send(envelope);
         });
-        let sessions = SessionManager::for_terminal(agents, store.clone(), out, dir, home);
+        let sessions = SessionManager::for_terminal(agents.clone(), store.clone(), out, dir, home);
         // Of the app's own tools, a terminal has the ones that need no side
         // panel: the project's earlier chats, and the imported skills.
         let chats = Chats::new(store.clone(), Arc::new(Notes::for_store(sessions.home().clone(), store.clone())));
@@ -75,9 +77,54 @@ impl Core {
         Core {
             store,
             sessions,
+            agents,
             connected,
             events,
         }
+    }
+}
+
+/// The folder Tilde keeps its data in: the window's own, so both see the
+/// same chats.
+pub fn data_dir() -> Result<PathBuf, String> {
+    match home::app_env("DATA_DIR") {
+        Some(dir) => Ok(PathBuf::from(dir)),
+        None => Ok(home::data_folder(&home::system_data_dir().ok_or("Can't find the folder Tilde keeps its data in")?)),
+    }
+}
+
+/// The saved chat a run opens, or None for a new one. A chat is looked for
+/// in `project` first; an ID from `tilde list --all` finds its chat in any
+/// project, and the chat then runs in its own.
+pub fn chat_for(store: &Store, project: &Path, which: &Which) -> Result<Option<SessionRow>, String> {
+    let project = project.to_string_lossy();
+    match which {
+        Which::New | Which::Saved(None) => Ok(None),
+        Which::Latest => match store.recent_chats(&project, "", 1)?.pop() {
+            Some(chat) => Ok(Some(chat)),
+            None => Err("there is no chat in this folder's project yet.".to_string()),
+        },
+        Which::Saved(Some(id)) => {
+            let id = id.trim().to_lowercase();
+            if let Ok(chat) = store.find_chat(&project, &id, "") {
+                return Ok(Some(chat));
+            }
+            let mut found: Vec<SessionRow> = store.sidebar()?.into_iter().flat_map(|p| p.sessions).filter(|chat| chat.id.starts_with(&id)).collect();
+            match found.len() {
+                0 => Err(format!("no chat's ID starts with {id}. `tilde list --all` shows them.")),
+                1 => Ok(found.pop()),
+                _ => Err(format!("more than one chat's ID starts with {id}. Give more of it.")),
+            }
+        }
+    }
+}
+
+/// A folder as the shell would show it: the home folder as `~`.
+pub fn shown_path(path: &Path) -> String {
+    match home::user_home().and_then(|home| path.strip_prefix(&home).ok().map(Path::to_path_buf)) {
+        Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+        Some(rest) => format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display()),
+        None => path.display().to_string(),
     }
 }
 
@@ -100,6 +147,42 @@ pub fn project_for(store: &Store, folder: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_saved_chat_is_found_by_the_start_of_its_id_here_or_in_another_project() {
+        let dir = std::env::temp_dir().join(format!("tilde-cli-core-{}", uuid::Uuid::new_v4()));
+        let store = Store::open(&dir).unwrap();
+        let (here, there) = (Path::new("/repo/here"), Path::new("/repo/there"));
+        assert_eq!(chat_for(&store, here, &Which::New), Ok(None));
+        assert!(chat_for(&store, here, &Which::Latest).unwrap_err().contains("no chat"));
+
+        store.touch_session("aaaa1111-0000", "/repo/here", "first", "default", "default").unwrap();
+        store.touch_session("aaaa2222-0000", "/repo/here", "second", "default", "default").unwrap();
+        store.touch_session("bbbb3333-0000", "/repo/there", "elsewhere", "default", "default").unwrap();
+        let found = |which: Which| chat_for(&store, here, &which).map(|chat| chat.map(|chat| chat.title));
+
+        assert_eq!(found(Which::Saved(Some("aaaa1".into()))), Ok(Some("first".into())));
+        assert_eq!(found(Which::Saved(Some("AAAA2222".into()))), Ok(Some("second".into())));
+        // Another project's chat, by an ID no chat here starts with.
+        assert_eq!(found(Which::Saved(Some("bbbb".into()))), Ok(Some("elsewhere".into())));
+        assert!(found(Which::Saved(Some("aaaa".into()))).unwrap_err().contains("more than one"));
+        assert!(found(Which::Saved(Some("cccc".into()))).unwrap_err().contains("no chat's ID starts with cccc"));
+        // Without an ID the user picks from a list: nothing is opened yet.
+        assert_eq!(found(Which::Saved(None)), Ok(None));
+        assert_eq!(chat_for(&store, there, &Which::Latest).unwrap().unwrap().title, "elsewhere");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_under_home_is_shown_with_a_tilde() {
+        let Some(home) = home::user_home() else {
+            return;
+        };
+        assert_eq!(shown_path(&home), "~");
+        assert_eq!(shown_path(&home.join("code")), format!("~{}code", std::path::MAIN_SEPARATOR));
+        let outside = if cfg!(windows) { r"Q:\elsewhere" } else { "/elsewhere" };
+        assert_eq!(shown_path(Path::new(outside)), outside);
+    }
 
     #[test]
     fn a_folder_inside_a_project_joins_it() {

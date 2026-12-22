@@ -8,28 +8,70 @@
 //! put the cursor in the message box. Only relative moves are used, so the
 //! terminal is never asked where its cursor is. Every line handed in must
 //! already fit the width, or the count of rows would be off.
+//!
+//! A terminal that changes width rewraps what is on it, each in its own
+//! way, and the rows can't be counted any more. The screen is then wiped
+//! (`wipe`) and everything is printed again for the new width.
 
 use std::io::{self, Write};
 
-use super::text::{Color, Line, Style};
+use super::text::{Color, Line, Style, clean};
+
+/// The colours a terminal takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Palette {
+    /// None: `NO_COLOR` is set.
+    Plain,
+    /// The terminal's own eight.
+    Basic,
+    /// The 256 numbered ones.
+    Numbered,
+    /// Any shade.
+    Any,
+}
+
+impl Palette {
+    /// What the terminal says of itself, the way terminals do: in the
+    /// environment.
+    pub fn from_env() -> Palette {
+        Palette::of(|name| std::env::var(name).ok())
+    }
+
+    fn of(var: impl Fn(&str) -> Option<String>) -> Palette {
+        let set = |name: &str| var(name).filter(|value| !value.is_empty());
+        if set("NO_COLOR").is_some() {
+            return Palette::Plain;
+        }
+        // Windows Terminal takes any shade and doesn't always say so.
+        if set("COLORTERM").is_some_and(|value| value == "truecolor" || value == "24bit") || set("WT_SESSION").is_some() {
+            return Palette::Any;
+        }
+        if set("TERM").is_some_and(|term| term.contains("256color")) {
+            return Palette::Numbered;
+        }
+        Palette::Basic
+    }
+}
 
 pub struct Screen<W: Write> {
     out: W,
-    /// The widths of the live region's lines as last drawn.
-    live: Vec<usize>,
+    /// The rows the live region took as last drawn.
+    live_rows: usize,
     /// The cursor's row within the live region, from its top.
     cursor_row: usize,
-    /// Colours are written (not when `NO_COLOR` is set).
-    color: bool,
+    /// The next draw starts from an empty terminal.
+    wipe: bool,
+    palette: Palette,
 }
 
 impl<W: Write> Screen<W> {
-    pub fn new(out: W, color: bool) -> Self {
+    pub fn new(out: W, palette: Palette) -> Self {
         Screen {
             out,
-            live: Vec::new(),
+            live_rows: 0,
             cursor_row: 0,
-            color,
+            wipe: false,
+            palette,
         }
     }
 
@@ -40,10 +82,15 @@ impl<W: Write> Screen<W> {
         let mut buf = String::new();
         // One frame: terminals that know this hold the screen until the end mark.
         buf.push_str("\x1b[?2026h\x1b[?25l");
-        if self.cursor_row > 0 {
-            buf.push_str(&format!("\x1b[{}A", self.cursor_row));
+        if std::mem::take(&mut self.wipe) {
+            // The screen, then what scrolled off it, then to the top corner.
+            buf.push_str("\x1b[2J\x1b[3J\x1b[H");
+        } else {
+            if self.cursor_row > 0 {
+                buf.push_str(&format!("\x1b[{}A", self.cursor_row));
+            }
+            buf.push_str("\r\x1b[J");
         }
-        buf.push_str("\r\x1b[J");
         for line in commit {
             self.write_line(&mut buf, line);
             buf.push_str("\r\n");
@@ -69,24 +116,47 @@ impl<W: Write> Screen<W> {
             buf.push_str("\x1b[?25h");
         }
         buf.push_str("\x1b[?2026l");
-        self.live = live.iter().map(Line::width).collect();
+        self.live_rows = live.len();
         self.cursor_row = row;
         self.out.write_all(buf.as_bytes())?;
         self.out.flush()
     }
 
-    /// The terminal changed width, and has rewrapped what was on it: the
-    /// live region now takes as many rows as its lines need at `columns`.
-    pub fn resized(&mut self, columns: usize) {
-        let columns = columns.max(1);
-        let rows = |w: usize| w.max(1).div_ceil(columns);
-        self.cursor_row = self.live.iter().take(self.cursor_row).map(|&w| rows(w)).sum();
+    /// Makes the next draw start from an empty terminal: the screen and
+    /// what scrolled off it are cleared, so `commit` must then hold all
+    /// that should be on it. For after a change of width, when what is
+    /// there is wrapped for the old one.
+    pub fn wipe(&mut self) {
+        self.wipe = true;
+    }
+
+    /// The rows the live region took as last drawn.
+    pub fn live_rows(&self) -> usize {
+        self.live_rows
     }
 
     /// Wipes the live region and leaves the cursor where it was, shown, so
     /// whatever prints next (the shell, an editor) starts on a clean line.
     pub fn leave(&mut self) -> io::Result<()> {
         self.draw(&[], &[], Some((0, 0)))
+    }
+
+    /// Names the terminal's window or tab.
+    pub fn set_title(&mut self, title: &str) -> io::Result<()> {
+        write!(self.out, "\x1b]0;{}\x07", clean(title))?;
+        self.out.flush()
+    }
+
+    /// Asks the terminal to keep the title it has, to put back at the end
+    /// (`restore_title`). One that can't simply keeps ours.
+    pub fn keep_title(&mut self) -> io::Result<()> {
+        self.out.write_all(b"\x1b[22;0t")?;
+        self.out.flush()
+    }
+
+    pub fn restore_title(&mut self) -> io::Result<()> {
+        self.out.write_all(b"\x1b[23;0t")?;
+        self.out.flush()
     }
 
     fn write_line(&self, buf: &mut String, line: &Line) {
@@ -118,12 +188,16 @@ impl<W: Write> Screen<W> {
         if style.strike {
             codes.push("9");
         }
-        if self.color {
-            codes.extend(style.fg.map(|color| match color {
-                Color::Red => "31",
-                Color::Green => "32",
-                Color::Yellow => "33",
-                Color::Cyan => "36",
+        if self.palette != Palette::Plain {
+            codes.extend(style.fg.map(|color| match (color, self.palette) {
+                (Color::Red, _) => "31",
+                (Color::Green, _) => "32",
+                (Color::Yellow, _) => "33",
+                (Color::Cyan, _) => "36",
+                // #d9a35b, its nearest numbered colour, or yellow.
+                (Color::Accent, Palette::Any) => "38;2;217;163;91",
+                (Color::Accent, Palette::Numbered) => "38;5;179",
+                (Color::Accent, _) => "33",
             }));
         }
         codes.join(";")
@@ -193,10 +267,14 @@ mod tests {
                         match end {
                             'A' => self.row = self.row.checked_sub(n).expect("moved above the top"),
                             'C' => self.col += n,
+                            // The whole screen, and what scrolled off it:
+                            // here they are one, so either empties it.
+                            'J' if arg == "2" || arg == "3" => self.rows = vec![Vec::new()],
                             'J' => {
                                 self.rows.truncate(self.row + 1);
                                 self.rows[self.row].truncate(self.col);
                             }
+                            'H' => (self.row, self.col) = (0, 0),
                             _ => {} // colours, cursor on and off, frame marks
                         }
                     }
@@ -231,7 +309,7 @@ mod tests {
 
     #[test]
     fn final_lines_stack_up_above_a_live_region_that_is_redrawn() {
-        let mut screen = Screen::new(Vec::new(), false);
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
         let mut term = Term::new(40);
         draw(&mut screen, &mut term, &[], &["> ", "status"], Some((0, 2)));
         assert_eq!(term.text(), ">\nstatus");
@@ -248,7 +326,7 @@ mod tests {
 
     #[test]
     fn a_live_region_can_shrink_to_nothing() {
-        let mut screen = Screen::new(Vec::new(), false);
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
         let mut term = Term::new(40);
         draw(&mut screen, &mut term, &["one"], &["a", "b", "c"], Some((2, 1)));
         screen.leave().unwrap();
@@ -260,22 +338,33 @@ mod tests {
     #[test]
     fn styles_are_written_and_colour_can_be_left_out() {
         let line = Line::styled("x", Style::PLAIN.bold().fg(Color::Red));
-        let mut colour = Screen::new(Vec::new(), true);
+        let mut colour = Screen::new(Vec::new(), Palette::Basic);
         colour.draw(std::slice::from_ref(&line), &[], None).unwrap();
         assert!(String::from_utf8_lossy(&colour.out).contains("\x1b[1;31mx\x1b[0m"));
 
-        let mut plain = Screen::new(Vec::new(), false);
+        let mut plain = Screen::new(Vec::new(), Palette::Plain);
         plain.draw(&[line], &[], None).unwrap();
         assert!(String::from_utf8_lossy(&plain.out).contains("\x1b[1mx\x1b[0m"));
     }
 
     #[test]
-    fn a_narrower_terminal_counts_the_rows_its_rewrap_made() {
-        let mut screen = Screen::new(Vec::new(), false);
-        screen.draw(&[], &lines(&["0123456789", "ab", "> "]), Some((2, 2))).unwrap();
-        // At 4 columns the first line takes 3 rows and the second 1.
-        screen.resized(4);
-        assert_eq!(screen.cursor_row, 4);
+    fn a_wipe_starts_over_from_an_empty_terminal() {
+        let mut screen = Screen::new(Vec::new(), Palette::Plain);
+        let mut term = Term::new(40);
+        draw(&mut screen, &mut term, &["a long line printed for good"], &["working…", "> ", "status"], Some((1, 2)));
+        assert_eq!(screen.live_rows(), 3);
+
+        // Narrower: everything is printed again, wrapped for the new width.
+        let mut term = Term::new(20);
+        term.feed(b"left from before");
+        screen.wipe();
+        draw(&mut screen, &mut term, &["a long line printed", "for good"], &["> ", "status"], Some((0, 2)));
+        assert_eq!(term.text(), "a long line printed\nfor good\n>\nstatus");
+        assert_eq!((term.row, term.col), (2, 2));
+
+        // The draw after it is an ordinary one again.
+        draw(&mut screen, &mut term, &["more"], &["> ", "status"], Some((0, 2)));
+        assert_eq!(term.text(), "a long line printed\nfor good\nmore\n>\nstatus");
     }
 
     #[test]

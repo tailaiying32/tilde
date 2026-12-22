@@ -191,7 +191,7 @@ impl Prompt {
         for (i, (label, _)) in self.choices(ask).iter().enumerate() {
             let on = i == self.selected;
             let mark = if on { "❯ " } else { "  " };
-            let style = if on { Style::PLAIN.fg(Color::Cyan) } else { Style::PLAIN };
+            let style = if on { Style::PLAIN.fg(Color::Accent) } else { Style::PLAIN };
             let first = [Span::new(format!("{mark}{}. ", i + 1), style)];
             let hang = [Span::plain("     ")];
             out.extend(wrap_with(&Line::styled(clean(label), style), width, &first, &hang));
