@@ -68,6 +68,7 @@
     size = $bindable(),
     fontSize = $bindable(),
     models = { "claude-code": [], codex: [], antigravity: [], cursor: [] },
+    modelErrors = {},
     shownModels = { "claude-code": [], codex: [], antigravity: [], cursor: [] },
     onModelPick = () => {},
     onConnect,
@@ -83,6 +84,8 @@
     fontSize: number;
     /** Every model each agent offers. */
     models?: AgentModels;
+    /** Why an agent's models couldn't be read the last time. */
+    modelErrors?: Partial<Record<AgentId, string>>;
     /** Which model values each agent shows in the model menu. */
     shownModels?: Record<AgentId, string[]>;
     onModelPick?: (agent: AgentId, value: string, on: boolean) => void;
@@ -763,6 +766,8 @@
                       </div>
                       {#if err}
                         <div class="provider-err">{err}</div>
+                      {:else if connected && modelErrors[agent]}
+                        <div class="provider-err">couldn't load models: {modelErrors[agent]}</div>
                       {/if}
                     </div>
                   {/each}

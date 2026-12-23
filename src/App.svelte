@@ -255,6 +255,8 @@
   });
   // Last known list first; refreshed from each agent once it has been found.
   let models = $state<AgentModels>(loadCachedModels());
+  // Why an agent's list couldn't be read the last time, for Settings.
+  let modelErrors = $state<Partial<Record<AgentId, string>>>({});
   // Which of each agent's models the menu shows, picked in Settings.
   let modelPicks = $state<AgentPicks>(loadModelPicks());
   const shownModels = $derived(
@@ -293,6 +295,7 @@
       const current = shownFor(agent, pick, models[agent]);
       const asked = current.length ? current : undefined;
       const list = await listModels(agent, asked);
+      delete modelErrors[agent];
       if (list.length === 0) return;
       setAgentModels(agent, keepEfforts(list, models[agent]));
       const next = followList(agent, pick, models[agent]);
@@ -302,8 +305,9 @@
         const added = next.shown.filter((v) => !asked.includes(v));
         if (added.length) await readEfforts(agent, added);
       }
-    } catch {
+    } catch (e) {
       // Keep the list we have; the picker still works with it.
+      modelErrors[agent] = String(e);
     }
   }
 
@@ -811,6 +815,7 @@
     <Settings
       {app}
       {models}
+      {modelErrors}
       {shownModels}
       onModelPick={pickAgentModel}
       onConnect={onConnectProvider}

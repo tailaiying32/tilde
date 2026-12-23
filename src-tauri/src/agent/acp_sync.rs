@@ -82,6 +82,8 @@ pub fn list_commands(
 /// How an agent gives a short answer (a label for a batch of subagents).
 pub struct SmallAsk {
     pub label: &'static str,
+    /// Arguments that start it in ACP mode, in the app's own empty folder.
+    pub args: &'static [&'static str],
     pub client_meta: Value,
     /// The cheap model to ask, from the `model` option; None keeps the one
     /// the conversation starts on.
@@ -101,7 +103,7 @@ pub struct SmallAsk {
 pub fn small_answer(binary: &Path, ask: &SmallAsk, prompt: &str, forget: impl Fn(&str)) -> Result<String, String> {
     let folder = std::env::temp_dir().join("tilde-labels");
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let mut rpc = SyncRpc::start(binary, &["acp"], ask.label, &folder)?;
+    let mut rpc = SyncRpc::start(binary, ask.args, ask.label, &folder)?;
     let deadline = Instant::now() + ask.timeout;
     let session = rpc.open_session(ask.client_meta.clone(), &folder, deadline)?;
     let session_id = session["sessionId"].as_str().ok_or(format!("{} started no conversation", ask.label))?.to_string();
@@ -248,6 +250,11 @@ impl SyncRpc {
 
     /// `initialize`, then `session/new` in `cwd`; returns the new session.
     pub fn open_session(&mut self, client_meta: Value, cwd: &Path, deadline: Instant) -> Result<Value, String> {
+        self.initialize(client_meta, deadline)?;
+        self.call("session/new", json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }), deadline)
+    }
+
+    pub fn initialize(&mut self, client_meta: Value, deadline: Instant) -> Result<Value, String> {
         self.call(
             "initialize",
             json!({
@@ -256,8 +263,7 @@ impl SyncRpc {
                 "clientInfo": { "name": "tilde", "version": env!("CARGO_PKG_VERSION") },
             }),
             deadline,
-        )?;
-        self.call("session/new", json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }), deadline)
+        )
     }
 
     pub fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
