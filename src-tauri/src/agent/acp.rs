@@ -12,7 +12,7 @@
 //! questions), and `session/update` notifications (text, tool calls).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,12 @@ const STDERR_TAIL_LINES: usize = 30;
 const STOP_GRACE: Duration = Duration::from_secs(5);
 /// ACP's error code for "sign in first".
 const AUTH_REQUIRED: i64 = -32000;
+/// How Cursor's refusal to work in a folder the user hasn't trusted starts.
+/// Its code is the general "invalid request", so the words are what tells.
+pub(crate) const TRUST_REQUIRED: &str = "Workspace Trust Required";
+/// The trust question's answers.
+const TRUST_YES: &str = "Trust this folder";
+const TRUST_NO: &str = "Don't trust it";
 /// Told to a side chat's agent that stopped at a refusal without a word.
 const REFUSED_NOTE: &str = "(From the app, not the user: That was refused. In this side chat you can read \
 and search files, but not change anything or run commands. Answer in words from what you can read; if the \
@@ -99,6 +105,9 @@ pub struct Dialect {
     /// model. The app runs them that way and shows what they print.
     pub print_commands: &'static [PrintCommand],
     pub compact: Compact,
+    /// Has the agent (`binary`) remember that the user trusts a folder, for an
+    /// agent that refuses to work in one until then. Blocks for a second or two.
+    pub trust_folder: Option<fn(&Path, &Path) -> Result<(), String>>,
 }
 
 /// How an agent's conversation is compacted.
@@ -251,6 +260,11 @@ enum Waiting {
         rpc_id: Value,
         fields: Vec<FormField>,
     },
+    /// Whether to trust the chat's folder: the app's own question, which the
+    /// driver waits on. Dropped unanswered when the chat stops.
+    Trust {
+        answer: mpsc::UnboundedSender<bool>,
+    },
 }
 
 /// One question in an elicitation form: its field, its text, its choices as
@@ -341,6 +355,7 @@ impl Waiting {
                 Some(rpc_id)
             }
             Waiting::Plan { rpc_id } => rpc_id.as_ref(),
+            Waiting::Trust { .. } => None,
         }
     }
 
@@ -763,6 +778,73 @@ pub fn spawn(binary: PathBuf, cfg: AcpConfig, opts: SpawnOptions, sink: EventSin
     Ok(Box::new(AcpProcess { shared }))
 }
 
+/// Asks the user whether to trust `folder`. None if the chat was stopped
+/// before they answered.
+async fn ask_trust(shared: &Shared, folder: &str) -> Option<bool> {
+    let (answer, mut answered) = mpsc::unbounded_channel();
+    let label = shared.label;
+    let request_id = wait(shared, Waiting::Trust { answer });
+    shared.emit(AgentEvent::ApprovalRequest {
+        request_id,
+        approval: ApprovalKind::Question,
+        tool_name: "AskUserQuestion".to_string(),
+        title: "Trust this folder?".to_string(),
+        input: json!({ "questions": [{
+            "question": format!("{label} only works in folders you trust. Do you trust {folder}?"),
+            "header": "",
+            "multiSelect": false,
+            "options": [
+                { "label": TRUST_YES, "description": format!("{label} may load its settings and run what's in it. It remembers this, for the folders inside it too.") },
+                { "label": TRUST_NO, "description": format!("{label} won't start here.") },
+            ],
+        }] }),
+        tool_id: None,
+        always_label: None,
+        forever_label: None,
+    });
+    shared.emit(AgentEvent::Status {
+        state: SessionState::WaitingApproval,
+    });
+    answered.recv().await
+}
+
+/// Opens a conversation (`session/new` or `session/load`). If the agent
+/// refuses because the user hasn't trusted the folder, they are asked, and on
+/// a yes it is tried again. The outer error ends the chat's process, with what
+/// to tell the user (None: they stopped it, so nothing).
+async fn open(
+    shared: &Shared,
+    binary: &Path,
+    folder: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Result<Value, RpcError>, Option<String>> {
+    let label = shared.label;
+    let first = shared.rpc.call(method, params.clone()).await;
+    let trust = match (&first, shared.dialect.trust_folder) {
+        (Err(e), Some(trust)) if e.message.contains(TRUST_REQUIRED) => trust,
+        _ => return Ok(first),
+    };
+    let shown = folder.to_string_lossy();
+    // A side chat has no way to ask. Its main chat, in the same folder, does.
+    if shared.side {
+        return Err(Some(format!("{label} only works in folders you trust, and {shown} isn't one yet. Send a message in the main chat to be asked.")));
+    }
+    match ask_trust(shared, &shown).await {
+        Some(true) => {}
+        Some(false) => {
+            return Err(Some(format!("{label} can't start in {shown} until you trust it. Send a message to be asked again.")));
+        }
+        None => return Err(None),
+    }
+    let (binary, at) = (binary.to_path_buf(), folder.to_path_buf());
+    let saved = tokio::task::spawn_blocking(move || trust(&binary, &at)).await;
+    if let Err(e) = saved.unwrap_or_else(|e| Err(e.to_string())) {
+        return Err(Some(format!("{label} couldn't save that you trust {shown}: {e}")));
+    }
+    Ok(shared.rpc.call(method, params).await)
+}
+
 /// Sets up the session, then sends one prompt at a time.
 async fn drive(
     shared: Arc<Shared>,
@@ -776,6 +858,10 @@ async fn drive(
     let fail = |message: String| {
         shared.emit(AgentEvent::Error { message });
         shared.stop();
+    };
+    let give_up = |why: Option<String>| match why {
+        Some(message) => fail(message),
+        None => shared.stop(),
     };
     let init = shared
         .rpc
@@ -814,16 +900,18 @@ async fn drive(
     let mut session = None;
     if let Some(resume) = opts.resume_id.clone().filter(|_| init["agentCapabilities"]["loadSession"] == true) {
         shared.state.lock().unwrap().loading = true;
-        let loaded = shared
-            .rpc
-            .call("session/load", with_meta(json!({ "sessionId": resume, "cwd": cwd, "mcpServers": mcp_servers })))
-            .await;
+        let params = with_meta(json!({ "sessionId": resume, "cwd": cwd, "mcpServers": mcp_servers }));
+        let loaded = open(&shared, &opts.binary, &opts.project_path, "session/load", params).await;
         {
             let mut state = shared.state.lock().unwrap();
             state.loading = false;
             state.run = None;
             state.tools.clear();
         }
+        let loaded = match loaded {
+            Ok(loaded) => loaded,
+            Err(why) => return give_up(why),
+        };
         match loaded {
             Ok(result) => {
                 session = Some((resume, result));
@@ -840,11 +928,13 @@ async fn drive(
     }
     let (mut session_id, result) = match session {
         Some(session) => session,
-        None => match shared
-            .rpc
-            .call("session/new", with_meta(json!({ "cwd": cwd, "mcpServers": mcp_servers })))
-            .await
-        {
+        None => match {
+            let params = with_meta(json!({ "cwd": cwd, "mcpServers": mcp_servers }));
+            match open(&shared, &opts.binary, &opts.project_path, "session/new", params).await {
+                Ok(opened) => opened,
+                Err(why) => return give_up(why),
+            }
+        } {
             Ok(result) => match result["sessionId"].as_str() {
                 Some(id) => (id.to_string(), result),
                 None => return fail(format!("{label} started no conversation")),
@@ -2156,6 +2246,11 @@ not your original:\n\n{plan}"
                     }
                 }
             }
+            Waiting::Trust { answer } => {
+                // Only the button's own words: anything typed instead isn't a yes.
+                let yes = answers.unwrap_or_default().values().any(|a| a == TRUST_YES);
+                let _ = answer.send(allow && yes);
+            }
             Waiting::Form { rpc_id, fields } => {
                 let reply = if allow {
                     json!({ "action": "accept", "content": form_content(fields, &answers.clone().unwrap_or_default()) })
@@ -2213,6 +2308,15 @@ not your original:\n\n{plan}"
     }
 
     fn interrupt(&self) -> Result<(), String> {
+        // Asked before there is a conversation to cancel: the driver, left
+        // without an answer, ends the process.
+        let trust = self.drop_trust();
+        if !trust.is_empty() {
+            for request_id in trust {
+                self.shared.emit(AgentEvent::ApprovalCancelled { request_id });
+            }
+            return Ok(());
+        }
         let session_id = self.session_id().ok_or("Nothing to stop yet")?;
         self.shared.rpc.notify("session/cancel", json!({ "sessionId": session_id }));
         // The agent doesn't withdraw what it asked; the app does.
@@ -2288,8 +2392,21 @@ not your original:\n\n{plan}"
     }
 }
 
+impl AcpProcess {
+    /// Takes back the trust question, if it waits; returns its request ID.
+    fn drop_trust(&self) -> Vec<String> {
+        let mut state = self.shared.state.lock().unwrap();
+        let ids: Vec<String> =
+            state.waiting.iter().filter(|(_, w)| matches!(w, Waiting::Trust { .. })).map(|(id, _)| id.clone()).collect();
+        state.waiting.retain(|_, w| !matches!(w, Waiting::Trust { .. }));
+        ids
+    }
+}
+
 impl Drop for AcpProcess {
     fn drop(&mut self) {
+        // The driver doesn't read `items` while it waits on this one.
+        self.drop_trust();
         // A dropped handle (a deleted chat) ends the process.
         let _ = self.shared.items.send(Item::Close);
     }
@@ -2487,6 +2604,92 @@ mod tests {
         // What it says from now on is shown again.
         receive(&shared, &serde_json::from_str(&chunk("new", "Hello")).unwrap());
         assert!(matches!(take(&seen)[..], [.., AgentEvent::TextDelta { .. }]));
+    }
+
+    const UNTRUSTED: &str = "Invalid request: Workspace Trust Required: /work is not trusted.";
+
+    /// The rig with a folder that can be trusted (nothing is started).
+    fn trusting(side: bool) -> Rig {
+        static TRUSTING: Dialect = Dialect { trust_folder: Some(|_, _| Ok(())), ..crate::agent::cursor::DIALECT };
+        rig_as(&TRUSTING, side).0
+    }
+
+    async fn trust_question(seen: &Arc<Mutex<Vec<AgentEvent>>>) -> (String, String) {
+        for _ in 0..200 {
+            for e in seen.lock().unwrap().iter() {
+                if let AgentEvent::ApprovalRequest { request_id, approval: ApprovalKind::Question, input, .. } = e {
+                    return (request_id.clone(), input["questions"][0]["question"].as_str().unwrap().to_string());
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("never asked");
+    }
+
+    fn opening(shared: &Arc<Shared>, method: &'static str) -> tokio::task::JoinHandle<Result<Result<Value, RpcError>, Option<String>>> {
+        let shared = shared.clone();
+        tokio::spawn(async move { open(&shared, Path::new("agent"), Path::new("/work"), method, json!({ "cwd": "/work" })).await })
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_folder_is_asked_about_then_tried_again() {
+        for method in ["session/new", "session/load"] {
+            let (shared, rx, seen) = trusting(false);
+            let agent = answering(&shared, rx, vec![(method, vec![], Err(UNTRUSTED)), (method, vec![], Ok(json!({ "sessionId": "s" })))]);
+            let opened = opening(&shared, method);
+            let (id, question) = trust_question(&seen).await;
+            assert!(question.contains("/work"), "{question}");
+            let process = AcpProcess { shared: shared.clone() };
+            let answers = BTreeMap::from([(question, TRUST_YES.to_string())]);
+            process.answer_approval(&id, Decision::Allow, None, Some(answers), None).unwrap();
+            let Ok(Ok(result)) = opened.await.unwrap() else { panic!("not opened") };
+            assert_eq!(result["sessionId"], "s");
+            let calls = agent.await.unwrap();
+            assert_eq!(calls[0]["params"], calls[1]["params"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_trusted_only_on_a_plain_yes() {
+        for (decision, said) in [(Decision::Allow, TRUST_NO), (Decision::Allow, "maybe later"), (Decision::Deny, TRUST_YES)] {
+            let (shared, rx, seen) = trusting(false);
+            let _agent = answering(&shared, rx, vec![("session/new", vec![], Err(UNTRUSTED))]);
+            let opened = opening(&shared, "session/new");
+            let (id, question) = trust_question(&seen).await;
+            let process = AcpProcess { shared: shared.clone() };
+            process.answer_approval(&id, decision, None, Some(BTreeMap::from([(question, said.to_string())])), None).unwrap();
+            assert!(matches!(opened.await.unwrap(), Err(Some(why)) if why.contains("until you trust it")));
+        }
+    }
+
+    #[tokio::test]
+    async fn stopping_or_closing_takes_the_trust_question_back() {
+        for stop in [true, false] {
+            let (shared, rx, seen) = trusting(false);
+            let _agent = answering(&shared, rx, vec![("session/new", vec![], Err(UNTRUSTED))]);
+            let opened = opening(&shared, "session/new");
+            trust_question(&seen).await;
+            let process = AcpProcess { shared: shared.clone() };
+            if stop {
+                process.interrupt().unwrap();
+                assert!(take(&seen).iter().any(|e| matches!(e, AgentEvent::ApprovalCancelled { .. })));
+            } else {
+                drop(process);
+            }
+            assert!(matches!(opened.await.unwrap(), Err(None)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_side_chat_never_asks_for_trust_and_other_errors_pass_through() {
+        let (shared, rx, seen) = trusting(true);
+        let _agent = answering(&shared, rx, vec![("session/new", vec![], Err(UNTRUSTED))]);
+        assert!(matches!(opening(&shared, "session/new").await.unwrap(), Err(Some(_))));
+        assert!(take(&seen).is_empty());
+        let (shared, rx, seen) = trusting(false);
+        let _agent = answering(&shared, rx, vec![("session/new", vec![], Err("offline"))]);
+        assert!(matches!(opening(&shared, "session/new").await.unwrap(), Ok(Err(e)) if e.message == "offline"));
+        assert!(take(&seen).is_empty());
     }
 
     #[tokio::test]

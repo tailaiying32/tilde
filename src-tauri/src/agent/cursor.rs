@@ -35,7 +35,32 @@ pub static DIALECT: Dialect = Dialect {
     forms: false,
     print_commands: &[],
     compact: Compact::Summary,
+    trust_folder: Some(trust_folder),
 };
+
+/// ACP mode in a folder of the app's own (listing models, naming a batch).
+/// Cursor opens a conversation only in a folder the user trusts; these hold
+/// nothing, so there is nothing to ask about. Never for a project's folder:
+/// that is the user's to trust (see `trust_folder`).
+const ACP_IN_OWN_FOLDER: &[&str] = &["--trust", "acp"];
+/// How long Cursor may take to start and note that a folder is trusted.
+const TRUST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Has Cursor remember that the user trusts `folder`, for good and with the
+/// folders inside it. It has no call for that, but started with `--trust` it
+/// saves it before it answers `initialize`, and a process already running
+/// sees it on its next try (tested on CLI 2026.12.15).
+fn trust_folder(binary: &Path, folder: &Path) -> Result<(), String> {
+    let mut rpc = SyncRpc::start(binary, ACP_IN_OWN_FOLDER, "Cursor", folder)?;
+    rpc.initialize(client_meta(), Instant::now() + TRUST_TIMEOUT).map(|_| ())
+}
+
+/// The app's own empty folder for jobs that open a conversation and send nothing.
+fn own_folder() -> Result<PathBuf, String> {
+    let folder = std::env::temp_dir().join("tilde-cursor-models");
+    std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    Ok(folder)
+}
 
 /// How a plan reaches the app's approve card: Cursor's own plan request,
 /// which only plan mode has. Its SwitchMode tool gets it there (tested on
@@ -89,9 +114,8 @@ impl AgentAdapter for CursorAdapter {
     /// was current is put back after, since Cursor starts every new session on
     /// the last one.
     fn list_models(&self, binary: &Path, efforts_for: Option<&[String]>) -> Result<Vec<ModelInfo>, String> {
-        let folder = std::env::temp_dir().join("tilde-cursor-models");
-        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let mut rpc = SyncRpc::start(binary, &["acp"], "Cursor", &folder)?;
+        let folder = own_folder()?;
+        let mut rpc = SyncRpc::start(binary, ACP_IN_OWN_FOLDER, "Cursor", &folder)?;
         let deadline = Instant::now() + LIST_TIMEOUT;
         let session = rpc.open_session(client_meta(), &folder, deadline)?;
         let session_id = session["sessionId"].as_str().ok_or("Cursor started no conversation")?.to_string();
@@ -173,6 +197,7 @@ impl AgentAdapter for CursorAdapter {
     fn name_batch(&self, binary: &Path, ask: &str, agents: &[String]) -> Result<String, String> {
         let how = SmallAsk {
             label: "Cursor",
+            args: ACP_IN_OWN_FOLDER,
             client_meta: client_meta(),
             model: |_| Some("default".to_string()),
             mode: Some("ask"),
@@ -184,8 +209,8 @@ impl AgentAdapter for CursorAdapter {
     }
 
     fn is_signed_in(&self, binary: &Path) -> Option<bool> {
-        let folder = std::env::temp_dir();
-        let mut rpc = SyncRpc::start(binary, &["acp"], "Cursor", &folder).ok()?;
+        let folder = own_folder().ok()?;
+        let mut rpc = SyncRpc::start(binary, ACP_IN_OWN_FOLDER, "Cursor", &folder).ok()?;
         let deadline = Instant::now() + Duration::from_secs(10);
         match rpc.open_session(client_meta(), &folder, deadline) {
             Ok(session) => {
@@ -412,6 +437,37 @@ mod tests {
         );
     }
 
+    /// The models and the sign-in check, from the installed Cursor:
+    /// `cargo test live_cursor_lists_models -- --ignored --nocapture`. Spends nothing.
+    #[test]
+    #[ignore]
+    fn live_cursor_lists_models() {
+        let binary = crate::locate::find_cursor().expect("Cursor's CLI is installed");
+        let models = CursorAdapter.list_models(&binary, Some(&[])).unwrap();
+        eprintln!("{} models, first {:?}", models.len(), models.first());
+        assert!(models.len() > 1);
+        assert_eq!(CursorAdapter.is_signed_in(&binary), Some(true));
+    }
+
+    /// A folder Cursor hasn't seen is refused, then trusted, then taken by the
+    /// same process: `cargo test live_cursor_trust -- --ignored`. Spends nothing.
+    #[test]
+    #[ignore]
+    fn live_cursor_trusts_a_folder_once_told() {
+        let binary = crate::locate::find_cursor().expect("Cursor's CLI is installed");
+        let folder = std::env::temp_dir().join(format!("tilde-live-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut rpc = SyncRpc::start(&binary, &["acp"], "Cursor", &folder).unwrap();
+        let refused = rpc.open_session(client_meta(), &folder, deadline).unwrap_err();
+        assert!(refused.contains(acp::TRUST_REQUIRED), "{refused}");
+        trust_folder(&binary, &folder).unwrap();
+        let new = rpc.call("session/new", json!({ "cwd": folder.to_string_lossy(), "mcpServers": [] }), deadline).unwrap();
+        CursorAdapter.forget_session(new["sessionId"].as_str().unwrap());
+        drop(rpc);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// A real chat, compacted: `cargo test live_compact -- --ignored --nocapture`.
     /// Spends a few short messages.
     #[tokio::test(flavor = "multi_thread")]
@@ -472,6 +528,59 @@ mod tests {
         agent.stop();
         for id in sessions {
             CursorAdapter.forget_session(&id);
+        }
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// A chat in a folder Cursor hasn't seen asks once, starts on a yes, and the
+    /// next one there doesn't ask: `cargo test live_cursor_chat -- --ignored`.
+    /// Sends no message, so it spends nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_cursor_chat_asks_for_trust_once() {
+        let binary = crate::locate::find_cursor().expect("Cursor's CLI is installed");
+        let folder = std::env::temp_dir().join(format!("tilde-live-trust-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&folder).unwrap();
+        for asks_expected in [1, 0] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sink: EventSink = Arc::new(move |e| drop(tx.send(e)));
+            let opts = SpawnOptions {
+                binary: binary.clone(),
+                project_path: folder.clone(),
+                resume_id: None,
+                mode: None,
+                model: None,
+                effort: None,
+                side: None,
+                tools: Vec::new(),
+                chat_folder: None,
+                project_docs: None,
+                lent_docs: Vec::new(),
+                memory: None,
+                preferences: None,
+                env: Vec::new(),
+                retell: false,
+                terminal: false,
+            };
+            let agent = CursorAdapter.spawn(opts, sink).unwrap();
+            let mut asks = 0;
+            let id = loop {
+                match tokio::time::timeout(Duration::from_secs(60), rx.recv()).await.unwrap().unwrap() {
+                    AgentEvent::ApprovalRequest { request_id, input, .. } => {
+                        asks += 1;
+                        let q = &input["questions"][0];
+                        let text = |v: &Value| v.as_str().unwrap().to_string();
+                        let answers = [(text(&q["question"]), text(&q["options"][0]["label"]))].into();
+                        agent.answer_approval(&request_id, crate::events::Decision::Allow, None, Some(answers), None).unwrap();
+                    }
+                    AgentEvent::SessionStarted { agent_session_id, .. } => break agent_session_id,
+                    AgentEvent::Error { message } => panic!("{message}"),
+                    _ => {}
+                }
+            };
+            agent.stop();
+            CursorAdapter.forget_session(&id);
+            assert_eq!(asks, asks_expected);
         }
         let _ = std::fs::remove_dir_all(folder);
     }

@@ -54,6 +54,7 @@ pub static DIALECT: Dialect = Dialect {
     forms: true,
     print_commands: PRINT_COMMANDS,
     compact: Compact::Own,
+    trust_folder: None,
 };
 
 /// Antigravity's own commands that run in print mode (`agy -p /help`, agy
@@ -183,6 +184,7 @@ impl AgentAdapter for AntigravityAdapter {
     fn name_batch(&self, binary: &Path, ask: &str, agents: &[String]) -> Result<String, String> {
         let how = SmallAsk {
             label: LABEL,
+            args: &["acp"],
             client_meta: json!({}),
             model: cheap_model,
             mode: None,
